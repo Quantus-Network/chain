@@ -178,7 +178,7 @@ impl Litep2p {
 		// add known addresses to `TransportManager`, if any exist
 		if !litep2p_config.known_addresses.is_empty() {
 			for (peer, addresses) in litep2p_config.known_addresses {
-				transport_manager.add_known_address(peer, addresses.iter().cloned());
+				transport_manager.add_pinned_address(peer, addresses.iter().cloned());
 			}
 		}
 
@@ -446,6 +446,10 @@ impl Litep2p {
 
 	/// Add one ore more known addresses for peer.
 	///
+	/// Only a bounded number of peers added this way is remembered while they are neither
+	/// connected nor being dialed. Use [`Litep2p::add_pinned_address`] for peers that must stay
+	/// dialable.
+	///
 	/// Return value denotes how many addresses were added for the peer.
 	/// Addresses belonging to disabled/unsupported transports will be ignored.
 	pub fn add_known_address(
@@ -454,6 +458,35 @@ impl Litep2p {
 		address: impl Iterator<Item = Multiaddr>,
 	) -> usize {
 		self.transport_manager.add_known_address(peer, address)
+	}
+
+	/// Add one or more known addresses for peer and keep the peer dialable indefinitely.
+	///
+	/// Pinned peers are never forgotten, so this must only be used for peers chosen by the local
+	/// node (reserved and boot nodes), never for addresses learned from the network.
+	///
+	/// Return value denotes how many addresses were added for the peer.
+	/// Addresses belonging to disabled/unsupported transports will be ignored.
+	pub fn add_pinned_address(
+		&mut self,
+		peer: PeerId,
+		address: impl Iterator<Item = Multiaddr>,
+	) -> usize {
+		self.transport_manager.add_pinned_address(peer, address)
+	}
+
+	/// Keep the peer dialable indefinitely, including with addresses that are learned for it
+	/// later.
+	///
+	/// As with [`Litep2p::add_pinned_address`], this must only be used for peers chosen by the
+	/// local node. Use [`Litep2p::unpin_peer`] once the peer no longer has to stay dialable.
+	pub fn pin_peer(&mut self, peer: PeerId) {
+		self.transport_manager.pin_peer(peer)
+	}
+
+	/// Undo [`Litep2p::pin_peer`] and [`Litep2p::add_pinned_address`] for the peer.
+	pub fn unpin_peer(&mut self, peer: PeerId) {
+		self.transport_manager.unpin_peer(peer)
 	}
 
 	/// Poll next event.

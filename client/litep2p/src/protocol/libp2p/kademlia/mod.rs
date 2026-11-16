@@ -449,6 +449,16 @@ impl Kademlia {
 		}
 	}
 
+	/// Tell `query` that what `peer` sent in response to its request is not a response.
+	///
+	/// Nothing more is reported about the request once the peer has answered it, so the query
+	/// would otherwise wait for the peer indefinitely.
+	fn fail_response(&mut self, query: QueryId, peer: PeerId) {
+		tracing::debug!(target: LOG_TARGET, ?peer, ?query, "peer sent an unusable response");
+
+		self.engine.register_response_failure(query, peer);
+	}
+
 	/// Handle received message.
 	async fn on_message_received(
 		&mut self,
@@ -459,9 +469,15 @@ impl Kademlia {
 	) -> crate::Result<()> {
 		tracing::trace!(target: LOG_TARGET, ?peer, query = ?query_id, "handle message from peer");
 
-		match KademliaMessage::from_bytes(message, self.replication_factor)
-			.ok_or(Error::InvalidData)?
-		{
+		let Some(message) = KademliaMessage::from_bytes(message, self.replication_factor) else {
+			if let Some(query_id) = query_id {
+				self.fail_response(query_id, peer);
+			}
+
+			return Err(Error::InvalidData);
+		};
+
+		match message {
 			KademliaMessage::FindNode { target, peers } => {
 				match query_id {
 					Some(query_id) => {
@@ -591,6 +607,11 @@ impl Kademlia {
 				}
 			},
 			KademliaMessage::AddProvider { key, mut providers } => {
+				// No request is answered with `ADD_PROVIDER`.
+				if let Some(query_id) = query_id {
+					self.fail_response(query_id, peer);
+				}
+
 				tracing::trace!(
 					target: LOG_TARGET,
 					?peer,
@@ -1370,6 +1391,7 @@ mod tests {
 	use super::*;
 	use crate::{
 		codec::ProtocolCodec,
+		mock::substream::DummySubstream,
 		transport::{
 			manager::{SubstreamKeepAlive, TransportManager, TransportManagerBuilder},
 			KEEP_ALIVE_TIMEOUT,
@@ -1482,6 +1504,50 @@ mod tests {
 
 		// Check the local storage should not get updated.
 		assert!(kademlia.store.get(&key).is_none());
+	}
+
+	// Nothing more is reported about a request once the peer has answered it, so a query that
+	// kept waiting for a peer whose answer is unusable would never finish.
+	#[tokio::test]
+	async fn unusable_response_fails_the_peer() {
+		let peer = PeerId::random();
+		let responses = [
+			("not a message", Bytes::from_static(&[0xff; 8])),
+			(
+				"not a response",
+				KademliaMessage::add_provider(
+					RecordKey::from(vec![1, 2, 3]),
+					ContentProvider { peer, addresses: Vec::new() },
+				),
+			),
+		];
+
+		for (description, response) in responses {
+			let (mut kademlia, _context, _manager) = make_kademlia();
+			let query = QueryId(1);
+			let candidate = KademliaPeer::new(peer, Vec::new(), ConnectionType::NotConnected);
+
+			kademlia.engine.start_find_node(query, PeerId::random(), vec![candidate].into());
+			assert!(std::matches!(
+				kademlia.engine.next_action(),
+				Some(QueryAction::SendMessage { peer: queried, .. }) if queried == peer
+			));
+			assert!(kademlia.engine.next_action().is_none());
+
+			let substream =
+				Substream::new_mock(peer, SubstreamId::new(), Box::new(DummySubstream::new()));
+			let _ = kademlia
+				.on_message_received(peer, Some(query), response[..].into(), substream)
+				.await;
+
+			assert!(
+				std::matches!(
+					kademlia.engine.next_action(),
+					Some(QueryAction::QueryFailed { query: failed }) if failed == query
+				),
+				"{description}",
+			);
+		}
 	}
 
 	#[tokio::test]

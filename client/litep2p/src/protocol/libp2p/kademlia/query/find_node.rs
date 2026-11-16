@@ -37,6 +37,15 @@ const LOG_TARGET: &str = "litep2p::ipfs::kademlia::query::find_node";
 /// Default timeout for a peer to respond to a query.
 const DEFAULT_PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Number of requests a query may send for every peer it looks for. It looks for as many peers
+/// as the replication factor.
+///
+/// Every response names more peers, and the query goes on for as long as one of them is closer
+/// to the target than the peers that have responded. Peer IDs are free to generate, so without
+/// a limit a remote could keep a query going, and its candidates growing, for as long as it
+/// likes.
+const MAX_REQUESTS_PER_RESULT: usize = 10;
+
 /// The configuration needed to instantiate a new [`FindNodeContext`].
 #[derive(Debug, Clone)]
 pub struct FindNodeConfig<T: Clone + Into<Vec<u8>>> {
@@ -86,36 +95,46 @@ pub struct FindNodeContext<T: Clone + Into<Vec<u8>>> {
 	/// This is used to prevent the query from getting stuck when a peer
 	/// is slow or fails to respond in due time.
 	peer_timeout: std::time::Duration,
-	/// The number of pending responses that count towards the parallelism factor.
-	///
-	/// These represent the number of peers added to the `Self::pending` minus the number of peers
-	/// that have failed to respond within the `Self::peer_timeout`
-	pending_responses: usize,
 }
 
 impl<T: Clone + Into<Vec<u8>>> FindNodeContext<T> {
 	/// Create new [`FindNodeContext`].
 	pub fn new(config: FindNodeConfig<T>, in_peers: VecDeque<KademliaPeer>) -> Self {
-		let mut candidates = BTreeMap::new();
-
-		for candidate in &in_peers {
-			let distance = config.target.distance(&candidate.key);
-			candidates.insert(distance, candidate.clone());
-		}
-
 		let kad_message = KademliaMessage::find_node(config.target.clone().into_preimage());
 
-		Self {
+		let mut context = Self {
 			config,
 			kad_message,
 
-			candidates,
+			candidates: BTreeMap::new(),
 			pending: HashMap::new(),
 			queried: HashSet::new(),
 			responses: BTreeMap::new(),
 
 			peer_timeout: DEFAULT_PEER_TIMEOUT,
-			pending_responses: 0,
+		};
+		context.add_candidates(in_peers);
+
+		context
+	}
+
+	/// Add `peers` to the candidates, keeping no more candidates than the query has requests
+	/// left to send.
+	///
+	/// Candidates are queried closest first, so the query would not get to the ones that are
+	/// dropped. Once all requests are sent, no candidates are left and the query ends like any
+	/// query that has run out of them.
+	fn add_candidates(&mut self, peers: impl IntoIterator<Item = KademliaPeer>) {
+		for candidate in peers {
+			let distance = self.config.target.distance(&candidate.key);
+			self.candidates.insert(distance, candidate);
+		}
+
+		let max_requests = self.config.replication_factor.saturating_mul(MAX_REQUESTS_PER_RESULT);
+		let requests_left = max_requests.saturating_sub(self.queried.len() + self.pending.len());
+
+		while self.candidates.len() > requests_left {
+			self.candidates.pop_last();
 		}
 	}
 
@@ -125,7 +144,6 @@ impl<T: Clone + Into<Vec<u8>>> FindNodeContext<T> {
 			tracing::debug!(target: LOG_TARGET, query = ?self.config.query, ?peer, "pending peer doesn't exist during response failure");
 			return;
 		};
-		self.pending_responses = self.pending_responses.saturating_sub(1);
 
 		tracing::trace!(target: LOG_TARGET, query = ?self.config.query, ?peer, elapsed = ?instant.elapsed(), "peer failed to respond");
 
@@ -138,7 +156,6 @@ impl<T: Clone + Into<Vec<u8>>> FindNodeContext<T> {
 			tracing::debug!(target: LOG_TARGET, query = ?self.config.query, ?peer, "received response from peer but didn't expect it");
 			return;
 		};
-		self.pending_responses = self.pending_responses.saturating_sub(1);
 
 		tracing::trace!(target: LOG_TARGET, query = ?self.config.query, ?peer, elapsed = ?instant.elapsed(), "received response from peer");
 
@@ -188,10 +205,7 @@ impl<T: Clone + Into<Vec<u8>>> FindNodeContext<T> {
 			Some(peer)
 		});
 
-		for candidate in to_query_candidate {
-			let distance = self.config.target.distance(&candidate.key);
-			self.candidates.insert(distance, candidate);
-		}
+		self.add_candidates(to_query_candidate.collect::<Vec<_>>());
 	}
 
 	/// Register a failure of sending `FIN_NODE` request to `peer`.
@@ -224,13 +238,21 @@ impl<T: Clone + Into<Vec<u8>>> FindNodeContext<T> {
 
 		tracing::trace!(target: LOG_TARGET, query = ?self.config.query, ?peer, "current candidate");
 		self.pending.insert(candidate.peer, (candidate, std::time::Instant::now()));
-		self.pending_responses = self.pending_responses.saturating_add(1);
 
 		Some(QueryAction::SendMessage {
 			query: self.config.query,
 			peer,
 			message: self.kad_message.clone(),
 		})
+	}
+
+	/// The number of pending responses that count towards the parallelism factor: those of the
+	/// peers in `Self::pending` that have not failed to respond within the `Self::peer_timeout`.
+	fn pending_responses(&self) -> usize {
+		self.pending
+			.values()
+			.filter(|(_, instant)| instant.elapsed() <= self.peer_timeout)
+			.count()
 	}
 
 	/// Check if the query cannot make any progress.
@@ -260,22 +282,9 @@ impl<T: Clone + Into<Vec<u8>>> FindNodeContext<T> {
 			};
 		}
 
-		for (peer, instant) in self.pending.values() {
-			if instant.elapsed() > self.peer_timeout {
-				tracing::trace!(
-					target: LOG_TARGET,
-					query = ?self.config.query,
-					?peer,
-					elapsed = ?instant.elapsed(),
-					"peer no longer counting towards parallelism factor"
-				);
-				self.pending_responses = self.pending_responses.saturating_sub(1);
-			}
-		}
-
 		// At this point, we either have pending responses or candidates to query; and we need more
 		// results. Ensure we do not exceed the parallelism factor.
-		if self.pending_responses == self.config.parallelism_factor {
+		if self.pending_responses() >= self.config.parallelism_factor {
 			return None;
 		}
 
@@ -421,8 +430,7 @@ mod tests {
 		// Sleep more than 1 second.
 		std::thread::sleep(std::time::Duration::from_secs(2));
 
-		// The pending responses are reset only on the next query action.
-		assert_eq!(context.pending_responses, 3);
+		assert_eq!(context.pending_responses(), 0);
 		assert_eq!(context.pending.len(), 3);
 
 		// This allows other peers to be queried.
@@ -440,8 +448,122 @@ mod tests {
 			_ => panic!("Unexpected event"),
 		}
 
-		assert_eq!(context.pending_responses, 1);
+		assert_eq!(context.pending_responses(), 1);
 		assert_eq!(context.pending.len(), 4);
+	}
+
+	// A request that timed out stops counting towards the parallelism factor, which makes room
+	// for one more request and not for any number of them.
+	#[test]
+	fn timed_out_requests_are_replaced_one_for_one() {
+		let config = FindNodeConfig { parallelism_factor: 3, ..default_config() };
+		let in_peers = (0..20).map(|_| peer_to_kad(PeerId::random())).collect();
+		let mut context = FindNodeContext::new(config, in_peers);
+		context.peer_timeout = std::time::Duration::from_secs(1);
+
+		let schedule_all = |context: &mut FindNodeContext<Vec<u8>>| {
+			std::iter::from_fn(|| context.next_action())
+				.inspect(|action| assert!(matches!(action, QueryAction::SendMessage { .. })))
+				.count()
+		};
+
+		assert_eq!(schedule_all(&mut context), 3);
+
+		std::thread::sleep(std::time::Duration::from_millis(1100));
+
+		assert_eq!(schedule_all(&mut context), 3);
+		assert_eq!(context.pending.len(), 6);
+	}
+
+	// Peer IDs are free to generate, so a remote can answer every request with a peer that is
+	// closer to the target than all the peers before it. The query asks that peer next, and the
+	// other peers that the response names stay candidates.
+	#[test]
+	fn query_fed_with_ever_closer_peers_finishes() {
+		let config = default_config();
+		let max_requests = config.replication_factor * MAX_REQUESTS_PER_RESULT;
+
+		let mut peers = (0..60 * max_requests).map(|_| PeerId::random()).collect::<Vec<_>>();
+		peers.sort_by_cached_key(|peer| {
+			std::cmp::Reverse(config.target.distance(&Key::from(*peer)))
+		});
+		let (far, closer) = peers.split_at(57 * max_requests);
+		let response = |peer: PeerId| {
+			let index = closer.iter().position(|other| other == &peer).unwrap();
+			let next_closer = closer.iter().skip(index + 1).take(1);
+			let far = far.iter().skip(19 * index).take(19);
+
+			next_closer.chain(far).map(|peer| peer_to_kad(*peer)).collect::<Vec<_>>()
+		};
+
+		let mut context = FindNodeContext::new(config, [peer_to_kad(closer[0])].into());
+		let mut requests = 0;
+
+		loop {
+			match context.next_action().unwrap() {
+				QueryAction::SendMessage { peer, .. } => {
+					requests += 1;
+					context.register_response(peer, response(peer));
+					assert!(requests + context.candidates.len() <= max_requests);
+				},
+				QueryAction::QuerySucceeded { .. } => break,
+				action => panic!("unexpected action: {action:?}"),
+			}
+		}
+
+		assert_eq!((requests, context.candidates.len()), (max_requests, 0));
+		assert_eq!(context.responses.len(), context.config.replication_factor);
+	}
+
+	#[test]
+	fn query_that_runs_out_of_requests_has_queried_the_closest_candidates() {
+		let config = FindNodeConfig { replication_factor: 1, ..default_config() };
+		let max_requests = MAX_REQUESTS_PER_RESULT;
+
+		let mut peers = (0..3 * max_requests).map(|_| PeerId::random()).collect::<Vec<_>>();
+		let target = config.target.clone();
+		let in_peers = peers.iter().map(|peer| peer_to_kad(*peer)).collect();
+		let mut context = FindNodeContext::new(config, in_peers);
+		peers.sort_by_key(|peer| target.distance(&Key::from(*peer)));
+
+		let mut queried = Vec::new();
+		loop {
+			match context.next_action().unwrap() {
+				QueryAction::SendMessage { peer, .. } => {
+					queried.push(peer);
+					context.register_response_failure(peer);
+				},
+				QueryAction::QueryFailed { .. } => break,
+				action => panic!("unexpected action: {action:?}"),
+			}
+		}
+
+		assert_eq!(queried, peers[..max_requests]);
+	}
+
+	#[test]
+	fn requests_without_a_response_count_towards_the_request_limit() {
+		let config =
+			FindNodeConfig { replication_factor: 2, parallelism_factor: 100, ..default_config() };
+		let max_requests = 2 * MAX_REQUESTS_PER_RESULT;
+
+		let random_peers = |count| (0..count).map(|_| peer_to_kad(PeerId::random()));
+		let schedule_all = |context: &mut FindNodeContext<Vec<u8>>| {
+			std::iter::from_fn(|| context.next_action())
+				.map(|action| match action {
+					QueryAction::SendMessage { peer, .. } => peer,
+					action => panic!("unexpected action: {action:?}"),
+				})
+				.collect::<Vec<_>>()
+		};
+
+		let mut context = FindNodeContext::new(config, random_peers(max_requests / 2).collect());
+		let pending = schedule_all(&mut context);
+		assert_eq!(pending.len(), max_requests / 2);
+
+		context.register_response(pending[0], random_peers(2 * max_requests).collect());
+		assert_eq!(schedule_all(&mut context).len(), max_requests / 2);
+		assert!(context.candidates.is_empty());
 	}
 
 	#[test]
