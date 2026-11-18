@@ -95,6 +95,11 @@ pub struct FindNodeContext<T: Clone + Into<Vec<u8>>> {
 	/// This is used to prevent the query from getting stuck when a peer
 	/// is slow or fails to respond in due time.
 	peer_timeout: std::time::Duration,
+	/// The number of pending responses that count towards the parallelism factor.
+	///
+	/// These represent the number of peers added to the `Self::pending` minus the number of peers
+	/// that have failed to respond within the `Self::peer_timeout`
+	pending_responses: usize,
 }
 
 impl<T: Clone + Into<Vec<u8>>> FindNodeContext<T> {
@@ -112,6 +117,7 @@ impl<T: Clone + Into<Vec<u8>>> FindNodeContext<T> {
 			responses: BTreeMap::new(),
 
 			peer_timeout: DEFAULT_PEER_TIMEOUT,
+			pending_responses: 0,
 		};
 		context.add_candidates(in_peers);
 
@@ -144,6 +150,7 @@ impl<T: Clone + Into<Vec<u8>>> FindNodeContext<T> {
 			tracing::debug!(target: LOG_TARGET, query = ?self.config.query, ?peer, "pending peer doesn't exist during response failure");
 			return;
 		};
+		self.pending_responses = self.pending_responses.saturating_sub(1);
 
 		tracing::trace!(target: LOG_TARGET, query = ?self.config.query, ?peer, elapsed = ?instant.elapsed(), "peer failed to respond");
 
@@ -156,6 +163,7 @@ impl<T: Clone + Into<Vec<u8>>> FindNodeContext<T> {
 			tracing::debug!(target: LOG_TARGET, query = ?self.config.query, ?peer, "received response from peer but didn't expect it");
 			return;
 		};
+		self.pending_responses = self.pending_responses.saturating_sub(1);
 
 		tracing::trace!(target: LOG_TARGET, query = ?self.config.query, ?peer, elapsed = ?instant.elapsed(), "received response from peer");
 
@@ -238,21 +246,13 @@ impl<T: Clone + Into<Vec<u8>>> FindNodeContext<T> {
 
 		tracing::trace!(target: LOG_TARGET, query = ?self.config.query, ?peer, "current candidate");
 		self.pending.insert(candidate.peer, (candidate, std::time::Instant::now()));
+		self.pending_responses = self.pending_responses.saturating_add(1);
 
 		Some(QueryAction::SendMessage {
 			query: self.config.query,
 			peer,
 			message: self.kad_message.clone(),
 		})
-	}
-
-	/// The number of pending responses that count towards the parallelism factor: those of the
-	/// peers in `Self::pending` that have not failed to respond within the `Self::peer_timeout`.
-	fn pending_responses(&self) -> usize {
-		self.pending
-			.values()
-			.filter(|(_, instant)| instant.elapsed() <= self.peer_timeout)
-			.count()
 	}
 
 	/// Check if the query cannot make any progress.
@@ -282,9 +282,29 @@ impl<T: Clone + Into<Vec<u8>>> FindNodeContext<T> {
 			};
 		}
 
+		// A peer that has timed out is subtracted on every call for as long as it is pending, not
+		// once. The parallelism factor therefore stops limiting the query when a request times
+		// out, and what limits the query from then on is `MAX_REQUESTS_PER_RESULT`.
+		//
+		// Peer discovery depends on this. Most peers that a response names cannot be reached,
+		// which the transport takes 10 to 20 seconds to report, and the next random walk only
+		// starts when the current one has finished.
+		for (peer, instant) in self.pending.values() {
+			if instant.elapsed() > self.peer_timeout {
+				tracing::trace!(
+					target: LOG_TARGET,
+					query = ?self.config.query,
+					?peer,
+					elapsed = ?instant.elapsed(),
+					"peer no longer counting towards parallelism factor"
+				);
+				self.pending_responses = self.pending_responses.saturating_sub(1);
+			}
+		}
+
 		// At this point, we either have pending responses or candidates to query; and we need more
 		// results. Ensure we do not exceed the parallelism factor.
-		if self.pending_responses() >= self.config.parallelism_factor {
+		if self.pending_responses == self.config.parallelism_factor {
 			return None;
 		}
 
@@ -430,7 +450,8 @@ mod tests {
 		// Sleep more than 1 second.
 		std::thread::sleep(std::time::Duration::from_secs(2));
 
-		assert_eq!(context.pending_responses(), 0);
+		// The pending responses are reset only on the next query action.
+		assert_eq!(context.pending_responses, 3);
 		assert_eq!(context.pending.len(), 3);
 
 		// This allows other peers to be queried.
@@ -448,31 +469,42 @@ mod tests {
 			_ => panic!("Unexpected event"),
 		}
 
-		assert_eq!(context.pending_responses(), 1);
+		assert_eq!(context.pending_responses, 1);
 		assert_eq!(context.pending.len(), 4);
 	}
 
-	// A request that timed out stops counting towards the parallelism factor, which makes room
-	// for one more request and not for any number of them.
+	// Most peers that a response names cannot be reached, and the transport takes up to 20 seconds
+	// to report that.
 	#[test]
-	fn timed_out_requests_are_replaced_one_for_one() {
+	fn query_does_not_wait_for_peers_that_have_timed_out() {
 		let config = FindNodeConfig { parallelism_factor: 3, ..default_config() };
-		let in_peers = (0..20).map(|_| peer_to_kad(PeerId::random())).collect();
+		let max_requests = config.replication_factor * MAX_REQUESTS_PER_RESULT;
+		let in_peers = (0..2 * max_requests).map(|_| peer_to_kad(PeerId::random())).collect();
 		let mut context = FindNodeContext::new(config, in_peers);
-		context.peer_timeout = std::time::Duration::from_secs(1);
+		context.peer_timeout = std::time::Duration::from_millis(100);
 
 		let schedule_all = |context: &mut FindNodeContext<Vec<u8>>| {
 			std::iter::from_fn(|| context.next_action())
-				.inspect(|action| assert!(matches!(action, QueryAction::SendMessage { .. })))
-				.count()
+				.map(|action| match action {
+					QueryAction::SendMessage { peer, .. } => peer,
+					action => panic!("unexpected action: {action:?}"),
+				})
+				.collect::<Vec<_>>()
 		};
 
-		assert_eq!(schedule_all(&mut context), 3);
+		let mut requested = schedule_all(&mut context);
+		assert_eq!(requested.len(), 3);
 
-		std::thread::sleep(std::time::Duration::from_millis(1100));
+		std::thread::sleep(std::time::Duration::from_millis(150));
 
-		assert_eq!(schedule_all(&mut context), 3);
-		assert_eq!(context.pending.len(), 6);
+		requested.extend(schedule_all(&mut context));
+		assert_eq!(requested.len(), max_requests);
+		assert!(context.candidates.is_empty());
+
+		for peer in requested {
+			context.register_response_failure(peer);
+		}
+		assert!(matches!(context.next_action(), Some(QueryAction::QueryFailed { .. })));
 	}
 
 	// Peer IDs are free to generate, so a remote can answer every request with a peer that is
