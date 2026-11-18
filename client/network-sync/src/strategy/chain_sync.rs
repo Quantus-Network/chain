@@ -2676,6 +2676,7 @@ mod security_tests {
 	use sp_core::H256;
 	use sp_runtime::testing::{Block as RawBlock, MockCallU64, TestXt};
 	use sp_state_machine::{KeyValueStates, KeyValueStorageLevel};
+	use std::collections::VecDeque;
 
 	type TestBlock = RawBlock<TestXt<MockCallU64, ()>>;
 
@@ -2857,23 +2858,29 @@ mod security_tests {
 		}
 	}
 
-	/// Active regression for the forged-handshake report: peers claiming an
-	/// arbitrarily high best block must never flip the node into major sync;
-	/// only the local import backlog can (Bitcoin-style IBD).
-	#[test]
-	fn forged_handshake_height_does_not_trigger_major_sync() {
-		let client = Arc::new(GenesisClient::new());
-		let mut sync = ChainSync::new(
+	fn chain_sync(
+		client: GenesisClient,
+		max_parallel_downloads: u32,
+	) -> ChainSync<TestBlock, GenesisClient> {
+		ChainSync::new(
 			ChainSyncMode::Full,
-			client,
-			1,
+			Arc::new(client),
+			max_parallel_downloads,
 			64,
 			ProtocolName::Static(""),
 			Arc::new(MockBlockDownloader::new()),
 			None,
 			std::iter::empty(),
 		)
-		.unwrap();
+		.unwrap()
+	}
+
+	/// Active regression for the forged-handshake report: peers claiming an
+	/// arbitrarily high best block must never flip the node into major sync;
+	/// only the local import backlog can (Bitcoin-style IBD).
+	#[test]
+	fn forged_handshake_height_does_not_trigger_major_sync() {
+		let mut sync = chain_sync(GenesisClient::new(), 1);
 
 		for _ in 0..3 {
 			sync.add_peer(PeerId::random(), H256::random(), 1_000_000);
@@ -2890,18 +2897,7 @@ mod security_tests {
 	/// The median keeps a single liar from dominating the displayed target.
 	#[test]
 	fn displayed_height_is_the_median_peer_claim() {
-		let client = Arc::new(GenesisClient::new());
-		let mut sync = ChainSync::new(
-			ChainSyncMode::Full,
-			client,
-			1,
-			64,
-			ProtocolName::Static(""),
-			Arc::new(MockBlockDownloader::new()),
-			None,
-			std::iter::empty(),
-		)
-		.unwrap();
+		let mut sync = chain_sync(GenesisClient::new(), 1);
 
 		assert_eq!(sync.median_claimed_height(), None);
 		sync.add_peer(PeerId::random(), H256::random(), 10);
@@ -3061,18 +3057,7 @@ mod security_tests {
 	fn unknown_fork_announcement_starts_ancestry_search() {
 		let mut client = GenesisClient::new();
 		client.best_number = 20;
-		let client = Arc::new(client);
-		let mut sync = ChainSync::new(
-			ChainSyncMode::Full,
-			client,
-			1,
-			64,
-			ProtocolName::Static(""),
-			Arc::new(MockBlockDownloader::new()),
-			None,
-			std::iter::empty(),
-		)
-		.unwrap();
+		let mut sync = chain_sync(client, 1);
 		sync.best_queued_number = 20;
 		sync.best_queued_hash = H256::repeat_byte(20);
 		let peer_id = PeerId::random();
@@ -3089,7 +3074,10 @@ mod security_tests {
 			Default::default(),
 		);
 		let announce = BlockAnnounce { header, state: None, data: None };
-		sync.on_validated_block_announce(true, peer_id, &announce);
+		assert_eq!(
+			sync.on_validated_block_announce(true, peer_id, &announce),
+			Some((announce.header.hash(), 21)),
+		);
 		let peer = sync.peers.get(&peer_id).unwrap();
 		assert!(matches!(peer.state, PeerSyncState::AncestorSearch { current: 20, .. }));
 		assert_eq!(peer.common_number, 0);
@@ -3099,21 +3087,56 @@ mod security_tests {
 	}
 	#[test]
 	fn reset_sync_drops_a_gap_already_closed_by_the_database() {
-		let client = Arc::new(GenesisClient::new());
-		let mut sync = ChainSync::new(
-			ChainSyncMode::Full,
-			client,
-			1,
-			64,
-			ProtocolName::Static(""),
-			Arc::new(MockBlockDownloader::new()),
-			None,
-			std::iter::empty(),
-		)
-		.unwrap();
+		let mut sync = chain_sync(GenesisClient::new(), 1);
 		sync.gap_sync =
 			Some(GapSync { blocks: BlockCollection::new(), best_queued_number: 1, target: 10 });
 		sync.reset_sync_start_point().unwrap();
 		assert!(sync.gap_sync.is_none());
+	}
+
+	/// Answers `request` like a peer that can fit only `cap` blocks in one response.
+	fn capped_response(
+		chain: &[BlockData<TestBlock>],
+		request: &BlockRequest<TestBlock>,
+		cap: usize,
+	) -> BlockResponse<TestBlock> {
+		let top = match request.from {
+			FromBlock::Number(number) => number as usize,
+			FromBlock::Hash(hash) => chain.iter().position(|b| b.hash == hash).unwrap() + 1,
+		};
+		let len = cap.min(request.max.unwrap() as usize);
+		let blocks = chain[top - len..top].iter().rev().cloned().collect();
+		BlockResponse::<TestBlock> { id: 0, blocks }
+	}
+
+	/// Two peers download blocks 1 to 64 in parallel and can only fit the top 57 in a response.
+	#[test]
+	fn truncated_responses_to_parallel_requests_do_not_stall_sync() {
+		let mut sync = chain_sync(GenesisClient::new(), 5);
+		let chain = chained_blocks(64, 64);
+		for _ in 0..2 {
+			sync.add_peer(PeerId::random(), chain[63].hash, 64);
+		}
+
+		let mut requests = VecDeque::from(sync.block_requests());
+		assert_eq!(requests.len(), 2);
+		for _ in 0..8 {
+			let Some((peer, request)) = requests.pop_front() else { break };
+			let response = capped_response(&chain, &request, 57);
+			sync.on_block_data(&peer, Some(request), response).unwrap();
+			requests.extend(sync.block_requests());
+		}
+
+		let imported: Vec<_> = sync
+			.actions
+			.iter()
+			.filter_map(|action| match action {
+				SyncingAction::ImportBlocks { blocks, .. } => Some(blocks),
+				_ => None,
+			})
+			.flatten()
+			.map(|block| *block.header.as_ref().unwrap().number())
+			.collect();
+		assert_eq!(imported, (1..=64).collect::<Vec<_>>());
 	}
 }

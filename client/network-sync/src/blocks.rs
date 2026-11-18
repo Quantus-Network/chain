@@ -87,6 +87,13 @@ impl<B: BlockT> BlockCollection<B> {
 			return
 		}
 
+		// A truncated response is the top of its range. Keep downloading only the blocks below it.
+		if let Some((&range_start, BlockRangeState::Downloading { len, .. })) =
+			self.blocks.range_mut(..start).next_back()
+		{
+			*len = cmp::min(*len, start - range_start);
+		}
+
 		match self.blocks.get(&start) {
 			Some(&BlockRangeState::Downloading { .. }) => {
 				trace!(target: LOG_TARGET, "Inserting block data still marked as being downloaded: {}", start);
@@ -663,5 +670,92 @@ mod test {
 		// A peer advertising the maximum possible best block number must not overflow when
 		// cropping the request range to the peer's best, nor produce an empty range.
 		assert_eq!(bc.needed_blocks(peer, 40, u64::MAX, 0, 1, 200), Some(1..41));
+	}
+
+	fn ready_hashes(bc: &mut BlockCollection<Block>, from: u64) -> Vec<H256> {
+		bc.ready_blocks(from).iter().map(|b| b.block.hash).collect()
+	}
+
+	fn hashes(blocks: &[message::BlockData<Block>]) -> Vec<H256> {
+		blocks.iter().map(|b| b.hash).collect()
+	}
+
+	/// Blocks 1 to 64 are downloaded from two peers, and `peer0` could only fit the top 57 in its
+	/// response.
+	fn shared_range_truncated_by_peer0(
+	) -> (BlockCollection<Block>, Vec<message::BlockData<Block>>, PeerId, PeerId) {
+		let mut bc = BlockCollection::new();
+		let (peer0, peer1) = (PeerId::random(), PeerId::random());
+		let blocks = generate_blocks(65);
+
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 0, 5, 200), Some(1..65));
+		assert_eq!(bc.needed_blocks(peer1, 64, 1000, 0, 5, 200), Some(1..65));
+		bc.clear_peer_download(&peer0);
+		bc.insert(8, blocks[8..65].to_vec(), peer0);
+
+		(bc, blocks, peer0, peer1)
+	}
+
+	#[test]
+	fn truncated_response_shrinks_a_shared_range_to_the_missing_blocks() {
+		let (mut bc, blocks, peer0, peer1) = shared_range_truncated_by_peer0();
+		let peer2 = PeerId::random();
+
+		assert_eq!(bc.ready_blocks(1), vec![]);
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 0, 5, 200), Some(1..8));
+		assert_eq!(bc.needed_blocks(peer2, 64, 1000, 0, 5, 200), Some(1..8));
+
+		// The in-flight request of `peer1` for the whole range gets the same truncated response.
+		bc.clear_peer_download(&peer1);
+		bc.insert(8, blocks[8..65].to_vec(), peer1);
+		assert_eq!(bc.needed_blocks(peer1, 64, 1000, 0, 5, 200), Some(1..8));
+
+		bc.clear_peer_download(&peer2);
+		bc.insert(1, blocks[1..8].to_vec(), peer2);
+		assert_eq!(ready_hashes(&mut bc, 1), hashes(&blocks[1..65]));
+
+		// The other holders of the missing blocks have nothing left to release.
+		bc.clear_peer_download(&peer0);
+		bc.clear_peer_download(&peer1);
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 64, 5, 200), Some(65..129));
+	}
+
+	#[test]
+	fn response_truncated_again_shrinks_the_range_further() {
+		let (mut bc, blocks, peer0, _) = shared_range_truncated_by_peer0();
+
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 0, 5, 200), Some(1..8));
+		bc.clear_peer_download(&peer0);
+		bc.insert(5, blocks[5..8].to_vec(), peer0);
+
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 0, 5, 200), Some(1..5));
+		bc.clear_peer_download(&peer0);
+		bc.insert(1, blocks[1..5].to_vec(), peer0);
+		assert_eq!(ready_hashes(&mut bc, 1), hashes(&blocks[1..65]));
+	}
+
+	#[test]
+	fn shrunk_range_is_released_with_its_last_holder() {
+		let (mut bc, _, peer0, peer1) = shared_range_truncated_by_peer0();
+
+		// With one download per range the missing blocks stay reserved for `peer1`.
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 0, 1, 200), Some(65..129));
+		bc.clear_peer_download(&peer1);
+		assert_eq!(bc.needed_blocks(peer1, 64, 1000, 0, 1, 200), Some(1..8));
+	}
+
+	#[test]
+	fn truncated_response_from_the_only_holder_leaves_other_ranges_alone() {
+		let mut bc = BlockCollection::<Block>::new();
+		let (peer0, peer1) = (PeerId::random(), PeerId::random());
+		let blocks = generate_blocks(129);
+
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 0, 1, 200), Some(1..65));
+		assert_eq!(bc.needed_blocks(peer1, 64, 1000, 0, 1, 200), Some(65..129));
+		bc.clear_peer_download(&peer1);
+		bc.insert(72, blocks[72..129].to_vec(), peer1);
+
+		assert_eq!(bc.needed_blocks(peer1, 64, 1000, 0, 1, 200), Some(65..72));
+		assert_eq!(bc.needed_blocks(PeerId::random(), 64, 1000, 0, 2, 200), Some(1..65));
 	}
 }
