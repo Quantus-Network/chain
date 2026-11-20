@@ -126,6 +126,13 @@ impl<B: BlockT> BitswapRequestHandler<B> {
 		while let Some(request) = self.request_receiver.next().await {
 			let IncomingRequest { peer, payload, pending_response } = request;
 
+			// The network gave up on the request while it was queued: nobody is
+			// listening for the response, so do not spend the work on it.
+			if pending_response.is_canceled() {
+				debug!(target: LOG_TARGET, "Skipping expired bitswap request from {peer}.");
+				continue;
+			}
+
 			match self.handle_message(&peer, &payload) {
 				Ok(response) => {
 					let response = OutgoingResponse {

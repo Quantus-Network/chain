@@ -191,11 +191,7 @@ impl Bitswap {
 	}
 
 	/// Message received from remote peer.
-	async fn on_message_received(
-		&mut self,
-		peer: PeerId,
-		message: bytes::BytesMut,
-	) -> Result<(), Error> {
+	fn on_message_received(&mut self, peer: PeerId, message: bytes::BytesMut) -> Result<(), Error> {
 		tracing::trace!(target: LOG_TARGET, ?peer, "handle inbound message");
 
 		let message = schema::bitswap::Message::decode(message)?;
@@ -220,7 +216,7 @@ impl Bitswap {
 					.collect::<Vec<_>>();
 
 				if !cids.is_empty() {
-					let _ = self.event_tx.send(BitswapEvent::Request { peer, cids }).await;
+					self.emit(peer, BitswapEvent::Request { peer, cids });
 				}
 			}
 		}
@@ -289,11 +285,29 @@ impl Bitswap {
 			}
 
 			if !responses.is_empty() {
-				let _ = self.event_tx.send(BitswapEvent::Response { peer, responses }).await;
+				self.emit(peer, BitswapEvent::Response { peer, responses });
 			}
 		}
 
 		Ok(())
+	}
+
+	/// Hand `event` to the user without waiting for room in the channel.
+	///
+	/// The event loop below is the only thing polling the inbound substreams, and with
+	/// them the partial-frame deadlines that bound the memory a stalled peer can hold.
+	/// Blocking it on a slow user would suspend those deadlines for every peer, so a
+	/// full channel drops the event instead; Bitswap is best effort and the peer can ask
+	/// again.
+	fn emit(&self, peer: PeerId, event: BitswapEvent) {
+		if let Err(error) = self.event_tx.try_send(event) {
+			tracing::debug!(
+				target: LOG_TARGET,
+				?peer,
+				?error,
+				"user is not keeping up with bitswap events, dropping event",
+			);
+		}
 	}
 
 	/// Handle opened outbound substream.
@@ -528,7 +542,7 @@ impl Bitswap {
 				},
 				Some((peer, message)) = self.inbound.next(), if !self.inbound.is_empty() => {
 					match message {
-						Ok(message) => if let Err(e) = self.on_message_received(peer, message).await {
+						Ok(message) => if let Err(e) = self.on_message_received(peer, message) {
 							tracing::trace!(
 								target: LOG_TARGET,
 								?peer,
@@ -1073,5 +1087,50 @@ mod tests {
 		assert_eq!(batch.collect::<Vec<_>>(), chunk2);
 
 		assert!(extract_next_batch(&mut blocks_deque, max_size).is_none());
+	}
+
+	/// A user that does not keep up with the events must not stall the event loop,
+	/// which is the only thing polling the inbound substreams and their
+	/// partial-frame deadlines: events that do not fit in the channel are dropped.
+	#[tokio::test]
+	async fn full_event_channel_drops_events_instead_of_blocking() {
+		let (mut bitswap, _manager, _tx) = make_bitswap();
+		let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(1);
+		bitswap.event_tx = event_tx;
+
+		let peer = PeerId::random();
+		let request = |block: &[u8]| {
+			bytes::BytesMut::from(
+				schema::bitswap::Message {
+					wantlist: Some(schema::bitswap::Wantlist {
+						entries: vec![schema::bitswap::wantlist::Entry {
+							block: cid(block).to_bytes(),
+							priority: 1,
+							cancel: false,
+							want_type: WantType::Block as i32,
+							send_dont_have: false,
+						}],
+						full: false,
+					}),
+					..Default::default()
+				}
+				.encode_to_vec()
+				.as_slice(),
+			)
+		};
+
+		// The first request fills the channel; the second does not fit and would have
+		// blocked the loop until the user read the first one.
+		bitswap.on_message_received(peer, request(&[0x01])).unwrap();
+		bitswap.on_message_received(peer, request(&[0x02])).unwrap();
+
+		match event_rx.try_recv() {
+			Ok(BitswapEvent::Request { peer: from, cids }) => {
+				assert_eq!(from, peer);
+				assert_eq!(cids, vec![(cid(&[0x01]), WantType::Block)]);
+			},
+			event => panic!("unexpected event: {event:?}"),
+		}
+		assert!(event_rx.try_recv().is_err());
 	}
 }

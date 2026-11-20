@@ -775,8 +775,19 @@ async fn read_handshake_frame<T: AsyncRead + AsyncWrite + Unpin>(
 		return Err(NegotiationError::InvalidHandshakeFrameLength(size));
 	}
 
-	let mut message = BytesMut::zeroed(size as usize);
-	io.read_exact(&mut message).await?;
+	// Grow with bytes that arrive. The length is already capped at
+	// HANDSHAKE_BUFFER_SIZE, but zeroing that size up front commits it
+	// before the peer sends a payload.
+	let size = size as usize;
+	let mut message = BytesMut::new();
+	let mut chunk = [0u8; 1024];
+	let mut remaining = size;
+	while remaining > 0 {
+		let n = remaining.min(chunk.len());
+		io.read_exact(&mut chunk[..n]).await?;
+		message.extend_from_slice(&chunk[..n]);
+		remaining -= n;
+	}
 	Ok(message)
 }
 
@@ -1018,5 +1029,76 @@ mod tests {
 	#[tokio::test]
 	async fn handshake_rejects_undersized_first_message() {
 		expect_length_prefix_rejected(protocol::ML_KEM_768_PUBLIC_KEY_SIZE as u16 - 1).await;
+	}
+
+	/// A peer that sends only an in-range length must not make the reader ask
+	/// the socket for that many bytes.
+	#[tokio::test]
+	async fn handshake_frame_does_not_read_the_declared_length_ahead() {
+		use futures::io::{AsyncRead, AsyncWrite};
+		use std::{
+			collections::VecDeque,
+			io,
+			pin::Pin,
+			sync::{
+				atomic::{AtomicUsize, Ordering},
+				Arc,
+			},
+			task::{Context, Poll},
+		};
+
+		struct PrefixOnly {
+			data: VecDeque<u8>,
+			largest_read: Arc<AtomicUsize>,
+		}
+
+		impl AsyncRead for PrefixOnly {
+			fn poll_read(
+				self: Pin<&mut Self>,
+				_cx: &mut Context<'_>,
+				buf: &mut [u8],
+			) -> Poll<io::Result<usize>> {
+				let this = self.get_mut();
+				this.largest_read.fetch_max(buf.len(), Ordering::Relaxed);
+				if this.data.is_empty() {
+					return Poll::Pending;
+				}
+				let n = buf.len().min(this.data.len());
+				for (slot, byte) in buf.iter_mut().zip(this.data.drain(..n)) {
+					*slot = byte;
+				}
+				Poll::Ready(Ok(n))
+			}
+		}
+
+		impl AsyncWrite for PrefixOnly {
+			fn poll_write(
+				self: Pin<&mut Self>,
+				_cx: &mut Context<'_>,
+				buf: &[u8],
+			) -> Poll<io::Result<usize>> {
+				Poll::Ready(Ok(buf.len()))
+			}
+
+			fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+				Poll::Ready(Ok(()))
+			}
+
+			fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+				Poll::Ready(Ok(()))
+			}
+		}
+
+		let declared = 4_000u16;
+		let largest = Arc::new(AtomicUsize::new(0));
+		let mut io = PrefixOnly {
+			data: declared.to_be_bytes().into_iter().collect(),
+			largest_read: largest.clone(),
+		};
+		let mut fut = std::pin::pin!(read_handshake_frame(&mut io));
+		assert!(futures::poll!(fut.as_mut()).is_pending());
+		let seen = largest.load(Ordering::Relaxed);
+		assert!(seen > 0 && seen <= 1024, "body read asked for {seen} bytes");
+		assert!(seen < declared as usize);
 	}
 }

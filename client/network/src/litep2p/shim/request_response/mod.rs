@@ -32,7 +32,12 @@ use crate::{
 	ProtocolName,
 };
 
-use futures::{channel::oneshot, future::BoxFuture, stream::FuturesUnordered, StreamExt};
+use futures::{
+	channel::oneshot,
+	future::{AbortHandle, Abortable, Aborted, BoxFuture},
+	stream::FuturesUnordered,
+	StreamExt,
+};
 use litep2p::{
 	error::{ImmediateDialError, NegotiationError, SubstreamError},
 	protocol::request_response::{
@@ -207,9 +212,18 @@ pub struct RequestResponseProtocol {
 	pending_inbound_responses: HashMap<RequestId, PendingRequest>,
 
 	/// Pending outbound responses.
+	///
+	/// Each future waits for the request handler's answer. It is aborted when litep2p
+	/// reports that it gave up on the request, which drops the handler's response
+	/// channel so the handler can skip the request if it has not started on it yet.
 	pending_outbound_responses: FuturesUnordered<
-		BoxFuture<'static, (litep2p::PeerId, RequestId, Result<OutgoingResponse, ()>, Instant)>,
+		Abortable<
+			BoxFuture<'static, (litep2p::PeerId, RequestId, Result<OutgoingResponse, ()>, Instant)>,
+		>,
 	>,
+
+	/// Abort handles of the waits in `pending_outbound_responses`, by request.
+	pending_outbound_aborts: HashMap<RequestId, AbortHandle>,
 
 	/// RX channel for receiving info for outbound requests.
 	request_rx: TracingUnboundedReceiver<OutboundRequest>,
@@ -245,6 +259,7 @@ impl RequestResponseProtocol {
 			protocol: protocol.clone(),
 			pending_inbound_responses: HashMap::new(),
 			pending_outbound_responses: FuturesUnordered::new(),
+			pending_outbound_aborts: HashMap::new(),
 			metrics: RequestResponseMetrics::new(metrics, protocol),
 		}
 	}
@@ -338,9 +353,14 @@ impl RequestResponseProtocol {
 			pending_response: tx,
 		}) {
 			Ok(_) => {
-				self.pending_outbound_responses.push(Box::pin(async move {
-					(peer, request_id, rx.await.map_err(|_| ()), Instant::now())
-				}));
+				let (abort_handle, abort_registration) = AbortHandle::new_pair();
+				self.pending_outbound_aborts.insert(request_id, abort_handle);
+				self.pending_outbound_responses.push(Abortable::new(
+					Box::pin(async move {
+						(peer, request_id, rx.await.map_err(|_| ()), Instant::now())
+					}),
+					abort_registration,
+				));
 			},
 			Err(error) => {
 				log::trace!(
@@ -352,6 +372,26 @@ impl RequestResponseProtocol {
 				self.handle.reject_request(request_id);
 				self.metrics.register_inbound_request_failure(error.to_string().as_ref());
 			},
+		}
+	}
+
+	/// litep2p gave up on an inbound request before the handler answered it: the
+	/// response wait timed out or the peer disconnected.
+	///
+	/// The request may still be queued for, or being processed by, the handler.
+	/// Aborting the wait for its answer drops the handler's response channel, which
+	/// lets the handler skip the request if it has not started on it yet. A response
+	/// could not be delivered any more either way.
+	fn on_inbound_request_expired(&mut self, peer: litep2p::PeerId, request_id: RequestId) {
+		log::debug!(
+			target: LOG_TARGET,
+			"{}: request ({request_id:?}) from {peer:?} expired before it was answered",
+			self.protocol,
+		);
+
+		if let Some(abort_handle) = self.pending_outbound_aborts.remove(&request_id) {
+			abort_handle.abort();
+			self.metrics.register_inbound_request_failure("expired");
 		}
 	}
 
@@ -568,16 +608,23 @@ impl RequestResponseProtocol {
 					Some(RequestResponseEvent::RequestFailed { peer, request_id, error }) => {
 						self.on_request_failed(peer, request_id, error);
 					},
+					Some(RequestResponseEvent::InboundRequestExpired { peer, request_id }) => {
+						self.on_inbound_request_expired(peer, request_id);
+					},
 				},
 				event = self.pending_outbound_responses.next(), if !self.pending_outbound_responses.is_empty() => match event {
 					None => return,
-					Some((peer, request_id, Err(()), _)) => {
+					// The wait was aborted by `on_inbound_request_expired`.
+					Some(Err(Aborted)) => {},
+					Some(Ok((peer, request_id, Err(()), _))) => {
 						log::debug!(target: LOG_TARGET, "{}: reject request ({request_id:?}) from {peer:?}", self.protocol);
 
+						self.pending_outbound_aborts.remove(&request_id);
 						self.handle.reject_request(request_id);
 						self.metrics.register_inbound_request_failure("rejected");
 					}
-					Some((peer, request_id, Ok(response), started)) => {
+					Some(Ok((peer, request_id, Ok(response), started))) => {
+						self.pending_outbound_aborts.remove(&request_id);
 						self.on_outbound_response(peer, request_id, response, started);
 					}
 				},

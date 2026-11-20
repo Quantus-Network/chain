@@ -42,6 +42,7 @@ use tokio::{
 	},
 	time::sleep,
 };
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use std::{
 	collections::{hash_map::Entry, HashMap, HashSet},
@@ -70,9 +71,31 @@ const LOG_TARGET: &str = "litep2p::request-response::protocol";
 /// Default request timeout.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Inbound requests one peer may have in flight on this protocol, from the
+/// substream being accepted until its response has been written or the request
+/// rejected or timed out.
+const MAX_INBOUND_REQUESTS_PER_PEER: usize = 4;
+
 /// Pending request.
 type PendingRequest =
 	(PeerId, RequestId, Option<ProtocolName>, Result<Vec<u8>, RequestResponseError>);
+
+/// Outcome of reading an inbound request body: the peer, the request, the body or
+/// the error that ended the read, the substream to answer on and the token that
+/// cancels the rest of the request's lifecycle.
+type InboundRequestBody =
+	(PeerId, RequestId, Result<BytesMut, SubstreamError>, Substream, CancellationToken);
+
+/// How an inbound request handed to the user left the response lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundOutcome {
+	/// The user answered or rejected the request.
+	Answered,
+
+	/// The response wait timed out or the connection closed before the user
+	/// answered. The user has not been told yet and may still be working on it.
+	Expired,
+}
 
 /// Request context.
 struct RequestContext {
@@ -101,13 +124,37 @@ impl RequestContext {
 	}
 }
 
+/// An inbound request a peer has in flight.
+struct InboundRequest {
+	/// Fallback protocol, if the substream was negotiated with one.
+	fallback: Option<ProtocolName>,
+
+	/// Cancels the request's body read or response wait when the entry is dropped,
+	/// which happens when the connection closes before the request is done.
+	_cancel: DropGuard,
+}
+
+impl InboundRequest {
+	/// Register a new inbound request and return the token its futures watch.
+	fn new(fallback: Option<ProtocolName>) -> (Self, CancellationToken) {
+		let token = CancellationToken::new();
+		(Self { fallback, _cancel: token.clone().drop_guard() }, token)
+	}
+}
+
 /// Peer context.
 struct PeerContext {
 	/// Active requests.
 	active: HashSet<RequestId>,
 
-	/// Active inbound requests and their fallback names.
-	active_inbound: HashMap<RequestId, Option<ProtocolName>>,
+	/// Active inbound requests.
+	///
+	/// A request stays here from the substream being accepted until its response has
+	/// been written or it was rejected or timed out. Dropping the context, when the
+	/// connection closes, cancels every request still in flight: a response can no
+	/// longer reach the peer, and a reconnecting peer must not have the old requests
+	/// still running next to a fresh set.
+	active_inbound: HashMap<RequestId, InboundRequest>,
 }
 
 impl PeerContext {
@@ -139,7 +186,11 @@ pub(crate) struct RequestResponseProtocol {
 	///
 	/// If the substream is rejected by the local node, the `oneshot::Sender` is dropped which
 	/// notifies the future that the request should be rejected by closing the substream.
-	pending_outbound_responses: FuturesUnordered<BoxFuture<'static, ()>>,
+	///
+	/// Resolves to the peer and request whose per-peer inbound slot is released, and
+	/// whether the user still has to be told that the request is over.
+	pending_outbound_responses:
+		FuturesUnordered<BoxFuture<'static, (PeerId, RequestId, InboundOutcome)>>,
 
 	/// Pending outbound cancellation handles.
 	pending_outbound_cancels: HashMap<RequestId, oneshot::Sender<()>>,
@@ -148,9 +199,7 @@ pub(crate) struct RequestResponseProtocol {
 	pending_inbound: FuturesUnordered<BoxFuture<'static, PendingRequest>>,
 
 	/// Pending inbound requests.
-	pending_inbound_requests: FuturesStream<
-		BoxFuture<'static, (PeerId, RequestId, Result<BytesMut, SubstreamError>, Substream)>,
-	>,
+	pending_inbound_requests: FuturesStream<BoxFuture<'static, InboundRequestBody>>,
 
 	/// Pending dials for outbound requests.
 	pending_dials: HashMap<PeerId, RequestContext>,
@@ -281,6 +330,7 @@ impl RequestResponseProtocol {
 		// Remove any pending outbound substreams for this peer.
 		self.pending_outbound.retain(|_, context| context.peer != peer);
 
+		// Dropping the context cancels the peer's in-flight inbound requests.
 		let Some(context) = self.peers.remove(&peer) else {
 			tracing::error!(
 				target: LOG_TARGET,
@@ -440,20 +490,28 @@ impl RequestResponseProtocol {
 		request_id: RequestId,
 		request: Result<BytesMut, SubstreamError>,
 		mut substream: Substream,
+		cancel: CancellationToken,
 	) -> crate::Result<()> {
 		// The peer will no longer exist if the connection was closed before processing the request.
 		let peer_context = self.peers.get_mut(&peer).ok_or(Error::PeerDoesntExist(peer))?;
-		let fallback = peer_context.active_inbound.remove(&request_id).ok_or_else(|| {
-			tracing::debug!(
-				target: LOG_TARGET,
-				?peer,
-				protocol = %self.protocol,
-				?request_id,
-				"no active inbound request",
-			);
+		// The slot stays taken until the response future below resolves, so a peer
+		// cannot run more than `MAX_INBOUND_REQUESTS_PER_PEER` requests through the
+		// whole inbound lifecycle by sending the next body as soon as one is read.
+		let fallback = peer_context
+			.active_inbound
+			.get(&request_id)
+			.map(|request| request.fallback.clone())
+			.ok_or_else(|| {
+				tracing::debug!(
+					target: LOG_TARGET,
+					?peer,
+					protocol = %self.protocol,
+					?request_id,
+					"no active inbound request",
+				);
 
-			Error::InvalidState
-		})?;
+				Error::InvalidState
+			})?;
 
 		let protocol = self.protocol.clone();
 
@@ -474,6 +532,7 @@ impl RequestResponseProtocol {
 				?request,
 				"failed to read request from substream",
 			);
+			peer_context.active_inbound.remove(&request_id);
 			return Err(Error::InvalidData);
 		};
 
@@ -489,8 +548,38 @@ impl RequestResponseProtocol {
 		) = oneshot::channel();
 
 		self.pending_outbound_responses.push(Box::pin(async move {
-			match rx.await {
+			// The user's answer is bounded by the same timeout as the body read
+			// and the response write, so the per-peer slot is always returned.
+			// Losing the connection ends the wait at once: the response could
+			// not be delivered anyway.
+			let answer = tokio::select! {
+				biased;
+				_ = cancel.cancelled() => {
+					tracing::debug!(
+						target: LOG_TARGET,
+						?peer,
+						%protocol,
+						?request_id,
+						"connection closed while waiting for response",
+					);
+					return (peer, request_id, InboundOutcome::Expired);
+				},
+				answer = tokio::time::timeout(timeout, rx) => answer,
+			};
+
+			let outcome = match answer {
 				Err(_) => {
+					tracing::debug!(
+						target: LOG_TARGET,
+						?peer,
+						%protocol,
+						?request_id,
+						"timed out while waiting for response",
+					);
+					let _ = substream.close().await;
+					InboundOutcome::Expired
+				},
+				Ok(Err(_)) => {
 					tracing::debug!(
 						target: LOG_TARGET,
 						?peer,
@@ -499,8 +588,9 @@ impl RequestResponseProtocol {
 						"request rejected",
 					);
 					let _ = substream.close().await;
+					InboundOutcome::Answered
 				},
-				Ok((response, mut feedback)) => {
+				Ok(Ok((response, mut feedback))) => {
 					tracing::trace!(
 						target: LOG_TARGET,
 						?peer,
@@ -531,8 +621,11 @@ impl RequestResponseProtocol {
 							"failed to send request to peer",
 						),
 					}
+					InboundOutcome::Answered
 				},
-			}
+			};
+
+			(peer, request_id, outcome)
 		}));
 
 		self.event_tx
@@ -545,6 +638,31 @@ impl RequestResponseProtocol {
 			})
 			.await
 			.map_err(From::from)
+	}
+
+	/// An inbound request has been answered, rejected, timed out or lost its
+	/// connection: release its per-peer slot. The peer may have disconnected, or
+	/// reconnected with a fresh context, in the meantime; request ids are never
+	/// reused, so the release is then a no-op.
+	///
+	/// If the request expired without the user answering, the user is told so it
+	/// can drop whatever work it still has queued for it.
+	async fn on_inbound_request_finished(
+		&mut self,
+		peer: PeerId,
+		request_id: RequestId,
+		outcome: InboundOutcome,
+	) {
+		if let Some(context) = self.peers.get_mut(&peer) {
+			context.active_inbound.remove(&request_id);
+		}
+
+		if outcome == InboundOutcome::Expired {
+			let _ = self
+				.event_tx
+				.send(InnerRequestResponseEvent::InboundRequestExpired { peer, request_id })
+				.await;
+		}
 	}
 
 	/// Remote opened a substream to local node.
@@ -579,21 +697,45 @@ impl RequestResponseProtocol {
 		//
 		// when user responds to the request, this is used to associate the response with the
 		// correct substream.
+		if self.peers.get(&peer).ok_or(Error::PeerDoesntExist(peer))?.active_inbound.len() >=
+			MAX_INBOUND_REQUESTS_PER_PEER
+		{
+			tracing::debug!(
+				target: LOG_TARGET,
+				?peer,
+				protocol = %self.protocol,
+				limit = MAX_INBOUND_REQUESTS_PER_PEER,
+				"rejecting inbound request, peer already has too many in flight",
+			);
+			let _ = substream.close().await;
+			return Ok(());
+		}
+
 		let request_id = self.next_request_id();
+		let (inbound_request, cancel) = InboundRequest::new(fallback);
 		self.peers
 			.get_mut(&peer)
 			.ok_or(Error::PeerDoesntExist(peer))?
 			.active_inbound
-			.insert(request_id, fallback);
+			.insert(request_id, inbound_request);
 
+		let timeout = self.timeout;
 		self.pending_inbound_requests.push(Box::pin(async move {
-			let request = match substream.next().await {
-				Some(Ok(request)) => Ok(request),
-				Some(Err(error)) => Err(error),
-				None => Err(SubstreamError::ConnectionClosed),
+			// Cover the body read. The same timeout already bounds sending the
+			// request and writing the response; without it a prefix-only peer
+			// holds the stream until the connection closes.
+			let request = tokio::select! {
+				biased;
+				_ = cancel.cancelled() => Err(SubstreamError::ConnectionClosed),
+				body = tokio::time::timeout(timeout, substream.next()) => match body {
+					Ok(Some(Ok(request))) => Ok(request),
+					Ok(Some(Err(error))) => Err(error),
+					Ok(None) => Err(SubstreamError::ConnectionClosed),
+					Err(_) => Err(SubstreamError::IoError(ErrorKind::TimedOut)),
+				},
 			};
 
-			(peer, request_id, request, substream)
+			(peer, request_id, request, substream, cancel)
 		}));
 
 		Ok(())
@@ -1001,12 +1143,16 @@ impl RequestResponseProtocol {
 				}
 
 				// These are inbound requests waiting for the user to respond, then for the substream to send the response.
-				_ = self.pending_outbound_responses.next(), if !self.pending_outbound_responses.is_empty() => {}
+				event = self.pending_outbound_responses.next(), if !self.pending_outbound_responses.is_empty() => {
+					if let Some((peer, request_id, outcome)) = event {
+						self.on_inbound_request_finished(peer, request_id, outcome).await;
+					}
+				}
 
 				// Inbound requests that are moved to `pending_outbound_responses`.
 				event = self.pending_inbound_requests.next(), if !self.pending_inbound_requests.is_empty() => match event {
-					Some((peer, request_id, request, substream)) => {
-						if let Err(error) = self.on_inbound_request(peer, request_id, request, substream).await {
+					Some((peer, request_id, request, substream, cancel)) => {
+						if let Err(error) = self.on_inbound_request(peer, request_id, request, substream, cancel).await {
 							tracing::debug!(
 								target: LOG_TARGET,
 								?peer,
