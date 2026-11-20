@@ -7785,6 +7785,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "quickcheck-ext"
+version = "0.1.0"
+dependencies = [
+ "num-traits",
+ "quickcheck",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13369,14 +13377,13 @@ dependencies = [
 [[package]]
 name = "yamux"
 version = "0.13.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1991f6690292030e31b0144d73f5e8368936c58e45e7068254f7138b23b00672"
 dependencies = [
  "futures",
  "log",
  "nohash-hasher",
  "parking_lot",
  "pin-project",
+ "quickcheck-ext",
  "rand 0.9.5",
  "static_assertions",
  "web-time",
