@@ -58,14 +58,23 @@ const LOG_TARGET: &str = "litep2p::substream";
 /// honest peer to finish the largest frame any protocol accepts over a slow link.
 pub const PARTIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// A read stalled with a frame in progress: arm the frame's deadline the first time,
-/// and report whether it has passed.
-fn poll_partial_frame_deadline(
+/// How long queued frames may go without the transport accepting a single byte of them.
+///
+/// Once the remote stops reading, the multiplexer window fills and every frame queued
+/// on the substream stays in memory while the peer looks connected. Unlike
+/// [`PARTIAL_FRAME_TIMEOUT`] the deadline restarts whenever bytes are written: a slow
+/// reader is legitimate and costs at most the 64 KiB backpressure boundary, so only a
+/// peer that makes no progress at all is cut off.
+pub const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Arm `deadline` for `timeout` if it is not armed yet, and report whether it has passed.
+fn poll_deadline(
 	deadline: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+	timeout: Duration,
 	cx: &mut Context<'_>,
 ) -> Poll<()> {
 	deadline
-		.get_or_insert_with(|| Box::pin(tokio::time::sleep(PARTIAL_FRAME_TIMEOUT)))
+		.get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)))
 		.as_mut()
 		.poll(cx)
 }
@@ -225,6 +234,10 @@ pub struct Substream {
 	/// Protocol codec.
 	codec: ProtocolCodec,
 
+	/// Tighter limit on the frames read from this substream than the codec's, if any.
+	/// See [`Self::limit_reads_to()`].
+	max_read_size: Option<usize>,
+
 	pending_out_frames: VecDeque<Bytes>,
 	pending_out_bytes: usize,
 	pending_out_frame: Option<Bytes>,
@@ -238,6 +251,10 @@ pub struct Substream {
 	/// frame in progress, cleared when the frame is emitted. See
 	/// [`PARTIAL_FRAME_TIMEOUT`].
 	frame_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+
+	/// Deadline for the transport to accept more of the queued frames: armed when a
+	/// write stalls, cleared whenever bytes are written. See [`WRITE_STALL_TIMEOUT`].
+	write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
 
 	size_vec: BytesMut,
 }
@@ -265,12 +282,14 @@ impl Substream {
 			peer,
 			substream,
 			codec,
+			max_read_size: None,
 			substream_id,
 			read_buffer: BytesMut::zeroed(1024),
 			offset: 0usize,
 			pending_frames: VecDeque::new(),
 			current_frame_size: None,
 			frame_deadline: None,
+			write_deadline: None,
 			pending_out_bytes: 0usize,
 			pending_out_frames: VecDeque::new(),
 			pending_out_frame: None,
@@ -315,6 +334,44 @@ impl Substream {
 		Self::new(peer, substream_id, SubstreamType::Mock(substream), ProtocolCodec::Unspecified)
 	}
 
+	/// Create new [`Substream`] over an in-memory duplex, framed with `codec`.
+	#[cfg(test)]
+	pub(crate) fn new_io(
+		peer: PeerId,
+		substream_id: SubstreamId,
+		io: tokio::io::DuplexStream,
+		codec: ProtocolCodec,
+	) -> Self {
+		Self::new(peer, substream_id, SubstreamType::Io(io), codec)
+	}
+
+	/// Reject inbound frames above `max_size`, from their length prefix, even if the
+	/// codec allows larger frames. `None` leaves the current limit as it is.
+	///
+	/// A protocol's codec is shared by both directions, but what a peer may send is
+	/// often much smaller than what it may receive: a request-response protocol accepts
+	/// large responses and small requests. Frames the local node writes are unaffected.
+	pub fn limit_reads_to(&mut self, max_size: Option<usize>) {
+		self.max_read_size = match (self.max_read_size, max_size) {
+			(Some(current), Some(new)) => Some(current.min(new)),
+			(current, new) => new.or(current),
+		};
+	}
+
+	/// Remove the limit set with [`Self::limit_reads_to()`], leaving the codec's limit.
+	pub fn clear_read_limit(&mut self) {
+		self.max_read_size = None;
+	}
+
+	/// Largest frame accepted from the peer: the codec's limit, tightened by
+	/// [`Self::limit_reads_to()`].
+	fn max_read_size(&self, codec_max_size: Option<usize>) -> Option<usize> {
+		match (self.max_read_size, codec_max_size) {
+			(Some(read), Some(codec)) => Some(read.min(codec)),
+			(read, codec) => read.or(codec),
+		}
+	}
+
 	/// The frame being read stayed incomplete past [`PARTIAL_FRAME_TIMEOUT`].
 	fn partial_frame_timed_out(&self) -> SubstreamError {
 		tracing::debug!(
@@ -324,6 +381,18 @@ impl Substream {
 			received = self.read_buffer.len(),
 			declared = ?self.current_frame_size,
 			"frame stayed incomplete past the partial-frame deadline",
+		);
+		SubstreamError::IoError(ErrorKind::TimedOut)
+	}
+
+	/// The transport accepted none of the queued frames for [`WRITE_STALL_TIMEOUT`].
+	fn write_stalled(&self) -> SubstreamError {
+		tracing::debug!(
+			target: LOG_TARGET,
+			peer = ?self.peer,
+			substream_id = ?self.substream_id,
+			queued = self.pending_out_bytes,
+			"remote peer has not read from the substream past the write-stall deadline",
 		);
 		SubstreamError::IoError(ErrorKind::TimedOut)
 	}
@@ -515,8 +584,9 @@ impl Stream for Substream {
 						Poll::Ready(result) => result,
 						Poll::Pending if this.offset == 0 => return Poll::Pending,
 						Poll::Pending => {
-							futures::ready!(poll_partial_frame_deadline(
+							futures::ready!(poll_deadline(
 								&mut this.frame_deadline,
+								PARTIAL_FRAME_TIMEOUT,
 								cx
 							));
 							return Poll::Ready(Some(Err(this.partial_frame_timed_out())));
@@ -552,6 +622,7 @@ impl Stream for Substream {
 					}
 				},
 				ProtocolCodec::UnsignedVarint(max_size) => {
+					let max_size = this.max_read_size(max_size);
 					loop {
 						// return all pending frames first
 						if let Some(frame) = this.pending_frames.pop_front() {
@@ -582,8 +653,9 @@ impl Stream for Substream {
 									match poll_read!(&mut this.substream, cx, &mut read_buf) {
 										Poll::Ready(result) => result,
 										Poll::Pending => {
-											futures::ready!(poll_partial_frame_deadline(
+											futures::ready!(poll_deadline(
 												&mut this.frame_deadline,
+												PARTIAL_FRAME_TIMEOUT,
 												cx
 											));
 											return Poll::Ready(Some(Err(
@@ -627,8 +699,9 @@ impl Stream for Substream {
 										// substream never times out here.
 										Poll::Pending if this.offset == 0 => return Poll::Pending,
 										Poll::Pending => {
-											futures::ready!(poll_partial_frame_deadline(
+											futures::ready!(poll_deadline(
 												&mut this.frame_deadline,
+												PARTIAL_FRAME_TIMEOUT,
 												cx
 											));
 											return Poll::Ready(Some(Err(
@@ -770,11 +843,20 @@ impl Sink<Bytes> for Substream {
 
 			match poll_write!(&mut self.substream, cx, &pending_frame) {
 				Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into())),
+				// The frame is still queued, so the sink is not flushed. Reporting `Ready`
+				// here would also defeat the backpressure in `poll_ready()`, letting
+				// `pending_out_frames` grow without bound for a peer that stops reading.
 				Poll::Pending => {
 					self.pending_out_frame = Some(pending_frame);
-					break;
+					futures::ready!(poll_deadline(
+						&mut self.write_deadline,
+						WRITE_STALL_TIMEOUT,
+						cx
+					));
+					return Poll::Ready(Err(self.write_stalled()));
 				},
 				Poll::Ready(Ok(nwritten)) => {
+					self.write_deadline = None;
 					pending_frame.advance(nwritten);
 
 					// The number of pending bytes is reduced by the number of bytes written
@@ -885,6 +967,7 @@ mod tests {
 	use super::*;
 	use crate::{mock::substream::MockSubstream, PeerId};
 	use futures::{SinkExt, StreamExt};
+	use tokio::io::AsyncReadExt;
 
 	#[test]
 	fn add_substream() {
@@ -1110,10 +1193,10 @@ mod tests {
 	}
 
 	fn framed_substream(io: tokio::io::DuplexStream, max_size: Option<usize>) -> Substream {
-		Substream::new(
+		Substream::new_io(
 			PeerId::random(),
 			SubstreamId::from(0usize),
-			SubstreamType::Io(io),
+			io,
 			ProtocolCodec::UnsignedVarint(max_size),
 		)
 	}
@@ -1121,6 +1204,105 @@ mod tests {
 	fn length_prefix(len: usize) -> Vec<u8> {
 		let mut buffer = unsigned_varint::encode::usize_buffer();
 		unsigned_varint::encode::usize(len, &mut buffer).to_vec()
+	}
+
+	#[tokio::test]
+	async fn flush_is_pending_until_every_queued_frame_is_written() {
+		let (server, mut client) = tokio::io::duplex(1024);
+		let mut substream = framed_substream(server, Some(1024 * 1024));
+
+		// Four frames of 1 KiB each; the duplex holds 1 KiB, so the peer must read before
+		// the flush can complete.
+		for _ in 0..4 {
+			substream.start_send_unpin(Bytes::from(vec![7u8; 1024])).unwrap();
+		}
+		assert!(futures::poll!(SinkExt::flush(&mut substream)).is_pending());
+
+		let mut sink = vec![0u8; 4 * (1024 + 2)];
+		let reader = tokio::spawn(async move {
+			client.read_exact(&mut sink).await.unwrap();
+			sink
+		});
+
+		SinkExt::flush(&mut substream).await.unwrap();
+		assert!(reader.await.unwrap().ends_with(&[7u8; 1024]));
+	}
+
+	#[tokio::test]
+	async fn backpressure_stops_accepting_frames_while_the_peer_does_not_read() {
+		let (server, _client) = tokio::io::duplex(1024);
+		let mut substream = framed_substream(server, Some(1024 * 1024));
+
+		// Queue more than `BACKPRESSURE_BOUNDARY` without the peer reading any of it.
+		for _ in 0..(BACKPRESSURE_BOUNDARY / 1024 + 1) {
+			substream.start_send_unpin(Bytes::from(vec![7u8; 1024])).unwrap();
+		}
+
+		assert!(futures::poll!(futures::future::poll_fn(|cx| substream.poll_ready_unpin(cx)))
+			.is_pending());
+	}
+
+	/// A peer that stops reading fails the flush once `WRITE_STALL_TIMEOUT` passes
+	/// without a byte being written, however much is queued.
+	#[tokio::test(start_paused = true)]
+	async fn flush_fails_when_the_peer_stops_reading() {
+		let (server, _client) = tokio::io::duplex(1024);
+		let mut substream = framed_substream(server, Some(1024 * 1024));
+		substream.start_send_unpin(Bytes::from(vec![7u8; 4096])).unwrap();
+
+		assert!(futures::poll!(SinkExt::flush(&mut substream)).is_pending());
+		tokio::time::advance(WRITE_STALL_TIMEOUT - Duration::from_secs(1)).await;
+		assert!(futures::poll!(SinkExt::flush(&mut substream)).is_pending());
+		tokio::time::advance(Duration::from_secs(1)).await;
+		assert!(matches!(
+			futures::poll!(SinkExt::flush(&mut substream)),
+			Poll::Ready(Err(SubstreamError::IoError(ErrorKind::TimedOut)))
+		));
+	}
+
+	/// A peer that reads slowly but steadily keeps resetting the deadline, even though
+	/// the queue never empties.
+	#[tokio::test(start_paused = true)]
+	async fn slow_but_steady_reader_never_stalls_the_flush() {
+		let (server, mut client) = tokio::io::duplex(1024);
+		let mut substream = framed_substream(server, Some(1024 * 1024));
+		substream.start_send_unpin(Bytes::from(vec![7u8; 64 * 1024])).unwrap();
+
+		let mut chunk = vec![0u8; 1024];
+		for _ in 0..8 {
+			assert!(futures::poll!(SinkExt::flush(&mut substream)).is_pending());
+			tokio::time::advance(WRITE_STALL_TIMEOUT - Duration::from_secs(1)).await;
+			client.read_exact(&mut chunk).await.unwrap();
+		}
+		assert!(futures::poll!(SinkExt::flush(&mut substream)).is_pending());
+	}
+
+	/// `limit_reads_to` rejects a frame above the read limit from its prefix even
+	/// though the codec would accept it, admits frames up to the limit, and leaves
+	/// writes at the codec's limit.
+	#[tokio::test]
+	async fn read_limit_tightens_the_codec_for_inbound_frames_only() {
+		let (mut client, server) = tokio::io::duplex(4096);
+		let mut substream = framed_substream(server, Some(1024));
+		substream.limit_reads_to(Some(16));
+		// Looser or absent limits do not loosen it.
+		substream.limit_reads_to(Some(64));
+		substream.limit_reads_to(None);
+
+		let mut frame = length_prefix(16);
+		frame.extend_from_slice(&[7u8; 16]);
+		client.write_all(&frame).await.unwrap();
+		assert_eq!(substream.next().await.unwrap().unwrap().as_ref(), &[7u8; 16]);
+
+		// Only the prefix is sent: the rejection must not wait for a payload.
+		client.write_all(&length_prefix(17)).await.unwrap();
+		assert!(matches!(substream.next().await, Some(Err(SubstreamError::ReadFailure(Some(_))))));
+
+		// The local node may still write frames up to the codec's limit.
+		substream.send_framed(Bytes::from(vec![1u8; 1024])).await.unwrap();
+		let mut prefix = [0u8; 2];
+		client.read_exact(&mut prefix).await.unwrap();
+		assert_eq!(unsigned_varint::decode::usize(&prefix).unwrap().0, 1024);
 	}
 
 	#[tokio::test]

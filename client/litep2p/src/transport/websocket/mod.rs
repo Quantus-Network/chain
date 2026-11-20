@@ -274,10 +274,15 @@ impl WebSocketTransport {
 
 			Ok((
 				address,
-				tokio_tungstenite::client_async_tls(url, stream)
-					.await
-					.map_err(NegotiationError::WebSocket)?
-					.0,
+				tokio_tungstenite::client_async_tls_with_config(
+					url,
+					stream,
+					Some(stream::websocket_config()),
+					None,
+				)
+				.await
+				.map_err(NegotiationError::WebSocket)?
+				.0,
 			))
 		};
 

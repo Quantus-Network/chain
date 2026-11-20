@@ -37,6 +37,14 @@ use sc_utils::mpsc::TracingUnboundedSender;
 
 use std::sync::{atomic::AtomicUsize, Arc};
 
+/// Largest handshake accepted from a remote peer.
+///
+/// Handshakes are a role byte or, for block announces, roles plus best and genesis
+/// hashes, so a few hundred bytes at most. 1 KiB is the limit substrate's libp2p
+/// backend has always enforced; it keeps a peer that has not been accepted yet from
+/// pushing notification-sized handshakes.
+const MAX_HANDSHAKE_SIZE: usize = 1024;
+
 /// Handle for controlling the notification protocol.
 #[derive(Debug, Clone)]
 pub struct ProtocolControlHandle {
@@ -109,6 +117,7 @@ impl NotificationProtocolConfig {
 		let (config, handle) = ConfigBuilder::new(protocol_name.clone().into())
 			.with_handshake(handshake.map_or(vec![1], |handshake| (*handshake).to_vec()))
 			.with_max_size(max_notification_size as usize)
+			.with_max_handshake_size(MAX_HANDSHAKE_SIZE)
 			.with_auto_accept_inbound(true)
 			.with_fallback_names(fallback_names.into_iter().map(From::from).collect())
 			.build();

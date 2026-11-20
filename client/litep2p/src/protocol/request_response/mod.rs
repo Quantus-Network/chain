@@ -218,6 +218,12 @@ pub(crate) struct RequestResponseProtocol {
 
 	/// Maximum concurrent inbound requests, if specified.
 	max_concurrent_inbound_requests: Option<usize>,
+
+	/// Largest inbound request accepted, if tighter than the codec's limit.
+	max_request_size: Option<usize>,
+
+	/// Largest inbound response accepted, if tighter than the codec's limit.
+	max_response_size: Option<usize>,
 }
 
 impl RequestResponseProtocol {
@@ -238,6 +244,8 @@ impl RequestResponseProtocol {
 			pending_inbound_requests: FuturesStream::new(),
 			pending_outbound_responses: FuturesUnordered::new(),
 			max_concurrent_inbound_requests: config.max_concurrent_inbound_request,
+			max_request_size: config.max_request_size,
+			max_response_size: config.max_response_size,
 		}
 	}
 
@@ -391,6 +399,8 @@ impl RequestResponseProtocol {
 				fallback_request,
 			_ => request,
 		};
+
+		substream.limit_reads_to(self.max_response_size);
 
 		let request_timeout = self.timeout;
 		let protocol = self.protocol.clone();
@@ -710,6 +720,8 @@ impl RequestResponseProtocol {
 			let _ = substream.close().await;
 			return Ok(());
 		}
+
+		substream.limit_reads_to(self.max_request_size);
 
 		let request_id = self.next_request_id();
 		let (inbound_request, cancel) = InboundRequest::new(fallback);

@@ -482,6 +482,11 @@ impl<B: BlockT + 'static, H: ExHashT> NetworkBackend<B, H> for Litep2pNetworkBac
 					Litep2pProtocolName::from(config.protocol_name.clone()),
 				)
 				.with_max_size(cmp::max(config.max_request_size, config.max_response_size) as usize)
+				// The codec limit above covers both directions; the per-direction limits
+				// keep a peer from sending requests as large as the responses it may
+				// receive (16 MiB vs 1 MiB for block and state requests).
+				.with_max_request_size(config.max_request_size as usize)
+				.with_max_response_size(config.max_response_size as usize)
 				.with_fallback_names(config.fallback_names.into_iter().map(From::from).collect())
 				.with_timeout(config.request_timeout)
 				.build();
