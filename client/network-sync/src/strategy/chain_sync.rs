@@ -79,6 +79,15 @@ mod test;
 /// Maximum blocks to store in the import queue.
 const MAX_IMPORTING_BLOCKS: usize = 2048;
 
+/// Maximum number of fork targets recorded from a single peer's block announcements.
+///
+/// A fork target lives until the block is queued, falls below finality or is known, and
+/// every pass of `block_requests()` looks each one up. An honest peer has at most a few
+/// unknown forks within reach at a time, so the cap costs nothing in practice, while a
+/// peer announcing fabricated forks can no longer grow the map for as long as it stays
+/// connected.
+const MAX_FORK_TARGETS_PER_PEER: usize = 32;
+
 /// Maximum blocks to download ahead of any gap.
 const MAX_DOWNLOAD_AHEAD: u32 = 2048;
 
@@ -494,8 +503,8 @@ where
 		// known block case
 		if known || self.is_already_downloading(&hash) {
 			trace!(target: LOG_TARGET, "Known block announce from {}: {}", peer_id, hash);
-			if let Some(target) = self.fork_targets.get_mut(&hash) {
-				target.peers.insert(peer_id);
+			if self.fork_targets.contains_key(&hash) {
+				self.add_fork_target(peer_id, hash, number, Some(*announce.header.parent_hash()));
 			}
 			return peer_info
 		}
@@ -512,28 +521,22 @@ where
 		}
 
 		if self.status().state == SyncState::Idle {
-			trace!(
-				target: LOG_TARGET,
-				"Added sync target for block announced from {}: {} {:?}",
-				peer_id,
-				hash,
-				announce.summary(),
-			);
-			self.fork_targets
-				.entry(hash)
-				.or_insert_with(|| {
-					if let Some(metrics) = &self.metrics {
-						metrics.fork_targets.inc();
-					}
+			// `fork_sync_request()` never requests a fork this far ahead, so recording it
+			// would only cost a lookup per pass until the peer disconnects. Blocks that far
+			// ahead are reached through normal sync instead.
+			if !fork_within_reach::<B>(number, self.best_queued_number, self.max_blocks_per_request)
+			{
+				trace!(
+					target: LOG_TARGET,
+					"Ignored far-future block announced from {}: {} {:?}",
+					peer_id,
+					hash,
+					announce.summary(),
+				);
+				return peer_info
+			}
 
-					ForkTarget {
-						number,
-						parent_hash: Some(*announce.header.parent_hash()),
-						peers: Default::default(),
-					}
-				})
-				.peers
-				.insert(peer_id);
+			self.add_fork_target(peer_id, hash, number, Some(*announce.header.parent_hash()));
 		}
 
 		peer_info
@@ -1491,32 +1494,13 @@ where
 								matching_hash,
 								peer.common_number,
 							);
-							if peer.common_number < peer.best_number &&
-								peer.best_number < self.best_queued_number
-							{
-								trace!(
-									target: LOG_TARGET,
-									"Added fork target {} for {}",
-									peer.best_hash,
-									peer_id,
-								);
-								self.fork_targets
-									.entry(peer.best_hash)
-									.or_insert_with(|| {
-										if let Some(metrics) = &self.metrics {
-											metrics.fork_targets.inc();
-										}
-
-										ForkTarget {
-											number: peer.best_number,
-											parent_hash: None,
-											peers: Default::default(),
-										}
-									})
-									.peers
-									.insert(*peer_id);
-							}
+							let (fork_hash, fork_number) = (peer.best_hash, peer.best_number);
+							let on_stale_fork = peer.common_number < fork_number &&
+								fork_number < self.best_queued_number;
 							peer.state = PeerSyncState::Available;
+							if on_stale_fork {
+								self.add_fork_target(*peer_id, fork_hash, fork_number, None);
+							}
 							return Ok(());
 						}
 					},
@@ -1734,6 +1718,56 @@ where
 		if let Some(peer) = self.peers.get_mut(peer_id) {
 			peer.update_common_number(new_common);
 		}
+	}
+
+	/// Number of fork targets `peer_id` is a source for.
+	///
+	/// Linear in the map, which [`MAX_FORK_TARGETS_PER_PEER`] keeps proportional to the
+	/// number of peers with live forks.
+	fn fork_targets_announced_by(&self, peer_id: &PeerId) -> usize {
+		self.fork_targets
+			.values()
+			.filter(|target| target.peers.contains(peer_id))
+			.count()
+	}
+
+	/// Make `peer_id` a source of the fork target `hash`, creating the target if needed,
+	/// unless the peer already sources [`MAX_FORK_TARGETS_PER_PEER`] of them.
+	///
+	/// This is the only way a peer becomes a source of a target through the network, and
+	/// targets without sources are removed on disconnect, so the map holds at most
+	/// `MAX_FORK_TARGETS_PER_PEER` entries per connected peer plus explicit local requests.
+	fn add_fork_target(
+		&mut self,
+		peer_id: PeerId,
+		hash: B::Hash,
+		number: NumberFor<B>,
+		parent_hash: Option<B::Hash>,
+	) {
+		if self.fork_targets_announced_by(&peer_id) >= MAX_FORK_TARGETS_PER_PEER {
+			debug!(
+				target: LOG_TARGET,
+				"Ignored fork {} (#{}) from {}, peer already has {} fork targets",
+				hash,
+				number,
+				peer_id,
+				MAX_FORK_TARGETS_PER_PEER,
+			);
+			return
+		}
+
+		trace!(target: LOG_TARGET, "Added fork target {} (#{}) for {}", hash, number, peer_id);
+		self.fork_targets
+			.entry(hash)
+			.or_insert_with(|| {
+				if let Some(metrics) = &self.metrics {
+					metrics.fork_targets.inc();
+				}
+
+				ForkTarget { number, parent_hash, peers: Default::default() }
+			})
+			.peers
+			.insert(peer_id);
 	}
 
 	/// Called when a block has been queued for import.
@@ -1972,12 +2006,20 @@ where
 		let best_queued = self.best_queued_number;
 		let client = &self.client;
 		let queue_blocks = &self.queue_blocks;
+		let check_block = |hash: &B::Hash| {
+			if queue_blocks.contains(hash) {
+				BlockStatus::Queued
+			} else {
+				client.block_status(*hash).unwrap_or(BlockStatus::Unknown)
+			}
+		};
+		let metrics = self.metrics.as_ref();
+		let mut fork_targets_pruned = false;
 		let allowed_requests = self.allowed_requests.clone();
 		let max_parallel = if transport_catch_up { 1 } else { self.max_parallel_downloads };
 		let max_blocks_per_request = self.max_blocks_per_request;
 		let gap_sync = &mut self.gap_sync;
 		let disconnected_peers = &mut self.disconnected_peers;
-		let metrics = self.metrics.as_ref();
 		let requests = self
 			.peers
 			.iter_mut()
@@ -2046,22 +2088,21 @@ where
 						req,
 					);
 					Some((id, req))
-				} else if let Some((hash, req)) = fork_sync_request(
-					&id,
-					fork_targets,
-					best_queued,
-					last_finalized,
-					attrs,
-					|hash| {
-						if queue_blocks.contains(hash) {
-							BlockStatus::Queued
-						} else {
-							client.block_status(*hash).unwrap_or(BlockStatus::Unknown)
-						}
-					},
-					max_blocks_per_request,
-					metrics,
-				) {
+				} else if let Some((hash, req)) = {
+					if !fork_targets_pruned {
+						prune_fork_targets(fork_targets, last_finalized, &check_block, metrics);
+						fork_targets_pruned = true;
+					}
+					fork_sync_request(
+						&id,
+						fork_targets,
+						best_queued,
+						last_finalized,
+						attrs,
+						&check_block,
+						max_blocks_per_request,
+					)
+				} {
 					trace!(target: LOG_TARGET, "Downloading fork {hash:?} from {id}");
 					peer.state = PeerSyncState::DownloadingStale(hash);
 					Some((id, req))
@@ -2437,47 +2478,18 @@ fn peer_gap_block_request<B: BlockT>(
 /// Get pending fork sync targets for a peer.
 fn fork_sync_request<B: BlockT>(
 	id: &PeerId,
-	fork_targets: &mut HashMap<B::Hash, ForkTarget<B>>,
+	fork_targets: &HashMap<B::Hash, ForkTarget<B>>,
 	best_num: NumberFor<B>,
 	finalized: NumberFor<B>,
 	attributes: BlockAttributes,
 	check_block: impl Fn(&B::Hash) -> BlockStatus,
 	max_blocks_per_request: u32,
-	metrics: Option<&Metrics>,
 ) -> Option<(B::Hash, BlockRequest<B>)> {
-	fork_targets.retain(|hash, r| {
-		if r.number <= finalized {
-			trace!(
-				target: LOG_TARGET,
-				"Removed expired fork sync request {:?} (#{})",
-				hash,
-				r.number,
-			);
-			return false;
-		}
-		if check_block(hash) != BlockStatus::Unknown {
-			trace!(
-				target: LOG_TARGET,
-				"Removed obsolete fork sync request {:?} (#{})",
-				hash,
-				r.number,
-			);
-			return false;
-		}
-		true
-	});
-	if let Some(metrics) = metrics {
-		metrics.fork_targets.set(fork_targets.len().try_into().unwrap_or(u64::MAX));
-	}
 	for (hash, r) in fork_targets {
 		if !r.peers.contains(&id) {
 			continue;
 		}
-		// Download the fork only if it is behind or not too far ahead our tip of the chain
-		// Otherwise it should be downloaded in full sync mode.
-		if r.number <= best_num ||
-			(r.number - best_num).saturated_into::<u32>() < max_blocks_per_request as u32
-		{
+		if fork_within_reach::<B>(r.number, best_num, max_blocks_per_request) {
 			let parent_status = r.parent_hash.as_ref().map_or(BlockStatus::Unknown, check_block);
 			let count = if parent_status == BlockStatus::Unknown {
 				(r.number - finalized).saturated_into::<u32>() // up to the last finalized block
@@ -2504,6 +2516,54 @@ fn fork_sync_request<B: BlockT>(
 		}
 	}
 	None
+}
+
+/// Drop fork targets that are below finality or whose block we already have.
+///
+/// Every surviving target costs a `check_block` lookup, so `block_requests()` runs this at
+/// most once per pass, and only once a peer gets as far as requesting a fork.
+fn prune_fork_targets<B: BlockT>(
+	fork_targets: &mut HashMap<B::Hash, ForkTarget<B>>,
+	finalized: NumberFor<B>,
+	check_block: impl Fn(&B::Hash) -> BlockStatus,
+	metrics: Option<&Metrics>,
+) {
+	fork_targets.retain(|hash, r| {
+		if r.number <= finalized {
+			trace!(
+				target: LOG_TARGET,
+				"Removed expired fork sync request {:?} (#{})",
+				hash,
+				r.number,
+			);
+			return false;
+		}
+		if check_block(hash) != BlockStatus::Unknown {
+			trace!(
+				target: LOG_TARGET,
+				"Removed obsolete fork sync request {:?} (#{})",
+				hash,
+				r.number,
+			);
+			return false;
+		}
+		true
+	});
+	if let Some(metrics) = metrics {
+		metrics.fork_targets.set(fork_targets.len().try_into().unwrap_or(u64::MAX));
+	}
+}
+
+/// Whether a fork at `number` is behind, or not too far ahead of, our best queued block.
+///
+/// Forks further ahead are not requested from `fork_targets`; they are downloaded in full
+/// sync mode instead.
+fn fork_within_reach<B: BlockT>(
+	number: NumberFor<B>,
+	best_queued: NumberFor<B>,
+	max_blocks_per_request: u32,
+) -> bool {
+	number <= best_queued || (number - best_queued).saturated_into::<u32>() < max_blocks_per_request
 }
 
 /// Returns `true` if the given `block` is a descendent of `base`.
@@ -2676,7 +2736,10 @@ mod security_tests {
 	use sp_core::H256;
 	use sp_runtime::testing::{Block as RawBlock, MockCallU64, TestXt};
 	use sp_state_machine::{KeyValueStates, KeyValueStorageLevel};
-	use std::collections::VecDeque;
+	use std::{
+		collections::VecDeque,
+		sync::atomic::{AtomicUsize, Ordering},
+	};
 
 	type TestBlock = RawBlock<TestXt<MockCallU64, ()>>;
 
@@ -2685,12 +2748,15 @@ mod security_tests {
 	struct GenesisClient {
 		genesis: <TestBlock as BlockT>::Header,
 		best_number: u64,
+		/// `block_status` lookups, each a database read in production.
+		block_status_calls: AtomicUsize,
 	}
 
 	impl GenesisClient {
 		fn new() -> Self {
 			Self {
 				best_number: 0,
+				block_status_calls: AtomicUsize::new(0),
 				genesis: <<TestBlock as BlockT>::Header as HeaderT>::new(
 					0,
 					Default::default(),
@@ -2779,6 +2845,7 @@ mod security_tests {
 		}
 
 		fn block_status(&self, hash: H256) -> sp_blockchain::Result<BlockStatus> {
+			self.block_status_calls.fetch_add(1, Ordering::Relaxed);
 			Ok(if hash == self.genesis.hash() {
 				BlockStatus::InChainWithState
 			} else {
@@ -3138,5 +3205,203 @@ mod security_tests {
 			.map(|block| *block.header.as_ref().unwrap().number())
 			.collect();
 		assert_eq!(imported, (1..=64).collect::<Vec<_>>());
+	}
+
+	/// A non-best announcement of a never-seen block, as a peer may send at any rate.
+	fn unknown_fork_announcement(
+		sync: &mut ChainSync<TestBlock, GenesisClient>,
+		peer_id: PeerId,
+		number: u64,
+	) {
+		let announce =
+			BlockAnnounce { header: header(number, H256::random()), state: None, data: None };
+		assert_eq!(sync.on_validated_block_announce(false, peer_id, &announce), None);
+	}
+
+	/// `fork_sync_request()` never requests a fork more than `max_blocks_per_request`
+	/// ahead, and nothing but a disconnect would ever remove it, so it is not recorded.
+	#[test]
+	fn far_future_fork_announcement_is_not_recorded() {
+		let mut sync = chain_sync(GenesisClient::new(), 1);
+		let peer_id = PeerId::random();
+		sync.add_peer(peer_id, sync.best_queued_hash, 0);
+
+		unknown_fork_announcement(&mut sync, peer_id, 64);
+		assert!(sync.fork_targets.is_empty());
+		unknown_fork_announcement(&mut sync, peer_id, 1_000_000);
+		assert!(sync.fork_targets.is_empty());
+
+		unknown_fork_announcement(&mut sync, peer_id, 63);
+		assert_eq!(sync.fork_targets.len(), 1);
+		assert!(matches!(sync.peers[&peer_id].state, PeerSyncState::Available));
+	}
+
+	/// A peer announcing fabricated forks within reach can hold at most
+	/// `MAX_FORK_TARGETS_PER_PEER` of them, without crowding out other peers' forks.
+	#[test]
+	fn fork_targets_from_one_peer_are_capped() {
+		let mut sync = chain_sync(GenesisClient::new(), 1);
+		let attacker = PeerId::random();
+		let honest = PeerId::random();
+		sync.add_peer(attacker, sync.best_queued_hash, 0);
+		sync.add_peer(honest, sync.best_queued_hash, 0);
+
+		for _ in 0..(MAX_FORK_TARGETS_PER_PEER * 4) {
+			unknown_fork_announcement(&mut sync, attacker, 1);
+		}
+		assert_eq!(sync.fork_targets.len(), MAX_FORK_TARGETS_PER_PEER);
+		assert_eq!(sync.fork_targets_announced_by(&attacker), MAX_FORK_TARGETS_PER_PEER);
+
+		unknown_fork_announcement(&mut sync, honest, 1);
+		assert_eq!(sync.fork_targets.len(), MAX_FORK_TARGETS_PER_PEER + 1);
+		assert_eq!(sync.fork_targets_announced_by(&honest), 1);
+
+		// A target completes, freeing a slot.
+		let completed = *sync
+			.fork_targets
+			.iter()
+			.find(|(_, target)| target.peers.contains(&attacker))
+			.map(|(hash, _)| hash)
+			.unwrap();
+		sync.on_block_queued(&completed, 1);
+		unknown_fork_announcement(&mut sync, attacker, 1);
+		assert_eq!(sync.fork_targets_announced_by(&attacker), MAX_FORK_TARGETS_PER_PEER);
+
+		sync.remove_peer(&attacker);
+		assert_eq!(sync.fork_targets.len(), 1);
+	}
+
+	/// `peer_id` announces a new best block at #1 with an unknown parent, which starts an
+	/// ancestor search, then answers the search (mismatch above genesis, match at genesis)
+	/// until it completes and records the announced block as a stale fork.
+	fn announce_best_fork_through_ancestor_search(
+		sync: &mut ChainSync<TestBlock, GenesisClient>,
+		peer_id: PeerId,
+	) {
+		let announce = BlockAnnounce { header: header(1, H256::random()), state: None, data: None };
+		assert_eq!(
+			sync.on_validated_block_announce(true, peer_id, &announce),
+			Some((announce.header.hash(), 1)),
+		);
+		while let PeerSyncState::AncestorSearch { current, .. } = sync.peers[&peer_id].state {
+			let ours = if current == 0 {
+				sync.client.genesis.clone()
+			} else {
+				header(current, H256::random())
+			};
+			sync.on_block_data(
+				&peer_id,
+				Some(ancestry_request::<TestBlock>(current)),
+				BlockResponse::<TestBlock> { id: 0, blocks: vec![block_data(ours)] },
+			)
+			.unwrap();
+		}
+	}
+
+	/// A best-block announcement with an unknown parent bypasses the direct insertion and
+	/// adds its fork target when the ancestor search completes; the same peer can repeat that
+	/// cycle indefinitely, so it is bounded by the same cap.
+	#[test]
+	fn fork_targets_added_after_ancestor_search_are_capped() {
+		let mut client = GenesisClient::new();
+		client.best_number = 2;
+		let mut sync = chain_sync(client, 1);
+		sync.best_queued_number = 2;
+		sync.best_queued_hash = H256::repeat_byte(2);
+		let peer_id = PeerId::random();
+		sync.add_peer(peer_id, sync.client.genesis.hash(), 0);
+
+		for completed in 1..=(MAX_FORK_TARGETS_PER_PEER * 2) {
+			announce_best_fork_through_ancestor_search(&mut sync, peer_id);
+			assert!(matches!(sync.peers[&peer_id].state, PeerSyncState::Available));
+			assert_eq!(sync.fork_targets.len(), completed.min(MAX_FORK_TARGETS_PER_PEER));
+		}
+		assert!(sync
+			.fork_targets
+			.values()
+			.all(|target| target.number == 1 && target.parent_hash.is_none()));
+	}
+
+	/// Announcing a fork another peer is already downloading attaches the announcer as a
+	/// source. A persistent peer at its cap must not be able to keep alive targets created by
+	/// a rotating accomplice, or the map would again grow beyond the connected peers' quota.
+	#[test]
+	fn peer_at_its_cap_cannot_adopt_forks_being_downloaded_from_others() {
+		let mut client = GenesisClient::new();
+		client.best_number = 2;
+		let mut sync = chain_sync(client, 1);
+		sync.best_queued_number = 2;
+		sync.best_queued_hash = H256::repeat_byte(2);
+		let genesis_hash = sync.client.genesis.hash();
+		let persistent = PeerId::random();
+		sync.add_peer(persistent, genesis_hash, 0);
+		for _ in 0..MAX_FORK_TARGETS_PER_PEER {
+			unknown_fork_announcement(&mut sync, persistent, 1);
+		}
+
+		for _ in 0..8 {
+			let accomplice = PeerId::random();
+			sync.add_peer(accomplice, genesis_hash, 0);
+			let header = header(1, H256::random());
+			let announce = BlockAnnounce { header: header.clone(), state: None, data: None };
+			assert_eq!(sync.on_validated_block_announce(false, accomplice, &announce), None);
+			sync.peers.get_mut(&accomplice).unwrap().state =
+				PeerSyncState::DownloadingStale(header.hash());
+			assert!(sync.is_already_downloading(&header.hash()));
+
+			assert_eq!(sync.on_validated_block_announce(false, persistent, &announce), None);
+			sync.remove_peer(&accomplice);
+			assert_eq!(sync.fork_targets.len(), MAX_FORK_TARGETS_PER_PEER);
+		}
+	}
+
+	/// Pruning the fork targets costs a database lookup per target, so it happens once per
+	/// pass of `block_requests()`, not once per connected peer.
+	#[test]
+	fn fork_targets_are_pruned_once_per_pass() {
+		let mut sync = chain_sync(GenesisClient::new(), 1);
+		let announcer = PeerId::random();
+		sync.add_peer(announcer, sync.best_queued_hash, 0);
+		for _ in 0..24 {
+			sync.add_peer(PeerId::random(), sync.best_queued_hash, 0);
+		}
+		for _ in 0..MAX_FORK_TARGETS_PER_PEER {
+			unknown_fork_announcement(&mut sync, announcer, 1);
+		}
+		sync.allowed_requests.set_all();
+
+		sync.client.block_status_calls.store(0, Ordering::Relaxed);
+		let requests = sync.block_requests();
+
+		// One request for the announcer's first fork, whose parent is looked up as well.
+		assert_eq!(requests.len(), 1);
+		assert_eq!(requests[0].0, announcer);
+		assert_eq!(
+			sync.client.block_status_calls.load(Ordering::Relaxed),
+			MAX_FORK_TARGETS_PER_PEER + 1
+		);
+	}
+
+	/// `block_requests()` runs on every engine event, and an announcement from a busy peer
+	/// leaves it allowed without producing a request, so pruning must not happen until some
+	/// peer actually gets as far as requesting a fork.
+	#[test]
+	fn fork_targets_are_not_pruned_while_no_peer_can_request_them() {
+		let mut sync = chain_sync(GenesisClient::new(), 1);
+		let announcer = PeerId::random();
+		sync.add_peer(announcer, sync.best_queued_hash, 0);
+		for _ in 0..MAX_FORK_TARGETS_PER_PEER {
+			unknown_fork_announcement(&mut sync, announcer, 1);
+		}
+		sync.peers.get_mut(&announcer).unwrap().state =
+			PeerSyncState::DownloadingStale(H256::random());
+		unknown_fork_announcement(&mut sync, announcer, 1);
+		assert!(!sync.allowed_requests.is_empty());
+
+		sync.client.block_status_calls.store(0, Ordering::Relaxed);
+		for _ in 0..100 {
+			assert!(sync.block_requests().is_empty());
+		}
+		assert_eq!(sync.client.block_status_calls.load(Ordering::Relaxed), 0);
 	}
 }
