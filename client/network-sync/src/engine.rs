@@ -179,6 +179,9 @@ pub struct Peer<B: BlockT> {
 	pub known_blocks: LruHashSet<B::Hash>,
 	/// Is the peer inbound.
 	inbound: bool,
+	/// Failed requests not yet offset by a successful one; decides when a peer whose drop
+	/// is gated during major sync is dropped anyway.
+	request_failures: u32,
 }
 
 pub struct SyncingEngine<B: BlockT, Client> {
@@ -264,7 +267,6 @@ pub struct SyncingEngine<B: BlockT, Client> {
 
 	/// Handle to import queue.
 	import_queue: Box<dyn ImportQueueService<B>>,
-	peer_failures: HashMap<PeerId, u32>,
 }
 
 impl<B: BlockT, Client> SyncingEngine<B, Client>
@@ -411,7 +413,6 @@ where
 				},
 				pending_responses: PendingResponses::new(),
 				import_queue,
-				peer_failures: HashMap::new(),
 			},
 			SyncingService::new(tx, num_connected, is_major_syncing),
 			block_announce_config,
@@ -993,6 +994,7 @@ where
 				NonZeroUsize::new(MAX_KNOWN_BLOCKS).expect("Constant is nonzero"),
 			),
 			inbound: direction.is_inbound(),
+			request_failures: 0,
 		};
 
 		// Only forward full peers to syncing strategy.
@@ -1027,10 +1029,10 @@ where
 
 		match response_result {
 			Ok(Ok((response, protocol_name))) => {
-				if let Some(count) = self.peer_failures.get_mut(&peer_id) {
-					if *count > 0 {
-						*count -= 1;
-						debug!(target: LOG_TARGET, "Peer {:?} successes: decremented failure count to {}", peer_id, *count);
+				if let Some(peer) = self.peers.get_mut(&peer_id) {
+					if peer.request_failures > 0 {
+						peer.request_failures -= 1;
+						debug!(target: LOG_TARGET, "Peer {:?} successes: decremented failure count to {}", peer_id, peer.request_failures);
 					}
 				}
 				self.strategy.on_generic_response(&peer_id, key, protocol_name, response);
@@ -1043,10 +1045,13 @@ where
 				let should_gate = self.strategy.is_peer_drop_gated(&peer_id) &&
 					!self.strategy.disable_major_sync_gating();
 				let threshold = self.strategy.peer_drop_threshold();
-				let entry = self.peer_failures.entry(peer_id).or_insert(0);
-				*entry = entry.saturating_add(1);
-				debug!(target: LOG_TARGET, "gated: {:?} failures: {:?}", should_gate, *entry);
-				let should_drop_peer = should_drop_peer(should_gate, *entry, threshold);
+				// A peer that already disconnected has nothing left to count against.
+				let failures = self.peers.get_mut(&peer_id).map_or(1, |peer| {
+					peer.request_failures = peer.request_failures.saturating_add(1);
+					peer.request_failures
+				});
+				debug!(target: LOG_TARGET, "gated: {:?} failures: {:?}", should_gate, failures);
+				let should_drop_peer = should_drop_peer(should_gate, failures, threshold);
 
 				match e {
 					RequestFailure::Network(OutboundFailure::Timeout) =>
@@ -1058,7 +1063,7 @@ where
 								self.block_announce_protocol_name.clone(),
 							);
 						} else {
-							debug!(target: LOG_TARGET, "Timeouts for {:?}: {} (major_syncing={} threshold={})", peer_id, *entry, is_major, threshold);
+							debug!(target: LOG_TARGET, "Timeouts for {:?}: {} (major_syncing={} threshold={})", peer_id, failures, is_major, threshold);
 						},
 					RequestFailure::Network(OutboundFailure::UnsupportedProtocols) => {
 						self.network_service.report_peer(peer_id, rep::BAD_PROTOCOL);
@@ -1107,7 +1112,7 @@ where
 								self.block_announce_protocol_name.clone(),
 							);
 						} else {
-							debug!(target: LOG_TARGET, "IO error for {:?}: {} (major_syncing={} threshold={}) err: {:?}", peer_id, *entry, is_major, threshold, io_err);
+							debug!(target: LOG_TARGET, "IO error for {:?}: {} (major_syncing={} threshold={}) err: {:?}", peer_id, failures, is_major, threshold, io_err);
 						},
 				}
 				self.strategy.on_request_failed(&peer_id);
