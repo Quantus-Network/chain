@@ -37,6 +37,7 @@ use crate::{
 	config::Role,
 	crypto::{dilithium::Keypair, PublicKey, RemotePublicKey},
 	error::{NegotiationError, ParseError},
+	transport::opening_timeout,
 	PeerId,
 };
 
@@ -47,6 +48,7 @@ use prost::Message;
 use std::{
 	fmt, io,
 	pin::Pin,
+	sync::Arc,
 	task::{Context, Poll},
 };
 
@@ -95,35 +97,24 @@ enum NoiseState {
 	Transport(ClatterTransport),
 }
 
-pub struct NoiseContext {
-	/// ML-KEM 768 keypair for the Noise static key
+/// The node's Noise static key together with the identity payload that binds it
+/// to the node key: the ML-DSA-87 public key and a signature over the static key.
+///
+/// Built once per node, as libp2p's Noise does, and shared by every connection.
+/// Generating and signing a fresh static key per connection would put an ML-DSA-87
+/// signature on the listener's path before the remote has proven anything, and one
+/// replayed first handshake frame could trigger it at will. Forward secrecy comes
+/// from the ephemeral keys of the pqXX pattern, not from this key.
+pub struct AuthenticKeypair {
 	kem_keypair: protocol::Keypair,
-	/// Clatter session/transport state
-	noise: NoiseState,
-	/// Role (dialer/listener)
-	role: Role,
-	/// Identity payload (Dilithium public key + signature over KEM public key)
-	pub payload: Vec<u8>,
+	identity_payload: Vec<u8>,
 }
 
-impl fmt::Debug for NoiseContext {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("NoiseContext")
-			.field("noise", &self.noise)
-			.field("payload", &self.payload)
-			.field("role", &self.role)
-			.finish()
-	}
-}
-
-impl NoiseContext {
-	/// Sign the local ML-KEM public key and build the identity payload.
-	///
-	/// Deferred until the peer has sent a real handshake frame so a stalled
-	/// `/noise` negotiation cannot force an ML-DSA-87 signature.
-	fn assemble_identity(&mut self, id_keys: &Keypair) -> Result<(), NegotiationError> {
+impl AuthenticKeypair {
+	pub fn new(id_keys: &Keypair) -> Result<Self, NegotiationError> {
+		let kem_keypair = protocol::Keypair::new();
 		let signature = id_keys
-			.sign(&[STATIC_KEY_DOMAIN.as_bytes(), self.kem_keypair.public().as_ref()].concat())
+			.sign(&[STATIC_KEY_DOMAIN.as_bytes(), kem_keypair.public().as_ref()].concat())
 			.map_err(|e| NegotiationError::SigningFailed(e.to_string()))?;
 
 		let noise_payload = handshake_schema::NoiseHandshakePayload {
@@ -132,21 +123,48 @@ impl NoiseContext {
 			..Default::default()
 		};
 
-		let mut payload = Vec::with_capacity(noise_payload.encoded_len());
-		noise_payload.encode(&mut payload).map_err(ParseError::from)?;
-		self.payload = payload;
-		Ok(())
+		let mut identity_payload = Vec::with_capacity(noise_payload.encoded_len());
+		noise_payload.encode(&mut identity_payload).map_err(ParseError::from)?;
+		Ok(Self { kem_keypair, identity_payload })
 	}
+}
 
-	/// Create a new NoiseContext for the pqXX handshake (KEM keygen + session only).
-	pub fn new(role: Role) -> Result<Self, NegotiationError> {
+impl fmt::Debug for AuthenticKeypair {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("AuthenticKeypair").finish_non_exhaustive()
+	}
+}
+
+pub struct NoiseContext {
+	/// Clatter session/transport state
+	noise: NoiseState,
+	/// Role (dialer/listener)
+	role: Role,
+	/// The node's static key and identity payload.
+	authentic_keypair: Arc<AuthenticKeypair>,
+}
+
+impl fmt::Debug for NoiseContext {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("NoiseContext")
+			.field("noise", &self.noise)
+			.field("role", &self.role)
+			.finish()
+	}
+}
+
+impl NoiseContext {
+	/// Create a new NoiseContext for the pqXX handshake.
+	pub fn new(
+		role: Role,
+		authentic_keypair: Arc<AuthenticKeypair>,
+	) -> Result<Self, NegotiationError> {
 		tracing::trace!(target: LOG_TARGET, ?role, "create new noise configuration (pqXX + ML-KEM 768)");
 
-		let kem_keypair = protocol::Keypair::new();
 		let is_initiator = matches!(role, Role::Dialer);
-		let session = ClatterSession::new(&[], is_initiator, &kem_keypair)?;
+		let session = ClatterSession::new(&[], is_initiator, &authentic_keypair.kem_keypair)?;
 
-		Ok(Self { noise: NoiseState::Handshake(session), kem_keypair, payload: Vec::new(), role })
+		Ok(Self { noise: NoiseState::Handshake(session), role, authentic_keypair })
 	}
 
 	/// Get first message (pqXX message 1: -> e).
@@ -191,11 +209,6 @@ impl NoiseContext {
 			return Err(NegotiationError::StateMismatch);
 		};
 
-		if self.payload.is_empty() {
-			tracing::error!(target: LOG_TARGET, "identity payload missing before handshake write");
-			return Err(NegotiationError::StateMismatch);
-		}
-
 		// pqXX message 2 or 3 with identity payload
 		// Buffer needs space for:
 		// - ML-KEM ciphertext: 1088 bytes
@@ -203,7 +216,8 @@ impl NoiseContext {
 		// - Dilithium identity: ~7230 bytes
 		// - Encryption overhead
 		let mut buffer = vec![0u8; HANDSHAKE_BUFFER_SIZE];
-		let nwritten = session.write_message(&self.payload, &mut buffer)?;
+		let nwritten =
+			session.write_message(&self.authentic_keypair.identity_payload, &mut buffer)?;
 		buffer.truncate(nwritten);
 
 		let size = nwritten as u16;
@@ -299,10 +313,9 @@ impl NoiseContext {
 		};
 
 		Ok(NoiseContext {
-			kem_keypair: self.kem_keypair,
-			payload: self.payload,
 			role: self.role,
 			noise: NoiseState::Transport(transport),
+			authentic_keypair: self.authentic_keypair,
 		})
 	}
 }
@@ -794,7 +807,7 @@ async fn read_handshake_frame<T: AsyncRead + AsyncWrite + Unpin>(
 /// Perform Noise handshake using pqXX pattern (4 messages).
 pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
 	mut io: S,
-	keypair: &Keypair,
+	authentic_keypair: Arc<AuthenticKeypair>,
 	role: Role,
 	max_read_ahead_factor: usize,
 	max_write_buffer_size: usize,
@@ -806,9 +819,7 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
 
 		let (noise, payload) = match role {
 			Role::Dialer => {
-				// Keygen is required to send message 1. The identity signature
-				// waits until the responder actually replies.
-				let mut noise = NoiseContext::new(role)?;
+				let mut noise = NoiseContext::new(role, authentic_keypair)?;
 
 				// pqXX Message 1: -> e (ephemeral KEM public key)
 				tracing::debug!(target: LOG_TARGET, "pqXX dialer: sending message 1 (-> e)");
@@ -829,8 +840,6 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
 					})?;
 				tracing::debug!(target: LOG_TARGET, "pqXX dialer: message 2 decoded successfully");
 
-				noise.assemble_identity(keypair)?;
-
 				// pqXX Message 3: -> skem, s, se + local identity payload
 				tracing::debug!(target: LOG_TARGET, "pqXX dialer: sending message 3 (-> skem, s, se)");
 				let third_message = noise.second_message()?;
@@ -848,20 +857,23 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
 			Role::Listener => {
 				// Read message 1 before any PQ work.
 				tracing::debug!(target: LOG_TARGET, "pqXX listener: waiting for message 1");
-				let frame = read_handshake_frame(&mut io).await?;
+				let frame = tokio::time::timeout(
+					opening_timeout(role, timeout),
+					read_handshake_frame(&mut io),
+				)
+				.await
+				.map_err(|_| NegotiationError::Timeout)??;
 
 				// pqXX message 1 carries at least the raw ML-KEM-768 ephemeral
 				// public key; a shorter frame can never decrypt, so reject it
-				// before it can trigger KEM keygen.
+				// before it can trigger any PQ work.
 				if frame.len() < protocol::ML_KEM_768_PUBLIC_KEY_SIZE {
 					return Err(NegotiationError::InvalidHandshakeFrameLength(frame.len() as u16));
 				}
 
-				let mut noise = NoiseContext::new(role)?;
+				let mut noise = NoiseContext::new(role, authentic_keypair)?;
 				noise.decrypt_handshake_message(&frame)?;
 				tracing::debug!(target: LOG_TARGET, "pqXX listener: received message 1");
-
-				noise.assemble_identity(keypair)?;
 
 				// pqXX Message 2: -> ekem, e, es + local identity payload
 				tracing::debug!(target: LOG_TARGET, "pqXX listener: sending message 2");
@@ -945,7 +957,7 @@ mod tests {
 		let (res1, res2) = tokio::join!(
 			handshake(
 				io1,
-				&keypair1,
+				Arc::new(AuthenticKeypair::new(&keypair1).unwrap()),
 				Role::Dialer,
 				MAX_READ_AHEAD_FACTOR,
 				MAX_WRITE_BUFFER_SIZE,
@@ -954,7 +966,7 @@ mod tests {
 			),
 			handshake(
 				io2,
-				&keypair2,
+				Arc::new(AuthenticKeypair::new(&keypair2).unwrap()),
 				Role::Listener,
 				MAX_READ_AHEAD_FACTOR,
 				MAX_WRITE_BUFFER_SIZE,
@@ -979,6 +991,51 @@ mod tests {
 		assert_eq!(&buf[..received], b"hello, world");
 	}
 
+	/// A peer that negotiates `/noise` and then sends nothing is dropped at the
+	/// opening timeout, not at the end of the handshake budget.
+	#[tokio::test(start_paused = true)]
+	async fn silent_peer_is_dropped_before_the_first_frame_times_out_the_handshake() {
+		let listener = TcpListener::bind("[::1]:0".parse::<SocketAddr>().unwrap()).await.unwrap();
+		let (_silent_client, accepted) =
+			tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+
+		let started = tokio::time::Instant::now();
+		let result = handshake(
+			Box::new(TokioAsyncWriteCompatExt::compat_write(accepted.unwrap().0)),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
+			Role::Listener,
+			MAX_READ_AHEAD_FACTOR,
+			MAX_WRITE_BUFFER_SIZE,
+			std::time::Duration::from_secs(60),
+			HandshakeTransport::Tcp,
+		)
+		.await;
+
+		assert!(matches!(result, Err(NegotiationError::Timeout)));
+		assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+	}
+
+	/// The listener's static key, and so its signed identity payload, outlive a
+	/// connection: an unauthenticated first frame can no longer trigger an
+	/// ML-DSA-87 signature, because none is made per connection.
+	#[test]
+	fn listener_static_key_is_shared_across_connections() {
+		let listener_keypair = Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap());
+		let dialer_keypair = Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap());
+
+		let remote_static_seen_by_dialer = || {
+			let mut dialer = NoiseContext::new(Role::Dialer, dialer_keypair.clone()).unwrap();
+			let mut listener = NoiseContext::new(Role::Listener, listener_keypair.clone()).unwrap();
+			let message1 = dialer.first_message(Role::Dialer).unwrap();
+			listener.decrypt_handshake_message(&message1[2..]).unwrap();
+			let message2 = listener.second_message().unwrap();
+			dialer.decrypt_handshake_message(&message2[2..]).unwrap();
+			dialer.get_remote_static().unwrap()
+		};
+
+		assert_eq!(remote_static_seen_by_dialer(), remote_static_seen_by_dialer());
+	}
+
 	/// Drive a listener handshake against a peer that sends `prefix` as the frame
 	/// length (plus a matching body when in range) and assert it is rejected
 	/// before any PQ work.
@@ -998,7 +1055,7 @@ mod tests {
 		let io = Box::new(TokioAsyncWriteCompatExt::compat_write(accepted.unwrap().0));
 		let result = handshake(
 			io,
-			&keypair,
+			Arc::new(AuthenticKeypair::new(&keypair).unwrap()),
 			Role::Listener,
 			MAX_READ_AHEAD_FACTOR,
 			MAX_WRITE_BUFFER_SIZE,

@@ -20,7 +20,7 @@
 
 use crate::{
 	addresses::PublicAddresses,
-	crypto::dilithium::Keypair,
+	crypto::noise::AuthenticKeypair,
 	error::ImmediateDialError,
 	executor::Executor,
 	protocol::ProtocolSet,
@@ -415,7 +415,7 @@ impl TransportManagerHandle {
 }
 
 pub struct TransportHandle {
-	pub keypair: Keypair,
+	pub authentic_keypair: Arc<AuthenticKeypair>,
 	pub tx: Sender<TransportManagerEvent>,
 	pub protocols: HashMap<ProtocolName, ProtocolContext>,
 	pub next_connection_id: Arc<AtomicUsize>,

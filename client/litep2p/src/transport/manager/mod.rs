@@ -21,7 +21,7 @@
 use crate::{
 	addresses::PublicAddresses,
 	codec::ProtocolCodec,
-	crypto::dilithium::Keypair,
+	crypto::{dilithium::Keypair, noise::AuthenticKeypair},
 	error::{AddressError, DialError, Error},
 	executor::Executor,
 	protocol::{InnerTransportEvent, TransportService},
@@ -155,6 +155,13 @@ impl TransportContext {
 		self.transports.get_mut(key)
 	}
 
+	/// Get mutable access to every transport.
+	pub fn values_mut(
+		&mut self,
+	) -> impl Iterator<Item = &mut Box<dyn Transport<Item = TransportEvent>>> {
+		self.transports.values_mut()
+	}
+
 	/// Register `transport` to `TransportContext`.
 	pub fn register_transport(
 		&mut self,
@@ -218,8 +225,8 @@ pub struct TransportManager {
 	/// Local peer ID.
 	local_peer_id: PeerId,
 
-	/// Keypair.
-	keypair: Keypair,
+	/// Noise static key and identity payload, shared by every connection.
+	authentic_keypair: Arc<AuthenticKeypair>,
 
 	/// Bandwidth sink.
 	bandwidth_sink: BandwidthSink,
@@ -342,6 +349,9 @@ impl TransportManagerBuilder {
 	pub fn build(self) -> TransportManager {
 		let keypair = self.keypair.unwrap_or_else(Keypair::generate);
 		let local_peer_id = PeerId::from_public_key(&keypair.public().into());
+		let authentic_keypair = Arc::new(
+			AuthenticKeypair::new(&keypair).expect("signing with the local node key succeeds"),
+		);
 		let peers = Arc::new(RwLock::new(HashMap::new()));
 		let (cmd_tx, cmd_rx) = channel(256);
 		let (event_tx, event_rx) = channel(256);
@@ -359,7 +369,7 @@ impl TransportManagerBuilder {
 
 		TransportManager {
 			local_peer_id,
-			keypair,
+			authentic_keypair,
 			bandwidth_sink: self.bandwidth_sink.unwrap_or_else(BandwidthSink::new),
 			protocols: HashMap::new(),
 			protocol_names: HashSet::new(),
@@ -470,7 +480,7 @@ impl TransportManager {
 		TransportHandle {
 			tx: self.event_tx.clone(),
 			executor,
-			keypair: self.keypair.clone(),
+			authentic_keypair: self.authentic_keypair.clone(),
 			protocols: self.protocols.clone(),
 			bandwidth_sink: self.bandwidth_sink.clone(),
 			next_substream_id: self.next_substream_id.clone(),
@@ -777,12 +787,24 @@ impl TransportManager {
 		Ok(())
 	}
 
+	/// Admit a pending inbound connection, aborting the one evicted to make room.
 	fn on_pending_incoming_connection(
 		&mut self,
 		connection_id: ConnectionId,
 		address: std::net::IpAddr,
 	) -> crate::Result<()> {
-		self.connection_limits.on_incoming(connection_id, address)?;
+		if let Some(evicted) = self.connection_limits.on_incoming(connection_id, address)? {
+			tracing::debug!(
+				target: LOG_TARGET,
+				?evicted,
+				for_connection = ?connection_id,
+				?address,
+				"evict pending incoming connection",
+			);
+			for transport in self.transports.values_mut() {
+				transport.abort_pending_inbound(evicted);
+			}
+		}
 		Ok(())
 	}
 
