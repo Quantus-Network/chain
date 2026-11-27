@@ -6,6 +6,7 @@ pub use chain_management::{
 	delete_cumulative_achieved_work, finalize_canonical_at_depth, get_chain_work,
 	get_cumulative_achieved_work, initialize_genesis_achieved_work, is_heavier, revert,
 	store_cumulative_achieved_work, CanonicalSince, ChainManagementError, MIN_FINALIZATION_AGE,
+	TRAILING_FINALIZATION_STEP,
 };
 use primitive_types::{H256, U512};
 use sc_client_api::BlockBackend;

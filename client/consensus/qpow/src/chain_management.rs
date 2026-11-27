@@ -29,6 +29,16 @@ const ACHIEVED_WORK_PREFIX: &[u8] = b"QPow:AchievedWork:";
 /// attacker-controlled, and nothing at this layer can.
 pub const MIN_FINALIZATION_AGE: Duration = Duration::from_secs(300);
 
+/// While finality trails the tip, how long each step of it waits for the next.
+/// Finalizing a block walks every unfinalized block to find displaced leaves (and
+/// the client does so twice), so while finality trails the tip by minutes of
+/// fast catch-up imports, advancing it after every import would cost a walk of
+/// that whole lag per import and throttle sync. Advancing in steps bounds the
+/// walks to one per step; each step finalizes everything that has aged since the
+/// last. Once the target itself has aged, finality is at most a block or so
+/// behind and advances on every import as before.
+pub const TRAILING_FINALIZATION_STEP: Duration = Duration::from_secs(30);
+
 fn achieved_work_key<H: AsRef<[u8]>>(block_hash: H) -> Vec<u8> {
 	[ACHIEVED_WORK_PREFIX, block_hash.as_ref()].concat()
 }
@@ -79,6 +89,11 @@ impl<N: AtLeast32BitUnsigned + Copy> CanonicalSince<N> {
 
 	/// The newest height in `(finalized, target]` such that it and every height
 	/// below it have been canonical for [`MIN_FINALIZATION_AGE`] at `now_millis`.
+	///
+	/// While `target` itself is too young, finality is trailing the tip and
+	/// advances in steps: nothing is returned until the oldest unfinalized height
+	/// has been old enough for [`TRAILING_FINALIZATION_STEP`] as well. Each step
+	/// then takes every height that has aged in the meantime.
 	pub fn newest_old_enough_to_finalize(
 		&self,
 		finalized: N,
@@ -86,13 +101,18 @@ impl<N: AtLeast32BitUnsigned + Copy> CanonicalSince<N> {
 		now_millis: u64,
 	) -> Option<N> {
 		let min_age = MIN_FINALIZATION_AGE.as_millis() as u64;
-		let mut newest = None;
-		let mut height = finalized + One::one();
-		while height <= target {
+		let age = |height: N| {
 			let since = self.since_millis.get(&height).copied().unwrap_or(self.started_millis);
-			if now_millis.saturating_sub(since) < min_age {
-				break;
-			}
+			now_millis.saturating_sub(since)
+		};
+		let first = finalized + One::one();
+		let trailing = age(target) < min_age;
+		if trailing && age(first) < min_age + TRAILING_FINALIZATION_STEP.as_millis() as u64 {
+			return None;
+		}
+		let mut newest = None;
+		let mut height = first;
+		while height <= target && age(height) >= min_age {
 			newest = Some(height);
 			height += One::one();
 		}
@@ -474,27 +494,27 @@ where
 
 	log::debug!("✓ Finalized block #{:?} ({:?})", finalize_number, finalize_hash);
 
-	// Clean up achieved work entries for blocks that are now below the finalized tip.
-	// Delete entries from last_finalized_before up to (not including) last_finalized_after.
-	// The finalized tip's entry must be preserved as it's the parent work source for children.
-	//
-	// The loop naturally handles edge cases:
-	// - If finalization didn't advance (after <= before): zero iterations
-	// - If multi-step jump (e.g., bursty sync): cleans all intermediate entries
+	// Clean up achieved work entries for blocks that are now below the finalized tip,
+	// from last_finalized_before up to (not including) last_finalized_after, in one
+	// write. The finalized tip's entry must be preserved as it's the parent work
+	// source for children. Non-fatal: finalization has already happened.
+	let mut stale_work_keys = Vec::new();
 	let mut height_to_clean = last_finalized_before;
 	while height_to_clean < last_finalized_after {
 		if let Ok(Some(hash_to_clean)) = client.hash(height_to_clean) {
-			// Non-fatal: log warnings but don't fail the finalization.
-			if let Err(e) = delete_cumulative_achieved_work::<B, C>(client, hash_to_clean) {
-				log::warn!(
-					target: "qpow",
-					"Failed to clean up achieved work for block #{:?}: {:?}",
-					height_to_clean,
-					e
-				);
-			}
+			stale_work_keys.push(achieved_work_key(hash_to_clean));
 		}
 		height_to_clean += One::one();
+	}
+	let stale_work_keys: Vec<&[u8]> = stale_work_keys.iter().map(|key| key.as_slice()).collect();
+	if let Err(e) = client.insert_aux(&[], stale_work_keys.iter()) {
+		log::warn!(
+			target: "qpow",
+			"Failed to clean up achieved work for blocks #{:?}..#{:?}: {:?}",
+			last_finalized_before,
+			last_finalized_after,
+			e
+		);
 	}
 
 	Ok(())
@@ -696,6 +716,7 @@ mod tests {
 	}
 
 	const WINDOW: u64 = MIN_FINALIZATION_AGE.as_millis() as u64;
+	const STEP: u64 = TRAILING_FINALIZATION_STEP.as_millis() as u64;
 
 	#[test]
 	fn heights_finalize_once_canonical_for_the_window() {
@@ -705,10 +726,11 @@ mod tests {
 		assert_eq!(since.newest_old_enough_to_finalize(0, 5, 1_000 + WINDOW), Some(5));
 		assert_eq!(since.newest_old_enough_to_finalize(0, 3, 1_000 + WINDOW), Some(3));
 
-		since.enacted(6, 6, 2_000);
-		assert_eq!(since.newest_old_enough_to_finalize(0, 6, 1_000 + WINDOW), Some(5));
-		assert_eq!(since.newest_old_enough_to_finalize(0, 6, 2_000 + WINDOW), Some(6));
-		assert_eq!(since.newest_old_enough_to_finalize(5, 6, 1_000 + WINDOW), None);
+		// A younger target does not hold back the heights below it that have aged.
+		since.enacted(6, 6, 2 * STEP);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 6, 1_000 + WINDOW + STEP), Some(5));
+		assert_eq!(since.newest_old_enough_to_finalize(5, 6, 1_000 + WINDOW + STEP), None);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 6, 2 * STEP + WINDOW), Some(6));
 	}
 
 	/// A branch that becomes best after sitting non-canonical, or a branch
@@ -718,9 +740,35 @@ mod tests {
 	fn a_reorg_restarts_the_clock_for_the_heights_it_enacts() {
 		let mut since = CanonicalSince::<u64>::new(0);
 		since.enacted(1, 5, 1_000);
-		since.enacted(3, 6, 5_000);
-		assert_eq!(since.newest_old_enough_to_finalize(0, 6, 1_000 + WINDOW), Some(2));
-		assert_eq!(since.newest_old_enough_to_finalize(0, 6, 5_000 + WINDOW), Some(6));
+		since.enacted(3, 6, 2 * STEP);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 6, 1_000 + WINDOW + STEP), Some(2));
+		assert_eq!(since.newest_old_enough_to_finalize(0, 6, 2 * STEP + WINDOW), Some(6));
+	}
+
+	/// Behind a tip that outruns the window, finality advances in steps rather
+	/// than on every import, each step taking everything that has aged since the
+	/// last; once the target itself has aged it catches up at once.
+	#[test]
+	fn trailing_finality_advances_in_steps() {
+		let mut since = CanonicalSince::<u64>::new(0);
+		for height in 1..=100u64 {
+			since.enacted(height, height, height * 1_000);
+		}
+
+		let first_step = 1_000 + WINDOW + STEP;
+		assert_eq!(since.newest_old_enough_to_finalize(0, 100, first_step - 1), None);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 100, first_step), Some(31));
+		since.finalized(31);
+
+		// Height 32 ages a second after the step and waits a full step more.
+		assert_eq!(since.newest_old_enough_to_finalize(31, 100, first_step + 1_000), None);
+		assert_eq!(
+			since.newest_old_enough_to_finalize(31, 100, first_step + 1_000 + STEP),
+			Some(62)
+		);
+		since.finalized(62);
+
+		assert_eq!(since.newest_old_enough_to_finalize(62, 100, 100_000 + WINDOW), Some(100));
 	}
 
 	#[test]
