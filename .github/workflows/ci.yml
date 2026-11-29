@@ -77,6 +77,8 @@ jobs:
         run: cargo check --locked --workspace --features runtime-benchmarks,try-runtime
       - name: test
         run: SKIP_WASM_BUILD=1 cargo nextest run --locked --workspace --features quantus-runtime/fast-governance
+      - name: try-state invariants
+        run: SKIP_WASM_BUILD=1 cargo nextest run --locked -p quantus-runtime --features try-runtime -E 'test(try_state::)'
       - name: doctest
         run: SKIP_WASM_BUILD=1 cargo test --locked --workspace --doc --features quantus-runtime/fast-governance
 
