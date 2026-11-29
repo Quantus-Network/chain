@@ -421,6 +421,51 @@ pub mod pallet {
 
 			weight_counter.consumed()
 		}
+
+		#[cfg(feature = "try-runtime")]
+		fn try_state(_n: BlockNumberFor<T>) -> Result<(), sp_runtime::TryRuntimeError> {
+			Self::do_try_state()
+		}
+	}
+
+	#[cfg(any(feature = "try-runtime", test))]
+	impl<T: Config> Pallet<T> {
+		/// `Lookup`, `Retries` and `Agenda` must agree:
+		///
+		/// - every named task in an agenda is addressed by its `Lookup` entry, and every `Lookup`
+		///   entry addresses a task carrying that name (so no named task is unreachable by
+		///   `cancel_named` and no name is burned by a stale entry);
+		/// - every retry configuration belongs to an occupied agenda slot.
+		pub fn do_try_state() -> Result<(), sp_runtime::TryRuntimeError> {
+			use sp_runtime::DispatchError::Other;
+
+			let mut named_tasks: u64 = 0;
+			for (when, agenda) in Agenda::<T>::iter() {
+				for (index, slot) in agenda.iter().enumerate() {
+					let Some(name) = slot.as_ref().and_then(|task| task.maybe_id) else { continue };
+					named_tasks = named_tasks.saturating_add(1);
+					ensure!(
+						Lookup::<T>::get(name) == Some((when, index as u32)),
+						Other("named task is not addressed by its lookup entry")
+					);
+				}
+			}
+			// Each named task matched its own lookup entry above, so equal counts mean there
+			// is no lookup entry without a task.
+			ensure!(
+				Lookup::<T>::iter().count() as u64 == named_tasks,
+				Other("lookup entry does not address a task with that name")
+			);
+
+			for ((when, index), _) in Retries::<T>::iter() {
+				ensure!(
+					Agenda::<T>::get(when).get(index as usize).is_some_and(|slot| slot.is_some()),
+					Other("retry configuration for an empty agenda slot")
+				);
+			}
+
+			Ok(())
+		}
 	}
 
 	#[pallet::call]

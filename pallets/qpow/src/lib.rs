@@ -130,6 +130,27 @@ pub mod pallet {
 
 			Self::adjust_difficulty();
 		}
+
+		#[cfg(feature = "try-runtime")]
+		fn try_state(_n: BlockNumberFor<T>) -> Result<(), sp_runtime::TryRuntimeError> {
+			Self::do_try_state()
+		}
+	}
+
+	#[cfg(any(feature = "try-runtime", test))]
+	impl<T: Config> Pallet<T> {
+		/// A stored difficulty is always clamped by `calculate_difficulty`; zero only means
+		/// "unset" (see [`Self::get_difficulty`]).
+		pub fn do_try_state() -> Result<(), sp_runtime::TryRuntimeError> {
+			let stored = <CurrentDifficulty<T>>::get();
+			frame_support::ensure!(
+				stored.is_zero() ||
+					(stored >= Self::get_min_difficulty() &&
+						stored <= Self::get_max_difficulty()),
+				sp_runtime::DispatchError::Other("stored difficulty is outside the allowed range")
+			);
+			Ok(())
+		}
 	}
 
 	impl<T: Config> Pallet<T> {
