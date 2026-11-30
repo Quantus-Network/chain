@@ -105,6 +105,12 @@ pub use finality_walks::finalized_off_best_chain;
 
 const CACHE_HEADERS: usize = 8;
 
+/// Imported headers enter the metadata cache at import, and finalization walks from the last
+/// finalized block up to the new one. The cache holds more headers than finality trails the tip
+/// by during sync (five minutes of imports), so that walk is served from memory. A cache miss
+/// reads the header and recomputes its Poseidon hash. About 30 MB at this size.
+const HEADER_METADATA_CACHE_SIZE: u32 = 1 << 17;
+
 /// DB-backed patricia trie state, transaction type is an overlay of changes to commit.
 pub type DbState<H> = sp_state_machine::TrieBackend<Arc<dyn sp_state_machine::Storage<H>>, H>;
 
@@ -503,7 +509,7 @@ impl<Block: BlockT> BlockchainDb<Block> {
 			db,
 			leaves: RwLock::new(leaves),
 			meta: Arc::new(RwLock::new(meta)),
-			header_metadata_cache: Arc::new(HeaderMetadataCache::default()),
+			header_metadata_cache: Arc::new(HeaderMetadataCache::new(HEADER_METADATA_CACHE_SIZE)),
 			header_cache: Default::default(),
 			pinned_blocks_cache: Arc::new(RwLock::new(PinnedBlocksCache::new())),
 		})
@@ -710,14 +716,20 @@ impl<Block: BlockT> sc_client_api::blockchain::HeaderBackend<Block> for Blockcha
 		Ok(self.header_metadata(hash).ok().map(|header_metadata| header_metadata.number))
 	}
 
+	/// The lookup key the number index points to already ends in the hash, so the header is not
+	/// read and hashed again; checking that it exists keeps a dangling index entry answering
+	/// `None`, as reading it did.
 	fn hash(&self, number: NumberFor<Block>) -> ClientResult<Option<Block::Hash>> {
-		Ok(utils::read_header::<Block>(
+		let key = utils::block_id_to_lookup_key::<Block>(
 			&*self.db,
 			columns::KEY_LOOKUP,
-			columns::HEADER,
 			BlockId::Number(number),
-		)?
-		.map(|header| header.hash()))
+		)?;
+		match key {
+			Some(key) if self.db.contains(columns::HEADER, &key) =>
+				utils::lookup_key_to_hash::<Block>(&key).map(Some),
+			_ => Ok(None),
+		}
 	}
 }
 
@@ -4557,6 +4569,27 @@ pub(crate) mod tests {
 
 		assert_eq!(backend.blockchain.leaves().unwrap(), vec![block1]);
 		assert_eq!(1, backend.blockchain.leaves.read().highest_leaf().unwrap().0);
+	}
+
+	/// `hash(number)` comes from the index entry without reading the header, but a number whose
+	/// entry points at a header that is gone (left by a revert before the entry was cleaned up)
+	/// still answers `None`.
+	#[test]
+	fn hash_by_number_matches_the_header_and_ignores_dangling_entries() {
+		let backend = Backend::<Block>::new_test(10, 10);
+		let mut parent = Default::default();
+		for n in 0..=3 {
+			parent = insert_header(&backend, n, parent, None, Default::default());
+			let header = backend.blockchain().header(parent).unwrap().unwrap();
+			assert_eq!(backend.blockchain().hash(n).unwrap(), Some(header.hash()));
+		}
+		backend.revert(1, false).unwrap();
+		let mut dangling = Transaction::new();
+		utils::insert_number_to_key_mapping(&mut dangling, columns::KEY_LOOKUP, 3u64, parent)
+			.unwrap();
+		backend.storage.db.commit(dangling).unwrap();
+		assert_eq!(backend.blockchain().hash(3).unwrap(), None);
+		assert_eq!(backend.blockchain().hash(4).unwrap(), None);
 	}
 
 	/// A reverted block leaves no number-index entry behind, so reimporting the same
