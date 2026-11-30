@@ -192,13 +192,8 @@ mod test {
 		]);
 		let signature = sign_cmd.sign(|| b"hello".as_ref()).expect("sign failed");
 
-		let verify_cmd = VerifyCmd::parse_from(&[
-			"verify",
-			"--scheme",
-			"slh-dsa-256s",
-			&signature,
-			&public_hex,
-		]);
+		let verify_cmd =
+			VerifyCmd::parse_from(&["verify", "--scheme", "slh-dsa-256s", &signature, &public_hex]);
 		assert!(verify_cmd.verify(|| b"hello".as_ref()).is_ok());
 
 		let alias_verify_cmd = VerifyCmd::parse_from(&[
@@ -210,13 +205,8 @@ mod test {
 		]);
 		assert!(alias_verify_cmd.verify(|| b"hello".as_ref()).is_ok());
 
-		let wrong_message_cmd = VerifyCmd::parse_from(&[
-			"verify",
-			"--scheme",
-			"slh-dsa-256s",
-			&signature,
-			&public_hex,
-		]);
+		let wrong_message_cmd =
+			VerifyCmd::parse_from(&["verify", "--scheme", "slh-dsa-256s", &signature, &public_hex]);
 		assert!(wrong_message_cmd.verify(|| b"hellO".as_ref()).is_err());
 	}
 }

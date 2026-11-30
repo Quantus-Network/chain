@@ -1,5 +1,7 @@
 use alloc::{boxed::Box, fmt, vec, vec::Vec};
-use codec::{Decode, DecodeWithMemTracking, Encode, Error as CodecError, Input, MaxEncodedLen, Output};
+use codec::{
+	Decode, DecodeWithMemTracking, Encode, Error as CodecError, Input, MaxEncodedLen, Output,
+};
 use qp_poseidon_core::hash_bytes;
 use qp_rusty_crystals_dilithium::fips202::{
 	shake256_absorb, shake256_finalize, shake256_squeeze, Shake256State,
@@ -10,10 +12,7 @@ use sp_core::{
 	crypto::{DeriveError, DeriveJunction, SecretStringError, Signature},
 	ByteArray, Pair,
 };
-use sp_runtime::{
-	traits::IdentifyAccount,
-	AccountId32, CryptoType,
-};
+use sp_runtime::{traits::IdentifyAccount, AccountId32, CryptoType};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::types::{
@@ -191,7 +190,8 @@ impl TryFrom<DilithiumSignatureScheme> for SlhDsa256sSignatureWithPublic {
 
 	fn try_from(scheme: DilithiumSignatureScheme) -> Result<Self, Self::Error> {
 		match scheme {
-			DilithiumSignatureScheme::SlhDsa256s(signature_with_public) => Ok(signature_with_public),
+			DilithiumSignatureScheme::SlhDsa256s(signature_with_public) =>
+				Ok(signature_with_public),
 			_ => Err(()),
 		}
 	}
@@ -285,7 +285,9 @@ impl IdentifyAccount for SlhDsa256sPair {
 	}
 }
 
-fn expand_seed(entropy: &[u8; SEED_ENTROPY_BYTES]) -> Zeroizing<[u8; slh_dsa_sha2_256s::SEEDBYTES]> {
+fn expand_seed(
+	entropy: &[u8; SEED_ENTROPY_BYTES],
+) -> Zeroizing<[u8; slh_dsa_sha2_256s::SEEDBYTES]> {
 	let mut state = Shake256State::default();
 	shake256_absorb(&mut state, HDWALLET_SEED_DOMAIN);
 	shake256_absorb(&mut state, slh_dsa_sha2_256s::ALGORITHM.as_bytes());
@@ -312,10 +314,7 @@ impl SlhDsa256sPair {
 	}
 
 	pub fn from_keypair(keypair: slh_dsa_sha2_256s::Keypair) -> Self {
-		Self {
-			secret: *keypair.secret().to_bytes(),
-			public: keypair.public().to_bytes(),
-		}
+		Self { secret: *keypair.secret().to_bytes(), public: keypair.public().to_bytes() }
 	}
 
 	/// Reconstruct a pair from raw public and secret key bytes, rejecting
@@ -351,9 +350,7 @@ impl SlhDsa256sPair {
 		}
 		let secret = slh_dsa_sha2_256s::SecretKey::from_bytes(&self.secret)
 			.expect("Failed to parse secret key");
-		let signature = secret
-			.sign(message, Some(context), None)
-			.expect("Signing should not fail");
+		let signature = secret.sign(message, Some(context), None).expect("Signing should not fail");
 		SlhDsa256sSignatureWithPublic::from_parts(signature.as_slice(), &self.public)
 	}
 }
@@ -424,13 +421,10 @@ impl Pair for SlhDsa256sPair {
 		// Default derivation path for Quantus SLH-DSA-256s: m/44'/189189'/0'/0'/4'
 		const DEFAULT_PATH: &str = "m/44'/189189'/0'/0'/4'";
 		let mut seed_bytes = qp_rusty_crystals_hdwallet::SensitiveBytes64::zeroed();
-		qp_rusty_crystals_hdwallet::mnemonic_to_seed(
-			phrase.to_string(),
-			password,
-			&mut seed_bytes,
-		)
-		.map_err(|_| SecretStringError::InvalidPhrase)?;
-		let mut extended_private_key = qp_rusty_crystals_hdwallet::hderive::ExtendedPrivKey::zeroed();
+		qp_rusty_crystals_hdwallet::mnemonic_to_seed(phrase.to_string(), password, &mut seed_bytes)
+			.map_err(|_| SecretStringError::InvalidPhrase)?;
+		let mut extended_private_key =
+			qp_rusty_crystals_hdwallet::hderive::ExtendedPrivKey::zeroed();
 		qp_rusty_crystals_hdwallet::hderive::ExtendedPrivKey::derive(
 			seed_bytes.as_bytes(),
 			DEFAULT_PATH,
@@ -466,12 +460,8 @@ impl SlhDsa256sPublic {
 		if maybe_hex.len() == expected_hex_len && maybe_hex.chars().all(|c| c.is_ascii_hexdigit()) {
 			let mut bytes = vec![0u8; <Self as ByteArray>::LEN];
 			for (index, chunk) in maybe_hex.as_bytes().chunks(2).enumerate() {
-				let high = (chunk[0] as char)
-					.to_digit(16)
-					.ok_or(PublicError::InvalidFormat)? as u8;
-				let low = (chunk[1] as char)
-					.to_digit(16)
-					.ok_or(PublicError::InvalidFormat)? as u8;
+				let high = (chunk[0] as char).to_digit(16).ok_or(PublicError::InvalidFormat)? as u8;
+				let low = (chunk[1] as char).to_digit(16).ok_or(PublicError::InvalidFormat)? as u8;
 				bytes[index] = (high << 4) | low;
 			}
 			let public_key =
@@ -576,9 +566,8 @@ mod tests {
 			b"",
 		));
 
-		let other_signature = pair
-			.sign_with_context(message, b"other-context")
-			.expect("valid context");
+		let other_signature =
+			pair.sign_with_context(message, b"other-context").expect("valid context");
 		assert!(!SlhDsa256sPair::verify(&other_signature, message, &public));
 		assert!(verify_slh_dsa_256s_with_context(
 			public.as_ref(),
