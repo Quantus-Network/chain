@@ -33,6 +33,7 @@ pub mod offchain;
 pub mod bench;
 
 mod children;
+mod finality_walks;
 mod parity_db;
 mod pinned_blocks_cache;
 mod record_stats_state;
@@ -100,6 +101,7 @@ pub use sc_state_db::PruningMode;
 pub use sp_database::Database;
 
 pub use bench::BenchmarkingState;
+pub use finality_walks::finalized_off_best_chain;
 
 const CACHE_HEADERS: usize = 8;
 
@@ -787,6 +789,20 @@ impl<Block: BlockT> sc_client_api::blockchain::Backend<Block> for BlockchainDb<B
 			Err(err) =>
 				Err(sp_blockchain::Error::Backend(format!("Error decoding body list: {err}"))),
 		}
+	}
+
+	fn displaced_leaves_after_finalizing(
+		&self,
+		finalized_block_hash: Block::Hash,
+		finalized_block_number: NumberFor<Block>,
+		finalized_block_parent_hash: Block::Hash,
+	) -> ClientResult<DisplacedLeavesAfterFinalization<Block>> {
+		finality_walks::displaced_leaves_after_finalizing(
+			self,
+			finalized_block_hash,
+			finalized_block_number,
+			finalized_block_parent_hash,
+		)
 	}
 }
 
@@ -2444,6 +2460,15 @@ impl<Block: BlockT> sc_client_api::backend::Backend<Block> for Backend<Block> {
 
 						transaction.set_from_vec(columns::META, meta_keys::BEST_BLOCK, key);
 						transaction.remove(columns::KEY_LOOKUP, removed_hash.as_ref());
+						// Otherwise the number index would resolve to this block again if its
+						// header were ever reimported on a fork.
+						if self.blockchain.hash(*removed.number())? == Some(removed_hash) {
+							utils::remove_number_to_key_mapping(
+								&mut transaction,
+								columns::KEY_LOOKUP,
+								*removed.number(),
+							)?;
+						}
 						children::remove_children(
 							&mut transaction,
 							columns::META,
@@ -4532,6 +4557,32 @@ pub(crate) mod tests {
 
 		assert_eq!(backend.blockchain.leaves().unwrap(), vec![block1]);
 		assert_eq!(1, backend.blockchain.leaves.read().highest_leaf().unwrap().0);
+	}
+
+	/// A reverted block leaves no number-index entry behind, so reimporting the same
+	/// header on a fork does not make it canonical by number without being best.
+	#[test]
+	fn revert_forgets_the_number_index_of_reverted_blocks() {
+		let backend = Backend::<Block>::new_test(10, 10);
+		let mut parent = Default::default();
+		for n in 0..=3 {
+			parent = insert_header(&backend, n, parent, None, Default::default());
+		}
+		let block3 = parent;
+		let header3 = backend.blockchain().header(block3).unwrap().unwrap();
+		assert_eq!(backend.blockchain().hash(3).unwrap(), Some(block3));
+
+		backend.revert(1, false).unwrap();
+		assert_eq!(backend.blockchain().info().best_number, 2);
+		assert_eq!(backend.blockchain().hash(3).unwrap(), None);
+
+		let mut op = backend.begin_operation().unwrap();
+		op.set_block_data(header3, Some(vec![]), None, None, NewBlockState::Normal)
+			.unwrap();
+		backend.commit_operation(op).unwrap();
+		assert_eq!(backend.blockchain().header(block3).unwrap().map(|h| h.hash()), Some(block3));
+		assert_eq!(backend.blockchain().info().best_number, 2);
+		assert_eq!(backend.blockchain().hash(3).unwrap(), None);
 	}
 
 	#[test]

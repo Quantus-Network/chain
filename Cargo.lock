@@ -8753,6 +8753,7 @@ dependencies = [
  "sp-inherents",
  "sp-runtime",
  "substrate-prometheus-endpoint",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
 ]
