@@ -12,7 +12,8 @@ pub mod configs;
 
 pub use qp_dilithium_crypto::{
 	Dilithium65Pair, Dilithium65Public, Dilithium65Signature, Dilithium65SignatureWithPublic,
-	Dilithium87Public, Dilithium87Signature, DilithiumSignatureScheme,
+	Dilithium87Public, Dilithium87Signature, DilithiumSignatureScheme, SlhDsa256sPair,
+	SlhDsa256sPublic, SlhDsa256sSignature, SlhDsa256sSignatureWithPublic,
 };
 
 use alloc::vec::Vec;
