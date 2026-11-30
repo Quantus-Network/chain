@@ -176,4 +176,47 @@ mod test {
 		let verify_cmd = VerifyCmd::parse_from(&["verify", &sig, &public_hex]);
 		assert!(verify_cmd.verify(|| b"hellO".as_ref()).is_err());
 	}
+
+	#[test]
+	fn sign_then_verify_slh_dsa_256s_roundtrip() {
+		let pair = utils::pair_from_suri::<qp_dilithium_crypto::SlhDsa256sPair>(MNEMONIC, None)
+			.expect("Must derive SLH-DSA-SHA2-256s pair from mnemonic");
+		let public_hex = format!("0x{}", hex::encode(pair.public().as_ref()));
+
+		let sign_cmd = crate::commands::sign::SignCmd::parse_from(&[
+			"sign",
+			"--scheme",
+			"slh-dsa-256s",
+			"--suri",
+			MNEMONIC,
+		]);
+		let signature = sign_cmd.sign(|| b"hello".as_ref()).expect("sign failed");
+
+		let verify_cmd = VerifyCmd::parse_from(&[
+			"verify",
+			"--scheme",
+			"slh-dsa-256s",
+			&signature,
+			&public_hex,
+		]);
+		assert!(verify_cmd.verify(|| b"hello".as_ref()).is_ok());
+
+		let alias_verify_cmd = VerifyCmd::parse_from(&[
+			"verify",
+			"--scheme",
+			"slh-dsa-sha2-256s",
+			&signature,
+			&public_hex,
+		]);
+		assert!(alias_verify_cmd.verify(|| b"hello".as_ref()).is_ok());
+
+		let wrong_message_cmd = VerifyCmd::parse_from(&[
+			"verify",
+			"--scheme",
+			"slh-dsa-256s",
+			&signature,
+			&public_hex,
+		]);
+		assert!(wrong_message_cmd.verify(|| b"hellO".as_ref()).is_err());
+	}
 }

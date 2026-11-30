@@ -127,6 +127,9 @@ pub enum CryptoScheme {
 	Dilithium87,
 	/// Use dilithium ML-DSA-65.
 	Dilithium65,
+	/// Use SLH-DSA-SHA2-256s (FIPS 205).
+	#[value(name = "slh-dsa-256s", alias = "slh-dsa-sha2-256s")]
+	SlhDsa256s,
 }
 
 /// The type of the output format.
