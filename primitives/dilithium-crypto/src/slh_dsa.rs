@@ -1,7 +1,5 @@
 use alloc::{boxed::Box, fmt, vec, vec::Vec};
-use codec::{
-	Decode, DecodeWithMemTracking, Encode, Error as CodecError, Input, MaxEncodedLen, Output,
-};
+use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use qp_poseidon_core::hash_bytes;
 use qp_rusty_crystals_dilithium::fips202::{
 	shake256_absorb, shake256_finalize, shake256_squeeze, Shake256State,
@@ -67,10 +65,22 @@ pub type SlhDsa256sSignature =
 ///
 /// Byte layout: `[signature_bytes (29,792)][public_key_bytes (64)]`.
 /// Heap-boxed so `DilithiumSignatureScheme` stays small on the stack (notably in
-/// the WASM runtime) while preserving the flat fixed-size SCALE encoding.
-#[derive(Eq, PartialEq, Hash, Ord, PartialOrd, TypeInfo)]
+/// the WASM runtime) while preserving the flat fixed-size SCALE encoding and
+/// SCALE's heap-memory / recursion-depth decoding hooks.
+#[derive(
+	Eq,
+	PartialEq,
+	Hash,
+	Ord,
+	PartialOrd,
+	Encode,
+	Decode,
+	MaxEncodedLen,
+	TypeInfo,
+	DecodeWithMemTracking,
+)]
 pub struct SlhDsa256sSignatureWithPublic {
-	pub bytes: Box<[u8; Self::TOTAL_LEN]>,
+	pub bytes: Box<[u8; SlhDsa256sSignatureWithPublic::TOTAL_LEN]>,
 }
 
 impl SlhDsa256sSignatureWithPublic {
@@ -133,32 +143,6 @@ impl Clone for SlhDsa256sSignatureWithPublic {
 		Self { bytes }
 	}
 }
-
-impl Encode for SlhDsa256sSignatureWithPublic {
-	fn size_hint(&self) -> usize {
-		Self::TOTAL_LEN
-	}
-
-	fn encode_to<T: Output + ?Sized>(&self, dest: &mut T) {
-		dest.write(self.bytes.as_slice());
-	}
-}
-
-impl Decode for SlhDsa256sSignatureWithPublic {
-	fn decode<I: Input>(input: &mut I) -> Result<Self, CodecError> {
-		let mut bytes = Self::zeroed_box();
-		input.read(bytes.as_mut())?;
-		Ok(Self { bytes })
-	}
-}
-
-impl MaxEncodedLen for SlhDsa256sSignatureWithPublic {
-	fn max_encoded_len() -> usize {
-		Self::TOTAL_LEN
-	}
-}
-
-impl DecodeWithMemTracking for SlhDsa256sSignatureWithPublic {}
 
 impl fmt::Debug for SlhDsa256sSignatureWithPublic {
 	#[cfg(feature = "std")]
@@ -601,6 +585,48 @@ mod tests {
 		let decoded_scheme =
 			DilithiumSignatureScheme::decode(&mut &encoded_scheme[..]).expect("decode scheme");
 		assert_eq!(decoded_scheme, scheme);
+	}
+
+	#[test]
+	fn scale_decode_honors_heap_memory_limit() {
+		use codec::{DecodeWithMemLimit, MemTrackingInput};
+
+		let raw_payload = vec![0xABu8; SlhDsa256sSignatureWithPublic::TOTAL_LEN];
+		let mut scheme_payload = Vec::with_capacity(1 + raw_payload.len());
+		scheme_payload.push(2);
+		scheme_payload.extend_from_slice(&raw_payload);
+
+		for budget in [0, 1, SlhDsa256sSignatureWithPublic::TOTAL_LEN] {
+			assert!(
+				SlhDsa256sSignatureWithPublic::decode_with_mem_limit(
+					&mut &raw_payload[..],
+					budget,
+				)
+				.is_err(),
+				"raw signature decode must reject insufficient heap budget {budget}"
+			);
+			assert!(
+				DilithiumSignatureScheme::decode_with_mem_limit(&mut &scheme_payload[..], budget)
+					.is_err(),
+				"enum variant decode must reject insufficient heap budget {budget}"
+			);
+		}
+
+		let sufficient_budget = SlhDsa256sSignatureWithPublic::TOTAL_LEN + 1;
+
+		let mut raw_slice = &raw_payload[..];
+		let mut raw_tracker = MemTrackingInput::new(&mut raw_slice, sufficient_budget);
+		let decoded_raw = SlhDsa256sSignatureWithPublic::decode(&mut raw_tracker)
+			.expect("raw signature decode must succeed within heap budget");
+		assert_eq!(decoded_raw.as_slice(), &raw_payload[..]);
+		assert_eq!(raw_tracker.used_mem(), SlhDsa256sSignatureWithPublic::TOTAL_LEN);
+
+		let mut scheme_slice = &scheme_payload[..];
+		let mut scheme_tracker = MemTrackingInput::new(&mut scheme_slice, sufficient_budget);
+		let decoded_scheme = DilithiumSignatureScheme::decode(&mut scheme_tracker)
+			.expect("enum variant decode must succeed within heap budget");
+		assert_eq!(decoded_scheme, DilithiumSignatureScheme::SlhDsa256s(decoded_raw));
+		assert_eq!(scheme_tracker.used_mem(), SlhDsa256sSignatureWithPublic::TOTAL_LEN);
 	}
 
 	#[test]
