@@ -48,14 +48,15 @@ pub struct WrappedPublicBytes<const N: usize, SubTag>(pub PublicBytes<N, SubTag>
 )]
 pub struct WrappedSignatureBytes<const N: usize, SubTag>(pub SignatureBytes<N, SubTag>);
 
-/// Dilithium signature scheme - drop-in replacement for MultiSignature
+/// Resonance signature scheme - drop-in replacement for MultiSignature
 ///
-/// Supports ML-DSA-87 (`Dilithium87`) and ML-DSA-65 (`Dilithium65`). New variants
-/// must only be appended: existing variant indices are part of the extrinsic
-/// wire format.
+/// Supports ML-DSA-87 (`Dilithium87`), ML-DSA-65 (`Dilithium65`), and
+/// SLH-DSA-SHA2-256s (`SlhDsa256s`). New variants must only be appended:
+/// existing variant indices are part of the extrinsic wire format.
 ///
-/// Variants are intentionally large (PQ signatures). Boxed fields would keep the
-/// same SCALE encoding but add heap traffic on the extrinsic verify path.
+/// ML-DSA variants are stored inline to avoid heap traffic on the hot verify
+/// path; `SlhDsa256s` is heap-boxed inside [`crate::slh_dsa::SlhDsa256sSignatureWithPublic`]
+/// (~29.9 KiB) so the enum stays bounded by ML-DSA-87 on the stack.
 #[allow(clippy::large_enum_variant)]
 #[derive(
 	Eq,
@@ -71,13 +72,14 @@ pub struct WrappedSignatureBytes<const N: usize, SubTag>(pub SignatureBytes<N, S
 pub enum DilithiumSignatureScheme {
 	Dilithium87(Dilithium87SignatureWithPublic),
 	Dilithium65(Dilithium65SignatureWithPublic),
+	SlhDsa256s(crate::slh_dsa::SlhDsa256sSignatureWithPublic),
 }
 
-/// Dilithium signer - replacement for MultiSigner
+/// Resonance signer - replacement for MultiSigner
 ///
-/// Identifies the signer of a transaction using a Dilithium public key.
+/// Identifies the signer of a transaction using a post-quantum public key.
 ///
-/// Variants are intentionally large (PQ public keys). Boxed fields would keep
+/// Variants are intentionally large (ML-DSA public keys). Boxed fields would keep
 /// the same SCALE encoding but add heap traffic on hot paths.
 #[allow(clippy::large_enum_variant)]
 #[derive(
@@ -95,6 +97,7 @@ pub enum DilithiumSignatureScheme {
 pub enum DilithiumSigner {
 	Dilithium87(Dilithium87Public),
 	Dilithium65(Dilithium65Public),
+	SlhDsa256s(crate::slh_dsa::SlhDsa256sPublic),
 }
 
 #[derive(Debug)]

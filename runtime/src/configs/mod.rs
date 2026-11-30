@@ -577,9 +577,9 @@ parameter_types! {
 /// before any fee is withdrawn, capping the length fee.
 ///
 /// The largest legitimate one is a flat `batch_all` of [`MaxHighSecurityBatchLen`]
-/// `schedule_transfer`s (~7.2 KiB Dilithium sig+pubkey + ~0.8 KiB call ≈ 8.1 KiB).
-/// 10 KiB leaves headroom; revisit if that ceiling grows.
-pub const MAX_HIGH_SECURITY_EXTRINSIC_LEN: u32 = 10 * 1024;
+/// `schedule_transfer`s signed with SLH-DSA-SHA2-256s (~29.9 KiB sig+pubkey + ~0.8 KiB
+/// call ≈ 30.8 KiB). 32 KiB leaves headroom; revisit if that ceiling grows.
+pub const MAX_HIGH_SECURITY_EXTRINSIC_LEN: u32 = 32 * 1024;
 
 /// Max zero-tip inclusion fee of a high-security signer's extrinsic; costlier
 /// ones are rejected before any fee is withdrawn.

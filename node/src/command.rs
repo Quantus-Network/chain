@@ -122,11 +122,13 @@ pub fn generate_quantus_key(
 					seed_for_pair = Zeroizing::new(seed64.as_bytes().to_vec());
 				} else {
 					println!("Deriving HD path: {}", path);
-					let keypair =
-						derive_key_from_mnemonic(words_phrase, None, &path).map_err(|e| {
+					let mut keypair = qp_rusty_crystals_hdwallet::ml_dsa_87::Keypair::zeroed();
+					derive_key_from_mnemonic(words_phrase, None, &path, &mut keypair).map_err(
+						|e| {
 							eprintln!("Error deriving from mnemonic: {:?}", e);
 							sc_cli::Error::Input("Failed to derive from mnemonic".into())
-						})?;
+						},
+					)?;
 					let dilithium_pair = Dilithium87Pair::from_keypair(keypair);
 					let account_id = AccountId32::from(dilithium_pair.public());
 					return Ok(QuantusKeyDetails {
@@ -164,8 +166,8 @@ pub fn generate_quantus_key(
 				// Generate new mnemonic from random entropy
 				let mut entropy = [0u8; 32];
 				rand::thread_rng().fill(&mut entropy);
-				let sensitive_entropy = SensitiveBytes32::from(&mut entropy);
-				let new_words = generate_mnemonic(sensitive_entropy).map_err(|e| {
+				let mut sensitive_entropy = SensitiveBytes32::from(&mut entropy);
+				let new_words = generate_mnemonic(&mut sensitive_entropy).map_err(|e| {
 					eprintln!("Error generating new words: {:?}", e);
 					sc_cli::Error::Input("Failed to generate new words".into())
 				})?;
@@ -181,11 +183,13 @@ pub fn generate_quantus_key(
 					seed_for_pair = Zeroizing::new(seed64.as_bytes().to_vec());
 				} else {
 					println!("Deriving HD path: {}", path);
-					let keypair =
-						derive_key_from_mnemonic(&new_words, None, &path).map_err(|e| {
+					let mut keypair = qp_rusty_crystals_hdwallet::ml_dsa_87::Keypair::zeroed();
+					derive_key_from_mnemonic(&new_words, None, &path, &mut keypair).map_err(
+						|e| {
 							eprintln!("Error deriving from mnemonic: {:?}", e);
 							sc_cli::Error::Input("Failed to derive from mnemonic".into())
-						})?;
+						},
+					)?;
 					drop(new_words);
 					let dilithium_pair = Dilithium87Pair::from_keypair(keypair);
 					let account_id = AccountId32::from(dilithium_pair.public());
@@ -233,8 +237,8 @@ pub fn generate_quantus_key(
 			} else {
 				let mut entropy = [0u8; 32];
 				rand::thread_rng().fill(&mut entropy);
-				let sensitive_entropy = SensitiveBytes32::from(&mut entropy);
-				let new_words = generate_mnemonic(sensitive_entropy).map_err(|e| {
+				let mut sensitive_entropy = SensitiveBytes32::from(&mut entropy);
+				let new_words = generate_mnemonic(&mut sensitive_entropy).map_err(|e| {
 					eprintln!("Error generating new words: {:?}", e);
 					sc_cli::Error::Input("Failed to generate new words".into())
 				})?;
@@ -254,10 +258,14 @@ pub fn generate_quantus_key(
 				WormholePair::generate_new(&mut sensitive_seed)
 			} else {
 				println!("Deriving wormhole HD path: {}", path);
-				derive_wormhole_from_mnemonic(&words_phrase, None, &path).map_err(|e| {
-					eprintln!("Error deriving wormhole from mnemonic: {:?}", e);
-					sc_cli::Error::Input("Failed to derive wormhole from mnemonic".into())
-				})?
+				let mut pair = WormholePair::zeroed();
+				derive_wormhole_from_mnemonic(&words_phrase, None, &path, &mut pair).map_err(
+					|e| {
+						eprintln!("Error deriving wormhole from mnemonic: {:?}", e);
+						sc_cli::Error::Input("Failed to derive wormhole from mnemonic".into())
+					},
+				)?;
+				pair
 			};
 			// `words_phrase` zeroizes on drop here.
 
@@ -1012,7 +1020,8 @@ mod tests {
 	#[test]
 	fn test_derive_wormhole_from_mnemonic_known_values() {
 		let path = format!("m/44'/{QUANTUS_WORMHOLE_CHAIN_ID}/0'/0'/0'");
-		let pair = derive_wormhole_from_mnemonic(TEST_MNEMONIC, None, &path).unwrap();
+		let mut pair = WormholePair::zeroed();
+		derive_wormhole_from_mnemonic(TEST_MNEMONIC, None, &path, &mut pair).unwrap();
 
 		let wormhole_address = WormholeAddress(H256::from(*pair.address()));
 		let account_id = wormhole_address.into_account();

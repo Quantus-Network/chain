@@ -915,7 +915,6 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "unicode-normalization",
- "zeroize",
 ]
 
 [[package]]
@@ -7330,6 +7329,7 @@ dependencies = [
  "qp-poseidon-core",
  "qp-rusty-crystals-dilithium",
  "qp-rusty-crystals-hdwallet",
+ "qp-rusty-crystals-sphincs",
  "scale-info",
  "sp-core",
  "sp-runtime",
@@ -7458,8 +7458,7 @@ checksum = "5872607e25ea4ee5fb37e64bf1462168e1a36a4e719cdc8a105533c708253918"
 [[package]]
 name = "qp-rusty-crystals-dilithium"
 version = "4.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "789877c169226a35d2ea686bbd9d506becc693f7bb0ee91acc03f74491e80c0f"
+source = "git+https://github.com/Quantus-Network/qp-rusty-crystals?rev=89811565c92fbd8cf5e1e2f3ca8c8563cacc8013#89811565c92fbd8cf5e1e2f3ca8c8563cacc8013"
 dependencies = [
  "zeroize",
 ]
@@ -7467,20 +7466,23 @@ dependencies = [
 [[package]]
 name = "qp-rusty-crystals-hdwallet"
 version = "4.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51ec6c3db4055c217a503c45d0c101cf3c10d4fc1e562f0588aa55dda4f60a4d"
+source = "git+https://github.com/Quantus-Network/qp-rusty-crystals?rev=89811565c92fbd8cf5e1e2f3ca8c8563cacc8013#89811565c92fbd8cf5e1e2f3ca8c8563cacc8013"
 dependencies = [
- "bip39",
- "getrandom 0.2.17",
- "hex",
- "hex-literal 0.4.1",
  "qp-poseidon-core",
  "qp-rusty-crystals-dilithium",
- "serde",
- "serde_json",
+ "qp-rusty-crystals-sphincs",
  "sha2 0.10.9",
- "thiserror 2.0.18",
  "unicode-normalization",
+ "zeroize",
+]
+
+[[package]]
+name = "qp-rusty-crystals-sphincs"
+version = "0.1.0"
+source = "git+https://github.com/Quantus-Network/qp-rusty-crystals?rev=89811565c92fbd8cf5e1e2f3ca8c8563cacc8013#89811565c92fbd8cf5e1e2f3ca8c8563cacc8013"
+dependencies = [
+ "qp-rusty-crystals-dilithium",
+ "sha2 0.10.9",
  "zeroize",
 ]
 
