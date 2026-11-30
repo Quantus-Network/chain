@@ -86,21 +86,23 @@ impl TestCommons {
 	}
 
 	/// Build a fully signed extrinsic through the production `TxExtension`
-	/// pipeline: the immortal-era extension tuple, the matching implicit
-	/// tuple, and an ML-DSA-65 (Dilithium) signature over the signed payload,
-	/// claiming `sender` as the transaction origin.
+	/// pipeline using any runtime-supported signing pair.
 	///
 	/// This is the ONLY test-side copy of the extension tuple — keep it in
 	/// lockstep with `TxExtension` in `runtime/src/lib.rs`.
 	/// (`node/src/benchmarking.rs` keeps its own copy because the node crate
 	/// cannot depend on runtime test code.)
-	pub fn signed_extrinsic(
-		pair: &Dilithium65Pair,
+	pub fn signed_extrinsic_with<P>(
+		pair: &P,
 		sender: AccountId32,
 		call: RuntimeCall,
 		nonce: u32,
 		tip: u128,
-	) -> UncheckedExtrinsic {
+	) -> UncheckedExtrinsic
+	where
+		P: Pair,
+		P::Signature: Into<Signature>,
+	{
 		let genesis_hash = System::block_hash(0);
 		let tx_ext: TxExtension = (
 			frame_system::CheckNonZeroSender::<Runtime>::new(),
@@ -135,14 +137,21 @@ impl TestCommons {
 				(),
 			),
 		);
-		let signature = raw_payload.using_encoded(|e| pair.sign(e));
+		let signature: Signature = raw_payload.using_encoded(|encoded| pair.sign(encoded)).into();
 
-		UncheckedExtrinsic::new_signed(
-			call,
-			MultiAddress::Id(sender),
-			Signature::Dilithium65(signature),
-			tx_ext,
-		)
+		UncheckedExtrinsic::new_signed(call, MultiAddress::Id(sender), signature, tx_ext)
+	}
+
+	/// Build a fully signed ML-DSA-65 extrinsic through the production `TxExtension`
+	/// pipeline, claiming `sender` as the transaction origin.
+	pub fn signed_extrinsic(
+		pair: &Dilithium65Pair,
+		sender: AccountId32,
+		call: RuntimeCall,
+		nonce: u32,
+		tip: u128,
+	) -> UncheckedExtrinsic {
+		Self::signed_extrinsic_with(pair, sender, call, nonce, tip)
 	}
 
 	/// Helper to calculate total blocks needed for a governance process
