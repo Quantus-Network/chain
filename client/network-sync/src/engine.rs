@@ -651,9 +651,6 @@ where
 						number,
 					)
 				},
-				SyncingAction::Finished => {
-					debug!(target: LOG_TARGET, "sync finished.");
-				},
 			}
 		}
 

@@ -21,7 +21,7 @@
 use futures::Stream;
 use sc_network_common::{role::Roles, types::ReputationChange};
 
-use crate::strategy::{state_sync::StateSyncProgress, warp::WarpSyncProgress};
+use crate::strategy::state_sync::StateSyncProgress;
 
 use sc_network_types::PeerId;
 use sp_runtime::traits::{Block as BlockT, NumberFor};
@@ -90,8 +90,9 @@ pub struct SyncStatus<Block: BlockT> {
 	pub queued_blocks: u32,
 	/// State sync status in progress, if any.
 	pub state_sync: Option<StateSyncProgress>,
-	/// Warp sync in progress, if any.
-	pub warp_sync: Option<WarpSyncProgress<Block>>,
+	/// Block history download in progress, if any: the highest block of the gap below the
+	/// synced tip that has been queued so far.
+	pub gap_sync: Option<NumberFor<Block>>,
 }
 
 /// A peer did not behave as expected and should be reported.

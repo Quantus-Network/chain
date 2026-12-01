@@ -1166,7 +1166,7 @@ fn sync_verification_failed_with_gap_filled() {
 	let max_blocks_to_request = sync.max_blocks_per_request;
 
 	let status = sync.status();
-	assert!(status.warp_sync.is_none());
+	assert!(status.gap_sync.is_none());
 	log::info!(target: LOG_TARGET, "Before adding peers: {status:?}");
 
 	// Connect the node we will sync from

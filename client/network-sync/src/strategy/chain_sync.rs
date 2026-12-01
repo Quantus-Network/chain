@@ -37,7 +37,6 @@ use crate::{
 	strategy::{
 		disconnected_peers::DisconnectedPeers,
 		state_sync::{ImportResult, StateSync, StateSyncProvider},
-		warp::{WarpSyncPhase, WarpSyncProgress},
 		StrategyKey, SyncingAction, SyncingStrategy,
 	},
 	types::{BadPeer, SyncState, SyncStatus},
@@ -314,7 +313,7 @@ pub(crate) enum PeerSyncState<B: BlockT> {
 	DownloadingJustification(B::Hash),
 	/// Downloading state.
 	DownloadingState,
-	/// Actively downloading block history after warp sync.
+	/// Actively downloading block history below the synced tip.
 	DownloadingGap(NumberFor<B>),
 }
 
@@ -897,18 +896,13 @@ where
 			})
 		});
 
-		let warp_sync_progress = self.gap_sync.as_ref().map(|gap_sync| WarpSyncProgress {
-			phase: WarpSyncPhase::DownloadingBlocks(gap_sync.best_queued_number),
-			total_bytes: 0,
-		});
-
 		SyncStatus {
 			state: sync_state,
 			best_seen_block,
 			num_peers: self.peers.len() as u32,
 			queued_blocks: self.queue_blocks.len() as u32,
 			state_sync: self.state_sync.as_ref().map(|s| s.progress()),
-			warp_sync: warp_sync_progress,
+			gap_sync: self.gap_sync.as_ref().map(|gap_sync| gap_sync.best_queued_number),
 		}
 	}
 

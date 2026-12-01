@@ -25,9 +25,7 @@
 pub mod chain_sync;
 mod disconnected_peers;
 pub mod polkadot;
-pub mod state;
 pub mod state_sync;
-pub mod warp;
 
 use crate::{
 	pending_responses::ResponseFuture,
@@ -188,8 +186,6 @@ pub enum SyncingAction<B: BlockT> {
 		number: NumberFor<B>,
 		justifications: Justifications,
 	},
-	/// Strategy finished. Nothing to do, this is handled by `PolkadotSyncingStrategy`.
-	Finished,
 }
 
 // Note: Ideally we can deduce this information with #[derive(derive_more::Debug)].
@@ -215,17 +211,11 @@ where
 			Self::ImportJustifications { hash, number, .. } => {
 				write!(f, "ImportJustifications({:?}, {:?})", hash, number)
 			},
-			Self::Finished => write!(f, "Finished"),
 		}
 	}
 }
 
 impl<B: BlockT> SyncingAction<B> {
-	/// Returns `true` if the syncing action has completed.
-	pub fn is_finished(&self) -> bool {
-		matches!(self, SyncingAction::Finished)
-	}
-
 	pub(crate) fn name(&self) -> &'static str {
 		match self {
 			Self::StartRequest { .. } => "StartRequest",
@@ -233,7 +223,6 @@ impl<B: BlockT> SyncingAction<B> {
 			Self::DropPeer(_) => "DropPeer",
 			Self::ImportBlocks { .. } => "ImportBlocks",
 			Self::ImportJustifications { .. } => "ImportJustifications",
-			Self::Finished => "Finished",
 		}
 	}
 }
