@@ -36,7 +36,7 @@ use log::{debug, error, info, warn};
 use prometheus_endpoint::Registry;
 use sc_client_api::{BlockBackend, ProofProvider};
 use sc_consensus::{BlockImportError, BlockImportStatus};
-use sc_network::ProtocolName;
+use sc_network::{request_responses::RequestFailure, ProtocolName};
 use sc_network_common::sync::{message::BlockAnnounce, SyncMode};
 use sc_network_types::PeerId;
 use sp_blockchain::{Error as ClientError, HeaderBackend, HeaderMetadata};
@@ -121,10 +121,10 @@ where
 		self.peer_best_blocks.remove(peer_id);
 	}
 
-	fn on_request_failed(&mut self, peer_id: &PeerId) {
+	fn on_request_failed(&mut self, peer_id: &PeerId, failure: &RequestFailure) {
 		if let Some(ref mut chain_sync) = self.chain_sync {
 			debug!(target: LOG_TARGET, "Forwarding on_request_failed to ChainSync for {peer_id:?}");
-			chain_sync.on_request_failed(peer_id);
+			chain_sync.on_request_failed(peer_id, failure);
 		} else if self.state.is_some() || self.warp.is_some() {
 			warn!(target: LOG_TARGET, "on_request_failed received for {peer_id:?}, but ChainSync is not active");
 		} else {

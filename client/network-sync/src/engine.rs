@@ -1115,7 +1115,7 @@ where
 							debug!(target: LOG_TARGET, "IO error for {:?}: {} (major_syncing={} threshold={}) err: {:?}", peer_id, failures, is_major, threshold, io_err);
 						},
 				}
-				self.strategy.on_request_failed(&peer_id);
+				self.strategy.on_request_failed(&peer_id, &e);
 			},
 			Err(oneshot::Canceled) => {
 				debug!(

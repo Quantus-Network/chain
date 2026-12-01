@@ -50,7 +50,10 @@ use prometheus_endpoint::{register, Gauge, PrometheusError, Registry, U64};
 use prost::Message;
 use sc_client_api::{blockchain::BlockGap, BlockBackend, ProofProvider};
 use sc_consensus::{BlockImportError, BlockImportStatus, IncomingBlock};
-use sc_network::{IfDisconnected, ProtocolName};
+use sc_network::{
+	request_responses::{OutboundFailure, RequestFailure},
+	IfDisconnected, ProtocolName,
+};
 use sc_network_common::sync::message::{
 	BlockAnnounce, BlockAttributes, BlockData, BlockRequest, BlockResponse, Direction, FromBlock,
 };
@@ -262,6 +265,11 @@ pub(crate) struct PeerSync<B: BlockT> {
 	/// The state of syncing this peer is in for us, generally categories
 	/// into `Available` or "busy" with something as defined by `PeerSyncState`.
 	pub state: PeerSyncState<B>,
+	/// Blocks asked for by the peer's range request in flight.
+	pub blocks_requested: u32,
+	/// Blocks to ask this peer for per range request: at most half of a request of its that
+	/// timed out, growing back by one per fully answered request up to the configured maximum.
+	pub blocks_per_request: u32,
 }
 
 impl<B: BlockT> PeerSync<B> {
@@ -904,35 +912,52 @@ where
 		}
 	}
 
-	fn on_request_failed(&mut self, peer_id: &PeerId) {
-		debug!(target: LOG_TARGET, "received on_request_failed for {:?} has peer: {:?}", peer_id, self.peers.get_mut(peer_id).is_some());
-
-		if let Some(peer) = self.peers.get_mut(peer_id) {
-			debug!(target: LOG_TARGET, "Request failed for peer {:?}, previous state: {:?}", peer_id, peer.state);
-			match peer.state {
-				PeerSyncState::DownloadingNew(_) => {
-					self.blocks.clear_peer_download(peer_id);
-					peer.state = PeerSyncState::Available;
-				},
-				PeerSyncState::DownloadingGap(_) => {
-					if let Some(gap) = &mut self.gap_sync {
-						gap.blocks.clear_peer_download(peer_id);
-					}
-					peer.state = PeerSyncState::Available;
-				},
-				PeerSyncState::DownloadingStale(_) => {
-					peer.state = PeerSyncState::Available;
-				},
-				PeerSyncState::AncestorSearch { .. } => {
-					peer.state = PeerSyncState::Available;
-				},
-				PeerSyncState::DownloadingJustification(_) |
-				PeerSyncState::DownloadingState |
-				PeerSyncState::Available => {},
-			}
-			debug!(target: LOG_TARGET, "on_request_failed: now_available={}", matches!(peer.state, PeerSyncState::Available));
-		}
+	fn on_request_failed(&mut self, peer_id: &PeerId, failure: &RequestFailure) {
 		self.allowed_requests.set_all();
+		let Some(peer) = self.peers.get_mut(peer_id) else {
+			debug!(target: LOG_TARGET, "Request failed for unknown peer {peer_id:?}: {failure:?}");
+			return;
+		};
+		debug!(target: LOG_TARGET, "Request failed for peer {:?} in state {:?}: {:?}", peer_id, peer.state, failure);
+		if matches!(failure, RequestFailure::Network(OutboundFailure::Timeout)) &&
+			matches!(
+				peer.state,
+				PeerSyncState::DownloadingNew(_) | PeerSyncState::DownloadingGap(_)
+			) {
+			peer.blocks_per_request = peer.blocks_per_request.min(peer.blocks_requested / 2).max(1);
+			debug!(
+				target: LOG_TARGET,
+				"Request for {} blocks to {peer_id} timed out, asking it for at most {} blocks",
+				peer.blocks_requested,
+				peer.blocks_per_request,
+			);
+		}
+		match peer.state {
+			PeerSyncState::DownloadingNew(_) => {
+				peer.state = PeerSyncState::Available;
+				self.blocks.clear_peer_download(peer_id);
+			},
+			PeerSyncState::DownloadingGap(_) => {
+				peer.state = PeerSyncState::Available;
+				if let Some(gap) = &mut self.gap_sync {
+					gap.blocks.clear_peer_download(peer_id);
+				}
+			},
+			PeerSyncState::DownloadingStale(_) => {
+				peer.state = PeerSyncState::Available;
+			},
+			// A search starts with `common_number` lowered to genesis or the finalized block and
+			// only its completion raises it again, so the peer must keep searching rather than
+			// become available for block requests from that bound.
+			PeerSyncState::AncestorSearch { current, .. } => {
+				let action =
+					self.create_block_request_action(*peer_id, ancestry_request::<B>(current));
+				self.actions.push(action);
+			},
+			PeerSyncState::DownloadingJustification(_) |
+			PeerSyncState::DownloadingState |
+			PeerSyncState::Available => {},
+		}
 	}
 
 	fn num_downloaded_blocks(&self) -> usize {
@@ -1155,6 +1180,8 @@ where
 							best_hash,
 							best_number,
 							state: PeerSyncState::Available,
+							blocks_requested: 0,
+							blocks_per_request: self.max_blocks_per_request,
 						},
 					);
 					return Ok(None);
@@ -1198,6 +1225,8 @@ where
 						best_hash,
 						best_number,
 						state,
+						blocks_requested: 0,
+						blocks_per_request: self.max_blocks_per_request,
 					},
 				);
 
@@ -1218,6 +1247,8 @@ where
 						best_hash,
 						best_number,
 						state: PeerSyncState::Available,
+						blocks_requested: 0,
+						blocks_per_request: self.max_blocks_per_request,
 					},
 				);
 				self.allowed_requests.add(&peer_id);
@@ -1304,6 +1335,9 @@ where
 			}
 			self.allowed_requests.add(peer_id);
 			if let Some(request) = request {
+				// A full answer to a range request shows the link carries that much within
+				// the timeout; the next request may ask for one block more.
+				let answered_in_full = blocks.len() >= peer.blocks_requested as usize;
 				match &mut peer.state {
 					PeerSyncState::DownloadingNew(range_start) => {
 						let range_start = *range_start;
@@ -1322,6 +1356,10 @@ where
 								peer_id,
 							)?;
 							self.blocks.insert(start_block, blocks, *peer_id);
+						}
+						if answered_in_full {
+							peer.blocks_per_request =
+								(peer.blocks_per_request + 1).min(self.max_blocks_per_request);
 						}
 						self.ready_blocks()
 					},
@@ -1342,6 +1380,10 @@ where
 									peer_id,
 								)?;
 								gap_sync.blocks.insert(start_block, blocks, *peer_id);
+							}
+							if answered_in_full {
+								peer.blocks_per_request =
+									(peer.blocks_per_request + 1).min(self.max_blocks_per_request);
 							}
 							gap = true;
 							let blocks: Vec<_> = gap_sync
@@ -2074,11 +2116,12 @@ where
 					blocks,
 					attrs,
 					max_parallel,
-					max_blocks_per_request,
+					peer.blocks_per_request,
 					last_finalized,
 					best_queued,
 				) {
 					peer.state = PeerSyncState::DownloadingNew(range.start);
+					peer.blocks_requested = req.max.unwrap_or(0);
 					debug!(
 						target: LOG_TARGET,
 						"New block request for {}, (best:{}, common:{}) {:?}",
@@ -2114,10 +2157,11 @@ where
 						attrs,
 						sync.target,
 						sync.best_queued_number,
-						max_blocks_per_request,
+						peer.blocks_per_request,
 					)
 				}) {
 					peer.state = PeerSyncState::DownloadingGap(range.start);
+					peer.blocks_requested = req.max.unwrap_or(0);
 					debug!(
 						target: LOG_TARGET,
 						"New gap block request for {}, (best:{}, common:{}) {:?}",
@@ -2476,6 +2520,10 @@ fn peer_gap_block_request<B: BlockT>(
 }
 
 /// Get pending fork sync targets for a peer.
+///
+/// A fork is requested back to a known block in one response, which the serving peer caps,
+/// because importing it with its parent still unknown restarts sync. The request is therefore
+/// not shrunk after timeouts like range requests are.
 fn fork_sync_request<B: BlockT>(
 	id: &PeerId,
 	fork_targets: &HashMap<B::Hash, ForkTarget<B>>,
@@ -3403,5 +3451,254 @@ mod security_tests {
 			assert!(sync.block_requests().is_empty());
 		}
 		assert_eq!(sync.client.block_status_calls.load(Ordering::Relaxed), 0);
+	}
+
+	/// Starting an ancestor search lowers the peer's common number to the finalized block.
+	/// Abandoning the search on a failed request used to leave the peer available with that
+	/// common number, so its next block request re-downloaded the chain from the finalized
+	/// block, 86k blocks below our best on mainnet.
+	#[test]
+	fn failed_ancestry_request_is_retried_instead_of_downloading_from_the_finalized_block() {
+		let mut client = GenesisClient::new();
+		client.best_number = 20;
+		let mut sync = chain_sync(client, 1);
+		sync.best_queued_number = 20;
+		sync.best_queued_hash = H256::repeat_byte(20);
+		let peer_id = PeerId::random();
+		sync.add_peer(peer_id, sync.best_queued_hash, 20);
+		let peer = sync.peers.get_mut(&peer_id).unwrap();
+		peer.state = PeerSyncState::Available;
+		peer.common_number = 20;
+		let announce =
+			BlockAnnounce { header: header(21, H256::random()), state: None, data: None };
+		assert_eq!(
+			sync.on_validated_block_announce(true, peer_id, &announce),
+			Some((announce.header.hash(), 21)),
+		);
+		assert!(matches!(sync.peers[&peer_id].state, PeerSyncState::AncestorSearch { .. }));
+		assert_eq!(sync.peers[&peer_id].common_number, 0);
+		sync.actions.clear();
+
+		sync.on_request_failed(&peer_id, &RequestFailure::Refused);
+
+		assert!(matches!(
+			sync.peers[&peer_id].state,
+			PeerSyncState::AncestorSearch { current: 20, .. }
+		));
+		assert!(
+			matches!(sync.actions.as_slice(), [SyncingAction::StartRequest { peer_id: id, .. }] if *id == peer_id)
+		);
+		assert!(sync.block_requests().is_empty());
+	}
+
+	fn requested_block_counts(requests: &[(PeerId, BlockRequest<TestBlock>)]) -> Vec<u32> {
+		requests.iter().map(|(_, request)| request.max.unwrap()).collect()
+	}
+
+	fn request_of(
+		requests: Vec<(PeerId, BlockRequest<TestBlock>)>,
+		peer: PeerId,
+	) -> BlockRequest<TestBlock> {
+		requests.into_iter().find(|(id, _)| *id == peer).unwrap().1
+	}
+
+	fn blocks_per_request(sync: &ChainSync<TestBlock, GenesisClient>, peer: &PeerId) -> u32 {
+		sync.peers[peer].blocks_per_request
+	}
+
+	/// A request that times out is too big for the link to that peer; later requests to it
+	/// ask for at most half of it, and every fully answered request lets them grow back by one
+	/// block. Other peers are asked as before.
+	#[test]
+	fn timed_out_request_halves_the_peers_blocks_per_request_until_answers_grow_it_back() {
+		let mut sync = chain_sync(GenesisClient::new(), 1);
+		let chain = chained_blocks(200, 200);
+		let slow = PeerId::random();
+		let other = PeerId::random();
+		sync.add_peer(slow, chain[199].hash, 200);
+		sync.add_peer(other, chain[199].hash, 200);
+		assert_eq!(requested_block_counts(&sync.block_requests()), vec![64, 64]);
+
+		sync.on_request_failed(&slow, &RequestFailure::Network(OutboundFailure::Timeout));
+		assert_eq!(blocks_per_request(&sync, &slow), 32);
+		assert_eq!(blocks_per_request(&sync, &other), 64);
+		sync.on_request_failed(&other, &RequestFailure::Refused);
+		assert_eq!(blocks_per_request(&sync, &other), 64);
+
+		let requests = sync.block_requests();
+		assert_eq!(request_of(requests.clone(), slow).max, Some(32));
+		assert_eq!(request_of(requests.clone(), other).max, Some(64));
+		let request = request_of(requests, slow);
+		let response = capped_response(&chain, &request, 64);
+		sync.on_block_data(&slow, Some(request), response).unwrap();
+		assert_eq!(blocks_per_request(&sync, &slow), 33);
+		assert_eq!(requested_block_counts(&sync.block_requests()), vec![33]);
+	}
+
+	fn imported_block_numbers(sync: &ChainSync<TestBlock, GenesisClient>) -> Vec<u64> {
+		sync.actions
+			.iter()
+			.filter_map(|action| match action {
+				SyncingAction::ImportBlocks { blocks, .. } => Some(blocks),
+				_ => None,
+			})
+			.flatten()
+			.map(|block| *block.header.as_ref().unwrap().number())
+			.collect()
+	}
+
+	/// Two peers downloading blocks 1 to 64 in parallel, `slow` first; `slow`'s request has
+	/// timed out and been retried. Returns the chain and the two peers' outstanding requests.
+	fn parallel_download_with_one_timeout(
+		sync: &mut ChainSync<TestBlock, GenesisClient>,
+		slow: PeerId,
+		other: PeerId,
+	) -> (Vec<BlockData<TestBlock>>, BlockRequest<TestBlock>, BlockRequest<TestBlock>) {
+		let chain = chained_blocks(200, 200);
+		sync.add_peer(slow, chain[199].hash, 200);
+		sync.add_peer(other, chain[199].hash, 200);
+		let mut requests = sync.block_requests();
+		assert_eq!(requested_block_counts(&requests), vec![64, 64]);
+		let other_request =
+			requests.remove(requests.iter().position(|(peer, _)| *peer == other).unwrap()).1;
+
+		sync.on_request_failed(&slow, &RequestFailure::Network(OutboundFailure::Timeout));
+		let mut retries = sync.block_requests();
+		assert_eq!(retries.len(), 1);
+		let (_, slow_request) = retries.remove(0);
+		(chain, slow_request, other_request)
+	}
+
+	/// The retry after a timeout must not pick up the other peer's 64-block range at full
+	/// size, or the reduced request size would never reach the wire while the range is kept
+	/// alive; it takes the top half of it as its own range. Each peer's retry is scheduled
+	/// right after its own failure.
+	#[test]
+	fn retry_after_a_timeout_takes_only_the_top_of_a_range_another_peer_still_downloads() {
+		let mut sync = chain_sync(GenesisClient::new(), 5);
+		let (slow, other) = (PeerId::random(), PeerId::random());
+		let (chain, slow_request, _) = parallel_download_with_one_timeout(&mut sync, slow, other);
+		assert_eq!(slow_request.from, FromBlock::Number(64));
+		assert_eq!(slow_request.max, Some(32));
+
+		sync.on_request_failed(&other, &RequestFailure::Network(OutboundFailure::Timeout));
+		let mut retries = sync.block_requests();
+		assert_eq!(retries.len(), 1);
+		let (_, other_request) = retries.remove(0);
+		assert_eq!(other_request.from, FromBlock::Number(32));
+		assert_eq!(other_request.max, Some(32));
+
+		let response = capped_response(&chain, &slow_request, 64);
+		sync.on_block_data(&slow, Some(slow_request), response).unwrap();
+		let response = capped_response(&chain, &other_request, 64);
+		sync.on_block_data(&other, Some(other_request), response).unwrap();
+		assert_eq!(imported_block_numbers(&sync), (1..=64).collect::<Vec<_>>());
+	}
+
+	/// The other peer's request was made before the split, so its response covers the whole
+	/// of blocks 1 to 64: all of them are imported without waiting for the slow peer, and its
+	/// later answer adds nothing.
+	#[test]
+	fn full_response_to_a_request_made_before_its_range_was_split_is_imported_once() {
+		let mut sync = chain_sync(GenesisClient::new(), 5);
+		let (slow, other) = (PeerId::random(), PeerId::random());
+		let (chain, slow_request, other_request) =
+			parallel_download_with_one_timeout(&mut sync, slow, other);
+
+		let response = capped_response(&chain, &other_request, 64);
+		sync.on_block_data(&other, Some(other_request), response).unwrap();
+		assert_eq!(imported_block_numbers(&sync), (1..=64).collect::<Vec<_>>());
+		let response = capped_response(&chain, &slow_request, 64);
+		sync.on_block_data(&slow, Some(slow_request), response).unwrap();
+		assert_eq!(imported_block_numbers(&sync), (1..=64).collect::<Vec<_>>());
+	}
+
+	/// A peer withholding the answer to a request cropped at its best block, here a single
+	/// block, throttles the requests made to it and nobody else's.
+	#[test]
+	fn withholding_peer_throttles_only_itself() {
+		let mut sync = chain_sync(GenesisClient::new(), 1);
+		let chain = chained_blocks(200, 200);
+		let (withholding, other) = (PeerId::random(), PeerId::random());
+		sync.add_peer(withholding, chain[0].hash, 1);
+		assert_eq!(requested_block_counts(&sync.block_requests()), vec![1]);
+		sync.add_peer(other, chain[199].hash, 200);
+		assert_eq!(requested_block_counts(&sync.block_requests()), vec![64]);
+
+		sync.on_request_failed(&withholding, &RequestFailure::Network(OutboundFailure::Timeout));
+		assert_eq!(blocks_per_request(&sync, &withholding), 1);
+		assert_eq!(blocks_per_request(&sync, &other), 64);
+	}
+
+	/// A gap of 48 blocks is requested whole under a limit of 64; when that times out the
+	/// next request for it asks for half, so a link too slow for 48 blocks still closes it.
+	#[test]
+	fn cropped_gap_request_shrinks_after_a_timeout() {
+		let mut sync = chain_sync(GenesisClient::new(), 1);
+		let chain = chained_blocks(48, 48);
+		sync.best_queued_number = 48;
+		sync.best_queued_hash = chain[47].hash;
+		sync.gap_sync =
+			Some(GapSync { blocks: BlockCollection::new(), best_queued_number: 0, target: 48 });
+		let peer_id = PeerId::random();
+		sync.add_peer(peer_id, chain[47].hash, 48);
+		let peer = sync.peers.get_mut(&peer_id).unwrap();
+		peer.state = PeerSyncState::Available;
+		peer.common_number = 48;
+		assert_eq!(requested_block_counts(&sync.block_requests()), vec![48]);
+		assert!(matches!(sync.peers[&peer_id].state, PeerSyncState::DownloadingGap(_)));
+
+		sync.on_request_failed(&peer_id, &RequestFailure::Network(OutboundFailure::Timeout));
+		assert_eq!(requested_block_counts(&sync.block_requests()), vec![24]);
+	}
+
+	/// Only a validated answer with all the blocks asked for grows the request size: a short
+	/// one proves nothing about a bigger transfer and an invalid one comes from a bad peer.
+	#[test]
+	fn only_a_full_valid_response_grows_the_blocks_per_request() {
+		let mut sync = chain_sync(GenesisClient::new(), 1);
+		let chain = chained_blocks(200, 200);
+		let peer_id = PeerId::random();
+		sync.add_peer(peer_id, chain[199].hash, 200);
+		sync.peers.get_mut(&peer_id).unwrap().blocks_per_request = 32;
+
+		let (_, request) = sync.block_requests().remove(0);
+		assert_eq!(request.max, Some(32));
+		let mut invalid = capped_response(&chain, &request, 64);
+		invalid.blocks[1].hash = H256::random();
+		assert!(sync.on_block_data(&peer_id, Some(request), invalid).is_err());
+		assert_eq!(blocks_per_request(&sync, &peer_id), 32);
+
+		let (_, request) = sync.block_requests().remove(0);
+		let short = capped_response(&chain, &request, 10);
+		sync.on_block_data(&peer_id, Some(request), short).unwrap();
+		assert_eq!(blocks_per_request(&sync, &peer_id), 32);
+
+		let (_, request) = sync.block_requests().remove(0);
+		let full = capped_response(&chain, &request, 64);
+		sync.on_block_data(&peer_id, Some(request), full).unwrap();
+		assert_eq!(blocks_per_request(&sync, &peer_id), 33);
+	}
+
+	/// A fork has to arrive in one response down to a block we know, so a fork request is
+	/// retried whole after a timeout, and its timeout says nothing about range requests.
+	#[test]
+	fn fork_request_is_retried_whole_and_leaves_the_blocks_per_request_alone() {
+		let mut client = GenesisClient::new();
+		client.best_number = 2;
+		let mut sync = chain_sync(client, 1);
+		sync.best_queued_number = 2;
+		sync.best_queued_hash = H256::repeat_byte(2);
+		let peer_id = PeerId::random();
+		sync.add_peer(peer_id, sync.client.genesis.hash(), 0);
+		unknown_fork_announcement(&mut sync, peer_id, 3);
+
+		let requests = sync.block_requests();
+		assert_eq!(requested_block_counts(&requests), vec![3]);
+		assert!(matches!(sync.peers[&peer_id].state, PeerSyncState::DownloadingStale(_)));
+
+		sync.on_request_failed(&peer_id, &RequestFailure::Network(OutboundFailure::Timeout));
+		assert_eq!(blocks_per_request(&sync, &peer_id), 64);
+		assert_eq!(requested_block_counts(&sync.block_requests()), vec![3]);
 	}
 }

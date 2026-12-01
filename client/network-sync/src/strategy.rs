@@ -35,7 +35,7 @@ use crate::{
 	types::{BadPeer, SyncStatus},
 };
 use sc_consensus::{BlockImportError, BlockImportStatus, IncomingBlock};
-use sc_network::ProtocolName;
+use sc_network::{request_responses::RequestFailure, ProtocolName};
 use sc_network_common::sync::message::BlockAnnounce;
 use sc_network_types::PeerId;
 use sp_blockchain::Error as ClientError;
@@ -98,7 +98,7 @@ where
 		response: Box<dyn Any + Send>,
 	);
 
-	fn on_request_failed(&mut self, _peer_id: &PeerId);
+	fn on_request_failed(&mut self, _peer_id: &PeerId, _failure: &RequestFailure);
 
 	/// A batch of blocks that have been processed, with or without errors.
 	///
