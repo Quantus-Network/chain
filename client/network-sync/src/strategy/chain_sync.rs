@@ -31,7 +31,6 @@
 use crate::{
 	block_relay_protocol::{BlockDownloader, BlockResponseError},
 	blocks::BlockCollection,
-	justification_requests::ExtraRequests,
 	schema::v1::{StateRequest, StateResponse},
 	service::network::NetworkServiceHandle,
 	strategy::{
@@ -309,8 +308,6 @@ pub(crate) enum PeerSyncState<B: BlockT> {
 	/// block with a number that is lower than our best number. It might be
 	/// from a fork and not necessarily already imported.
 	DownloadingStale(B::Hash),
-	/// Downloading justification for given block hash.
-	DownloadingJustification(B::Hash),
 	/// Downloading state.
 	DownloadingState,
 	/// Actively downloading block history below the synced tip.
@@ -340,7 +337,6 @@ pub struct ChainSync<B: BlockT, Client> {
 	/// Current mode (full/light)
 	mode: ChainSyncMode,
 	/// Any extra justification requests.
-	extra_justifications: ExtraRequests<B>,
 	/// A set of hashes of blocks that are being downloaded or have been
 	/// downloaded and are queued for import.
 	queue_blocks: HashSet<B::Hash>,
@@ -417,7 +413,6 @@ where
 			}
 		}
 
-		self.extra_justifications.peer_disconnected(peer_id);
 		self.allowed_requests.set_all();
 		self.fork_targets.retain(|_, target| {
 			target.peers.remove(peer_id);
@@ -610,23 +605,6 @@ where
 			.extend(peers);
 	}
 
-	fn request_justification(&mut self, hash: &B::Hash, number: NumberFor<B>) {
-		let client = &self.client;
-		self.extra_justifications
-			.schedule((*hash, number), |base, block| is_descendent_of(&**client, base, block))
-	}
-
-	fn clear_justification_requests(&mut self) {
-		self.extra_justifications.reset();
-	}
-
-	fn on_justification_import(&mut self, hash: B::Hash, number: NumberFor<B>, success: bool) {
-		let finalization_result = if success { Ok((hash, number)) } else { Err(()) };
-		self.extra_justifications
-			.try_finalize_root((hash, number), finalization_result, true);
-		self.allowed_requests.set_all();
-	}
-
 	fn on_generic_response(
 		&mut self,
 		peer_id: &PeerId,
@@ -735,22 +713,6 @@ where
 					self.complete_gap_if_target(number);
 				},
 				Ok(BlockImportStatus::ImportedUnknown(number, aux, peer_id)) => {
-					if aux.clear_justification_requests {
-						trace!(
-							target: LOG_TARGET,
-							"Block imported clears all pending justification requests {number}: {hash:?}",
-						);
-						self.clear_justification_requests();
-					}
-
-					if aux.needs_justification {
-						trace!(
-							target: LOG_TARGET,
-							"Block imported but requires justification {number}: {hash:?}",
-						);
-						self.request_justification(&hash, number);
-					}
-
 					if aux.bad_justification {
 						if let Some(ref peer) = peer_id {
 							warn!("💔 Sent block with bad justification to import");
@@ -834,11 +796,6 @@ where
 	}
 
 	fn on_block_finalized(&mut self, hash: &B::Hash, number: NumberFor<B>) {
-		let client = &self.client;
-		let r = self.extra_justifications.on_block_finalized(hash, number, |base, block| {
-			is_descendent_of(&**client, base, block)
-		});
-
 		if let ChainSyncMode::LightState { skip_proofs, .. } = &self.mode {
 			if self.state_sync.is_none() {
 				if !self.peers.is_empty() && self.queue_blocks.is_empty() {
@@ -847,13 +804,6 @@ where
 					self.pending_state_sync_attempt.replace((*hash, number, *skip_proofs));
 				}
 			}
-		}
-
-		if let Err(err) = r {
-			warn!(
-				target: LOG_TARGET,
-				"💔 Error cleaning up pending extra justification data requests: {err}",
-			);
 		}
 	}
 
@@ -948,9 +898,7 @@ where
 					self.create_block_request_action(*peer_id, ancestry_request::<B>(current));
 				self.actions.push(action);
 			},
-			PeerSyncState::DownloadingJustification(_) |
-			PeerSyncState::DownloadingState |
-			PeerSyncState::Available => {},
+			PeerSyncState::DownloadingState | PeerSyncState::Available => {},
 		}
 	}
 
@@ -988,13 +936,6 @@ where
 			})
 			.collect::<Vec<_>>();
 		self.actions.extend(block_requests);
-
-		let justification_requests = self
-			.justification_requests()
-			.into_iter()
-			.map(|(peer_id, request)| self.create_block_request_action(peer_id, request))
-			.collect::<Vec<_>>();
-		self.actions.extend(justification_requests);
 
 		let state_request = self.state_request().into_iter().map(|(peer_id, request)| {
 			trace!(
@@ -1062,7 +1003,6 @@ where
 			blocks: BlockCollection::new(),
 			best_queued_hash: Default::default(),
 			best_queued_number: Zero::zero(),
-			extra_justifications: ExtraRequests::new("justification", metrics_registry),
 			mode,
 			queue_blocks: Default::default(),
 			pending_state_sync_attempt: None,
@@ -1259,8 +1199,6 @@ where
 				if let Some(gap) = &mut self.gap_sync {
 					gap.blocks.clear_peer_download(&peer_id);
 				},
-			PeerSyncState::DownloadingJustification(_) =>
-				self.extra_justifications.peer_disconnected(&peer_id),
 			PeerSyncState::DownloadingState |
 			PeerSyncState::DownloadingStale(_) |
 			PeerSyncState::AncestorSearch { .. } => {},
@@ -1540,9 +1478,7 @@ where
 							return Ok(());
 						}
 					},
-					PeerSyncState::Available |
-					PeerSyncState::DownloadingJustification(..) |
-					PeerSyncState::DownloadingState => Vec::new(),
+					PeerSyncState::Available | PeerSyncState::DownloadingState => Vec::new(),
 				}
 			} else {
 				// When request.is_none() this is a block announcement. Just accept blocks.
@@ -1614,75 +1550,7 @@ where
 			blocks_range(),
 		);
 
-		if request.fields == BlockAttributes::JUSTIFICATION {
-			self.on_block_justification(*peer_id, block_response)
-		} else {
-			self.on_block_data(peer_id, Some(request), block_response)
-		}
-	}
-
-	/// Submit a justification response for processing.
-	#[must_use]
-	fn on_block_justification(
-		&mut self,
-		peer_id: PeerId,
-		response: BlockResponse<B>,
-	) -> Result<(), BadPeer> {
-		let peer = if let Some(peer) = self.peers.get_mut(&peer_id) {
-			peer
-		} else {
-			error!(
-				target: LOG_TARGET,
-				"💔 Called on_block_justification with a peer ID of an unknown peer",
-			);
-			return Ok(());
-		};
-
-		self.allowed_requests.add(&peer_id);
-		if let PeerSyncState::DownloadingJustification(hash) = peer.state {
-			peer.state = PeerSyncState::Available;
-
-			// We only request one justification at a time
-			let justification = if let Some(block) = response.blocks.into_iter().next() {
-				if hash != block.hash {
-					warn!(
-						target: LOG_TARGET,
-						"💔 Invalid block justification provided by {}: requested: {:?} got: {:?}",
-						peer_id,
-						hash,
-						block.hash,
-					);
-					return Err(BadPeer(peer_id, rep::BAD_JUSTIFICATION));
-				}
-
-				block
-					.justifications
-					.or_else(|| legacy_justification_mapping(block.justification))
-			} else {
-				// we might have asked the peer for a justification on a block that we assumed it
-				// had but didn't (regardless of whether it had a justification for it or not).
-				trace!(
-					target: LOG_TARGET,
-					"Peer {peer_id:?} provided empty response for justification request {hash:?}",
-				);
-
-				None
-			};
-
-			if let Some((peer_id, hash, number, justifications)) =
-				self.extra_justifications.on_response(peer_id, justification)
-			{
-				self.actions.push(SyncingAction::ImportJustifications {
-					peer_id,
-					hash,
-					number,
-					justifications,
-				});
-				return Ok(());
-			}
-		}
-
-		Ok(())
+		self.on_block_data(peer_id, Some(request), block_response)
 	}
 
 	fn required_block_attributes(&self) -> BlockAttributes {
@@ -1849,8 +1717,7 @@ where
 	}
 
 	/// Restart the sync process. This will reset all pending block requests and return an iterator
-	/// of new block requests to make to peers. Peers that were downloading finality data (i.e.
-	/// their state was `DownloadingJustification`) are unaffected and will stay in the same state.
+	/// of new block requests to make to peers.
 	fn restart(&mut self) {
 		self.blocks.clear();
 		if let Err(e) = self.reset_sync_start_point() {
@@ -1865,7 +1732,7 @@ where
 		);
 		let old_peers = std::mem::take(&mut self.peers);
 
-		old_peers.into_iter().for_each(|(peer_id, mut peer_sync)| {
+		old_peers.into_iter().for_each(|(peer_id, peer_sync)| {
 			match peer_sync.state {
 				PeerSyncState::Available => {
 					self.add_peer(peer_id, peer_sync.best_hash, peer_sync.best_number);
@@ -1879,20 +1746,6 @@ where
 					self.actions
 						.push(SyncingAction::CancelRequest { peer_id, key: Self::STRATEGY_KEY });
 					self.add_peer(peer_id, peer_sync.best_hash, peer_sync.best_number);
-				},
-				PeerSyncState::DownloadingJustification(_) => {
-					// Peers that were downloading justifications
-					// should be kept in that state.
-					// We make sure our common number is at least something we have.
-					trace!(
-						target: LOG_TARGET,
-						"Keeping peer {} after restart, updating common number from={} => to={} (our best).",
-						peer_id,
-						peer_sync.common_number,
-						self.best_queued_number,
-					);
-					peer_sync.common_number = self.best_queued_number;
-					self.peers.insert(peer_id, peer_sync);
 				},
 			}
 		});
@@ -1994,33 +1847,6 @@ where
 				}
 			})
 			.collect()
-	}
-
-	/// Get justification requests scheduled by sync to be sent out.
-	fn justification_requests(&mut self) -> Vec<(PeerId, BlockRequest<B>)> {
-		let peers = &mut self.peers;
-		let mut matcher = self.extra_justifications.matcher();
-		std::iter::from_fn(move || {
-			if let Some((peer, request)) = matcher.next(peers) {
-				peers
-					.get_mut(&peer)
-					.expect(
-						"`Matcher::next` guarantees the `PeerId` comes from the given peers; qed",
-					)
-					.state = PeerSyncState::DownloadingJustification(request.0);
-				let req = BlockRequest::<B> {
-					id: 0,
-					fields: BlockAttributes::JUSTIFICATION,
-					from: FromBlock::Hash(request.0),
-					direction: Direction::Ascending,
-					max: Some(1),
-				};
-				Some((peer, req))
-			} else {
-				None
-			}
-		})
-		.collect()
 	}
 
 	/// Get block requests scheduled by sync to be sent out.
@@ -2606,25 +2432,6 @@ fn fork_within_reach<B: BlockT>(
 	max_blocks_per_request: u32,
 ) -> bool {
 	number <= best_queued || (number - best_queued).saturated_into::<u32>() < max_blocks_per_request
-}
-
-/// Returns `true` if the given `block` is a descendent of `base`.
-fn is_descendent_of<Block, T>(
-	client: &T,
-	base: &Block::Hash,
-	block: &Block::Hash,
-) -> sp_blockchain::Result<bool>
-where
-	Block: BlockT,
-	T: HeaderMetadata<Block, Error = sp_blockchain::Error> + ?Sized,
-{
-	if base == block {
-		return Ok(false);
-	}
-
-	let ancestor = sp_blockchain::lowest_common_ancestor(client, *block, *base)?;
-
-	Ok(ancestor.hash == *base)
 }
 
 /// Validate that the given `blocks` are correct.

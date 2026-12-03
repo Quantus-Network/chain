@@ -38,10 +38,7 @@ use sc_network_common::sync::message::BlockAnnounce;
 use sc_network_types::PeerId;
 use sp_blockchain::Error as ClientError;
 use sp_consensus::BlockOrigin;
-use sp_runtime::{
-	traits::{Block as BlockT, NumberFor},
-	Justifications,
-};
+use sp_runtime::traits::{Block as BlockT, NumberFor};
 use std::any::Any;
 
 /// Syncing strategy for syncing engine to use
@@ -74,15 +71,6 @@ where
 	///
 	/// Passing empty `peers` set effectively removes the sync request.
 	fn set_sync_fork_request(&mut self, peers: Vec<PeerId>, hash: &B::Hash, number: NumberFor<B>);
-
-	/// Request extra justification.
-	fn request_justification(&mut self, hash: &B::Hash, number: NumberFor<B>);
-
-	/// Clear extra justification requests.
-	fn clear_justification_requests(&mut self);
-
-	/// Report a justification import (successful or not).
-	fn on_justification_import(&mut self, hash: B::Hash, number: NumberFor<B>, success: bool);
 
 	/// Process generic response.
 	///
@@ -179,13 +167,6 @@ pub enum SyncingAction<B: BlockT> {
 	DropPeer(BadPeer),
 	/// Import blocks.
 	ImportBlocks { origin: BlockOrigin, blocks: Vec<IncomingBlock<B>> },
-	/// Import justifications.
-	ImportJustifications {
-		peer_id: PeerId,
-		hash: B::Hash,
-		number: NumberFor<B>,
-		justifications: Justifications,
-	},
 }
 
 // Note: Ideally we can deduce this information with #[derive(derive_more::Debug)].
@@ -208,9 +189,6 @@ where
 			},
 			Self::DropPeer(peer) => write!(f, "DropPeer({:?})", peer),
 			Self::ImportBlocks { blocks, .. } => write!(f, "ImportBlocks({:?})", blocks),
-			Self::ImportJustifications { hash, number, .. } => {
-				write!(f, "ImportJustifications({:?}, {:?})", hash, number)
-			},
 		}
 	}
 }
@@ -222,7 +200,6 @@ impl<B: BlockT> SyncingAction<B> {
 			Self::CancelRequest { .. } => "CancelRequest",
 			Self::DropPeer(_) => "DropPeer",
 			Self::ImportBlocks { .. } => "ImportBlocks",
-			Self::ImportJustifications { .. } => "ImportJustifications",
 		}
 	}
 }

@@ -165,12 +165,7 @@ enum ExternalMiningOutcome {
 async fn handle_external_mining(
 	server: &Arc<MinerServer>,
 	client: &Arc<FullClient>,
-	worker_handle: &MiningHandle<
-		Block,
-		FullClient,
-		Arc<sc_network_sync::SyncingService<Block>>,
-		(),
-	>,
+	worker_handle: &MiningHandle<Block, FullClient, ()>,
 	cancellation_token: &CancellationToken,
 	job_counter: &mut u64,
 	mining_start_time: &mut std::time::Instant,
@@ -280,12 +275,7 @@ async fn handle_external_mining(
 /// With Poseidon2 hashing this takes ~50-100ms, keeping the node responsive.
 async fn handle_local_mining(
 	client: &Arc<FullClient>,
-	worker_handle: &MiningHandle<
-		Block,
-		FullClient,
-		Arc<sc_network_sync::SyncingService<Block>>,
-		(),
-	>,
+	worker_handle: &MiningHandle<Block, FullClient, ()>,
 ) -> Option<Vec<u8>> {
 	// Read the template version BEFORE snapshotting metadata so any concurrent
 	// rebuild between the two reads is caught by the post-search check below.
@@ -328,12 +318,7 @@ async fn handle_local_mining(
 ///
 /// Returns `true` if submission was successful, `false` otherwise.
 async fn submit_mined_block(
-	worker_handle: &MiningHandle<
-		Block,
-		FullClient,
-		Arc<sc_network_sync::SyncingService<Block>>,
-		(),
-	>,
+	worker_handle: &MiningHandle<Block, FullClient, ()>,
 	seal: Vec<u8>,
 	mining_start_time: &mut std::time::Instant,
 	source: &str,
@@ -359,12 +344,7 @@ async fn submit_mined_block(
 /// from being handed stale work. Repeated pauses while already disabled are
 /// no-ops so the 5s retry loop does not log a clear every iteration.
 async fn pause_authoring(
-	worker_handle: &MiningHandle<
-		Block,
-		FullClient,
-		Arc<sc_network_sync::SyncingService<Block>>,
-		(),
-	>,
+	worker_handle: &MiningHandle<Block, FullClient, ()>,
 	miner_server: &Option<Arc<MinerServer>>,
 ) {
 	let was_enabled = worker_handle.is_authoring_enabled();
@@ -385,7 +365,7 @@ async fn pause_authoring(
 /// - Falling back to local mining
 async fn mining_loop(
 	client: Arc<FullClient>,
-	worker_handle: MiningHandle<Block, FullClient, Arc<sc_network_sync::SyncingService<Block>>, ()>,
+	worker_handle: MiningHandle<Block, FullClient, ()>,
 	sync_service: Arc<sc_network_sync::SyncingService<Block>>,
 	miner_server: Option<Arc<MinerServer>>,
 	cancellation_token: CancellationToken,
@@ -629,7 +609,6 @@ fn spawn_authority_tasks(
 		Box::new(pow_block_import),
 		client.clone(),
 		proposer,
-		sync_service.clone(),
 		rewards_preimage,
 		inherent_data_providers,
 		tx_stream_for_worker,

@@ -25,7 +25,7 @@ use prometheus_endpoint::Registry;
 use sc_client_api::{self, backend::AuxStore, BlockOf, BlockchainEvents};
 use sc_consensus::{
 	BasicQueue, BlockCheckParams, BlockImport, BlockImportParams, BoxBlockImport,
-	BoxJustificationImport, ForkChoiceStrategy, ImportResult, JustificationSyncLink, Verifier,
+	BoxJustificationImport, ForkChoiceStrategy, ImportResult, Verifier,
 };
 use sp_block_builder::BlockBuilder as BlockBuilderApi;
 use sp_blockchain::HeaderBackend;
@@ -572,16 +572,15 @@ const MIN_INTERVAL_BETWEEN_TX_REBUILDS: Duration = Duration::from_secs(2);
 /// time).
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
-pub fn start_mining_worker<Block, C, E, L, CIDP, TxHash, TxStream>(
+pub fn start_mining_worker<Block, C, E, CIDP, TxHash, TxStream>(
 	block_import: BoxBlockImport<Block>,
 	client: Arc<C>,
 	mut env: E,
-	justification_sync_link: L,
 	rewards_preimage: [u8; 32],
 	create_inherent_data_providers: CIDP,
 	tx_notifications: TxStream,
 	build_time: Duration,
-) -> (MiningHandle<Block, C, L, <E::Proposer as Proposer<Block>>::Proof>, impl Future<Output = ()>)
+) -> (MiningHandle<Block, C, <E::Proposer as Proposer<Block>>::Proof>, impl Future<Output = ()>)
 where
 	Block: BlockT<Hash = H256>,
 	C: BlockchainEvents<Block>
@@ -595,7 +594,6 @@ where
 	E: Environment<Block> + Send + Sync + 'static,
 	E::Error: std::fmt::Debug,
 	E::Proposer: Proposer<Block>,
-	L: JustificationSyncLink<Block>,
 	CIDP: CreateInherentDataProviders<Block, ()>,
 	TxHash: Send + 'static,
 	TxStream: Stream<Item = TxHash> + Send + Unpin + 'static,
@@ -611,13 +609,8 @@ where
 		Arc::new(parking_lot::Mutex::new(None));
 	let (notify_tx, mut notify_rx) = futures::channel::mpsc::channel::<()>(1);
 
-	let worker = MiningHandle::new(
-		client.clone(),
-		block_import,
-		justification_sync_link,
-		pending_rebuild.clone(),
-		notify_tx.clone(),
-	);
+	let worker =
+		MiningHandle::new(client.clone(), block_import, pending_rebuild.clone(), notify_tx.clone());
 	let worker_ret = worker.clone();
 
 	// Task 1: Convert triggers into rebuild requests

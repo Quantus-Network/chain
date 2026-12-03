@@ -113,18 +113,6 @@ where
 		self.chain_sync.set_sync_fork_request(peers, hash, number);
 	}
 
-	fn request_justification(&mut self, hash: &B::Hash, number: NumberFor<B>) {
-		self.chain_sync.request_justification(hash, number);
-	}
-
-	fn clear_justification_requests(&mut self) {
-		self.chain_sync.clear_justification_requests();
-	}
-
-	fn on_justification_import(&mut self, hash: B::Hash, number: NumberFor<B>, success: bool) {
-		self.chain_sync.on_justification_import(hash, number, success);
-	}
-
 	fn on_generic_response(
 		&mut self,
 		peer_id: &PeerId,
