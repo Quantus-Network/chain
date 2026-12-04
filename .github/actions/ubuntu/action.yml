@@ -22,13 +22,14 @@ runs:
       shell: bash
     - name: Set LIBCLANG_PATH for clang-sys (bindgen/rocksdb etc.)
       run: |
-        # Newest system LLVM only. Anything else on the image, such as the Android NDK's musl libclang, cannot be loaded.
+        # clang-sys links against an unversioned libclang.so, which only libclang-dev installs. Other LLVM
+        # versions on the image have just versioned files, and the Android NDK's copy is built for musl.
         DIR=
         for D in $(ls -d /usr/lib/llvm-*/lib 2>/dev/null | sort -V); do
-          ls "$D"/libclang*.so* >/dev/null 2>&1 && DIR=$D
+          [ -e "$D/libclang.so" ] && DIR=$D
         done
         if [ -z "$DIR" ]; then
-          echo "::error::no libclang in /usr/lib/llvm-*/lib"
+          echo "::error::no libclang.so in /usr/lib/llvm-*/lib"
           exit 1
         fi
         echo "LIBCLANG_PATH=$DIR" >> "$GITHUB_ENV"
