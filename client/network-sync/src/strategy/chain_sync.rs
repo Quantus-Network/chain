@@ -59,12 +59,9 @@ use sc_network_types::PeerId;
 use sp_arithmetic::traits::Saturating;
 use sp_blockchain::{Error as ClientError, HeaderBackend, HeaderMetadata};
 use sp_consensus::{BlockOrigin, BlockStatus};
-use sp_runtime::{
-	traits::{
-		Block as BlockT, CheckedAdd, CheckedSub, Header as HeaderT, NumberFor, One,
-		SaturatedConversion, Zero,
-	},
-	EncodedJustification, Justifications,
+use sp_runtime::traits::{
+	Block as BlockT, CheckedAdd, CheckedSub, Header as HeaderT, NumberFor, One,
+	SaturatedConversion, Zero,
 };
 
 use std::{
@@ -147,9 +144,6 @@ mod rep {
 
 	/// Reputation change for peers which send us non-requested block data.
 	pub const NOT_REQUESTED: Rep = Rep::new(-(1 << 29), "Not requested block data");
-
-	/// Reputation change for peers which send us a block with bad justifications.
-	pub const BAD_JUSTIFICATION: Rep = Rep::new(-(1 << 16), "Bad justification");
 
 	/// Reputation change when a peer sent us invalid ancestry result.
 	pub const UNKNOWN_ANCESTOR: Rep = Rep::new(-(1 << 16), "DB Error");
@@ -712,17 +706,7 @@ where
 					}
 					self.complete_gap_if_target(number);
 				},
-				Ok(BlockImportStatus::ImportedUnknown(number, aux, peer_id)) => {
-					if aux.bad_justification {
-						if let Some(ref peer) = peer_id {
-							warn!("💔 Sent block with bad justification to import");
-							self.actions.push(SyncingAction::DropPeer(BadPeer(
-								*peer,
-								rep::BAD_JUSTIFICATION,
-							)));
-						}
-					}
-
+				Ok(BlockImportStatus::ImportedUnknown(number, _, peer_id)) => {
 					if let Some(peer) = peer_id {
 						self.update_peer_common_number(&peer, number);
 					}
@@ -1322,25 +1306,17 @@ where
 								.blocks
 								.ready_blocks(gap_sync.best_queued_number + One::one())
 								.into_iter()
-								.map(|block_data| {
-									let justifications =
-										block_data.block.justifications.or_else(|| {
-											legacy_justification_mapping(
-												block_data.block.justification,
-											)
-										});
-									IncomingBlock {
-										hash: block_data.block.hash,
-										header: block_data.block.header,
-										body: block_data.block.body,
-										indexed_body: block_data.block.indexed_body,
-										justifications,
-										origin: block_data.origin,
-										allow_missing_state: true,
-										import_existing: self.import_existing,
-										skip_execution: true,
-										state: None,
-									}
+								.map(|block_data| IncomingBlock {
+									hash: block_data.block.hash,
+									header: block_data.block.header,
+									body: block_data.block.body,
+									indexed_body: block_data.block.indexed_body,
+									justifications: None,
+									origin: block_data.origin,
+									allow_missing_state: true,
+									import_existing: self.import_existing,
+									skip_execution: true,
+									state: None,
 								})
 								.collect();
 							debug!(
@@ -1364,22 +1340,17 @@ where
 						validate_blocks::<B>(&blocks, peer_id, Some(request))?;
 						blocks
 							.into_iter()
-							.map(|b| {
-								let justifications = b
-									.justifications
-									.or_else(|| legacy_justification_mapping(b.justification));
-								IncomingBlock {
-									hash: b.hash,
-									header: b.header,
-									body: b.body,
-									indexed_body: None,
-									justifications,
-									origin: Some(*peer_id),
-									allow_missing_state: true,
-									import_existing: self.import_existing,
-									skip_execution: self.skip_execution(),
-									state: None,
-								}
+							.map(|b| IncomingBlock {
+								hash: b.hash,
+								header: b.header,
+								body: b.body,
+								indexed_body: None,
+								justifications: None,
+								origin: Some(*peer_id),
+								allow_missing_state: true,
+								import_existing: self.import_existing,
+								skip_execution: self.skip_execution(),
+								state: None,
 							})
 							.collect()
 					},
@@ -1485,22 +1456,17 @@ where
 				validate_blocks::<B>(&blocks, peer_id, None)?;
 				blocks
 					.into_iter()
-					.map(|b| {
-						let justifications = b
-							.justifications
-							.or_else(|| legacy_justification_mapping(b.justification));
-						IncomingBlock {
-							hash: b.hash,
-							header: b.header,
-							body: b.body,
-							indexed_body: None,
-							justifications,
-							origin: Some(*peer_id),
-							allow_missing_state: true,
-							import_existing: false,
-							skip_execution: true,
-							state: None,
-						}
+					.map(|b| IncomingBlock {
+						hash: b.hash,
+						header: b.header,
+						body: b.body,
+						indexed_body: None,
+						justifications: None,
+						origin: Some(*peer_id),
+						allow_missing_state: true,
+						import_existing: false,
+						skip_execution: true,
+						state: None,
 					})
 					.collect()
 			}
@@ -1555,14 +1521,10 @@ where
 
 	fn required_block_attributes(&self) -> BlockAttributes {
 		match self.mode {
-			ChainSyncMode::Full =>
-				BlockAttributes::HEADER | BlockAttributes::JUSTIFICATION | BlockAttributes::BODY,
-			ChainSyncMode::LightState { storage_chain_mode: false, .. } =>
-				BlockAttributes::HEADER | BlockAttributes::JUSTIFICATION | BlockAttributes::BODY,
+			ChainSyncMode::Full | ChainSyncMode::LightState { storage_chain_mode: false, .. } =>
+				BlockAttributes::HEADER | BlockAttributes::BODY,
 			ChainSyncMode::LightState { storage_chain_mode: true, .. } =>
-				BlockAttributes::HEADER |
-					BlockAttributes::JUSTIFICATION |
-					BlockAttributes::INDEXED_BODY,
+				BlockAttributes::HEADER | BlockAttributes::INDEXED_BODY,
 		}
 	}
 
@@ -1828,23 +1790,17 @@ where
 		self.blocks
 			.ready_blocks(self.best_queued_number + One::one())
 			.into_iter()
-			.map(|block_data| {
-				let justifications = block_data
-					.block
-					.justifications
-					.or_else(|| legacy_justification_mapping(block_data.block.justification));
-				IncomingBlock {
-					hash: block_data.block.hash,
-					header: block_data.block.header,
-					body: block_data.block.body,
-					indexed_body: block_data.block.indexed_body,
-					justifications,
-					origin: block_data.origin,
-					allow_missing_state: true,
-					import_existing: self.import_existing,
-					skip_execution: self.skip_execution(),
-					state: None,
-				}
+			.map(|block_data| IncomingBlock {
+				hash: block_data.block.hash,
+				header: block_data.block.header,
+				body: block_data.block.body,
+				indexed_body: block_data.block.indexed_body,
+				justifications: None,
+				origin: block_data.origin,
+				allow_missing_state: true,
+				import_existing: self.import_existing,
+				skip_execution: self.skip_execution(),
+				state: None,
 			})
 			.collect()
 	}
@@ -2166,22 +2122,12 @@ where
 	}
 }
 
-// This is purely during a backwards compatible transitionary period and should be removed
-// once we can assume all nodes can send and receive multiple Justifications
-// The ID tag is hardcoded here to avoid depending on the GRANDPA crate.
-// See: https://github.com/paritytech/substrate/issues/8172
-fn legacy_justification_mapping(
-	justification: Option<EncodedJustification>,
-) -> Option<Justifications> {
-	justification.map(|just| (*b"FRNK", just).into())
-}
-
-/// Request the ancestry for a block. Sends a request for header and justification for the given
-/// block number. Used during ancestry search.
+/// Request the ancestry for a block. Sends a request for the header of the given block number.
+/// Used during ancestry search.
 fn ancestry_request<B: BlockT>(block: NumberFor<B>) -> BlockRequest<B> {
 	BlockRequest::<B> {
 		id: 0,
-		fields: BlockAttributes::HEADER | BlockAttributes::JUSTIFICATION,
+		fields: BlockAttributes::HEADER,
 		from: FromBlock::Number(block),
 		direction: Direction::Ascending,
 		max: Some(1),
@@ -2702,7 +2648,10 @@ mod security_tests {
 			})
 		}
 
-		fn justifications(&self, _hash: H256) -> sp_blockchain::Result<Option<Justifications>> {
+		fn justifications(
+			&self,
+			_hash: H256,
+		) -> sp_blockchain::Result<Option<sp_runtime::Justifications>> {
 			Ok(None)
 		}
 

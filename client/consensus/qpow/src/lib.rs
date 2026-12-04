@@ -25,7 +25,7 @@ use prometheus_endpoint::Registry;
 use sc_client_api::{self, backend::AuxStore, BlockOf, BlockchainEvents};
 use sc_consensus::{
 	BasicQueue, BlockCheckParams, BlockImport, BlockImportParams, BoxBlockImport,
-	BoxJustificationImport, ForkChoiceStrategy, ImportResult, Verifier,
+	ForkChoiceStrategy, ImportResult, Verifier,
 };
 use sp_block_builder::BlockBuilder as BlockBuilderApi;
 use sp_blockchain::HeaderBackend;
@@ -533,7 +533,6 @@ where
 /// Import queue for QPoW engine.
 pub fn import_queue<B, C>(
 	block_import: BoxBlockImport<B>,
-	justification_import: Option<BoxJustificationImport<B>>,
 	client: Arc<C>,
 	spawner: &impl sp_core::traits::SpawnEssentialNamed,
 	registry: Option<&Registry>,
@@ -544,7 +543,7 @@ where
 	C::Api: QPoWApi<B>,
 {
 	let verifier = PowVerifier::new(client);
-	Ok(BasicQueue::new(verifier, block_import, justification_import, spawner, registry))
+	Ok(BasicQueue::new(verifier, block_import, None, spawner, registry))
 }
 
 /// Minimum interval between transaction-triggered rebuilds.
