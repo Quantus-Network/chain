@@ -1,0 +1,13 @@
+[package]
+edition = "2021"
+license = "Unlicense/MIT"
+name = "quickcheck-ext"
+publish = false
+version = "0.1.0"
+
+[package.metadata.release]
+release = false
+
+[dependencies]
+num-traits = "0.2"
+quickcheck = "1"

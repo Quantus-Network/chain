@@ -178,7 +178,7 @@ impl Litep2p {
 		// add known addresses to `TransportManager`, if any exist
 		if !litep2p_config.known_addresses.is_empty() {
 			for (peer, addresses) in litep2p_config.known_addresses {
-				transport_manager.add_known_address(peer, addresses.iter().cloned());
+				transport_manager.add_pinned_address(peer, addresses.iter().cloned());
 			}
 		}
 
@@ -446,6 +446,10 @@ impl Litep2p {
 
 	/// Add one ore more known addresses for peer.
 	///
+	/// Only a bounded number of peers added this way is remembered while they are neither
+	/// connected nor being dialed. Use [`Litep2p::add_pinned_address`] for peers that must stay
+	/// dialable.
+	///
 	/// Return value denotes how many addresses were added for the peer.
 	/// Addresses belonging to disabled/unsupported transports will be ignored.
 	pub fn add_known_address(
@@ -454,6 +458,35 @@ impl Litep2p {
 		address: impl Iterator<Item = Multiaddr>,
 	) -> usize {
 		self.transport_manager.add_known_address(peer, address)
+	}
+
+	/// Add one or more known addresses for peer and keep the peer dialable indefinitely.
+	///
+	/// Pinned peers are never forgotten, so this must only be used for peers chosen by the local
+	/// node (reserved and boot nodes), never for addresses learned from the network.
+	///
+	/// Return value denotes how many addresses were added for the peer.
+	/// Addresses belonging to disabled/unsupported transports will be ignored.
+	pub fn add_pinned_address(
+		&mut self,
+		peer: PeerId,
+		address: impl Iterator<Item = Multiaddr>,
+	) -> usize {
+		self.transport_manager.add_pinned_address(peer, address)
+	}
+
+	/// Keep the peer dialable indefinitely, including with addresses that are learned for it
+	/// later.
+	///
+	/// As with [`Litep2p::add_pinned_address`], this must only be used for peers chosen by the
+	/// local node. Use [`Litep2p::unpin_peer`] once the peer no longer has to stay dialable.
+	pub fn pin_peer(&mut self, peer: PeerId) {
+		self.transport_manager.pin_peer(peer)
+	}
+
+	/// Undo [`Litep2p::pin_peer`] and [`Litep2p::add_pinned_address`] for the peer.
+	pub fn unpin_peer(&mut self, peer: PeerId) {
+		self.transport_manager.unpin_peer(peer)
 	}
 
 	/// Poll next event.
@@ -513,6 +546,7 @@ mod tests {
 	use hickory_resolver::config::{ResolverConfig, ResolverOpts};
 	use multiaddr::{Multiaddr, Protocol};
 	use std::net::Ipv4Addr;
+	use tokio::io::AsyncReadExt;
 
 	#[test]
 	fn resolver_config_falls_back_when_system_config_is_unavailable_or_empty() {
@@ -657,5 +691,84 @@ mod tests {
 			Err(_) => {},
 			_ => panic!("invalid event received"),
 		}
+	}
+
+	/// Silent connections from one source fill the whole pending pool, yet a peer
+	/// from another source is admitted at once by evicting one of them, instead of
+	/// waiting for the silent ones to time out.
+	#[tokio::test]
+	async fn silent_connections_cannot_lock_out_other_sources() {
+		let victim_config = ConfigBuilder::new()
+			.with_keypair(crate::crypto::dilithium::Keypair::generate())
+			.with_tcp(crate::transport::tcp::config::Config {
+				listen_addresses: vec![
+					"/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+					"/ip6/::1/tcp/0".parse().unwrap(),
+				],
+				..Default::default()
+			})
+			.with_connection_limits(
+				crate::transport::ConnectionLimitsConfig::default()
+					.max_pending_incoming_connections(Some(2)),
+			)
+			.build();
+		let mut victim = Litep2p::new(victim_config).unwrap();
+		let listen_addresses: Vec<_> = victim.listen_addresses().cloned().collect();
+		let ip4_address = listen_addresses
+			.iter()
+			.find(|address| matches!(address.iter().next(), Some(Protocol::Ip4(_))))
+			.unwrap()
+			.clone();
+		let ip6_port = listen_addresses
+			.iter()
+			.find_map(|address| match address.iter().collect::<Vec<_>>()[..] {
+				[Protocol::Ip6(_), Protocol::Tcp(port), ..] => Some(port),
+				_ => None,
+			})
+			.unwrap();
+		tokio::spawn(async move { while victim.next_event().await.is_some() {} });
+
+		// The attacker's connections arrive from `::1`, which the per-IP limits see as a
+		// different source than the honest `127.0.0.1`.
+		let mut silent = Vec::new();
+		for _ in 0..2 {
+			silent.push(tokio::net::TcpStream::connect(("::1", ip6_port)).await.unwrap());
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+		let mut honest = Litep2p::new(
+			ConfigBuilder::new()
+				.with_keypair(crate::crypto::dilithium::Keypair::generate())
+				.with_tcp(Default::default())
+				.build(),
+		)
+		.unwrap();
+		let started = std::time::Instant::now();
+		honest.dial_address(ip4_address).await.unwrap();
+		loop {
+			match tokio::time::timeout(std::time::Duration::from_secs(10), honest.next_event())
+				.await
+			{
+				Ok(Some(Litep2pEvent::ConnectionEstablished { .. })) => break,
+				Ok(Some(Litep2pEvent::DialFailure { error, .. })) => panic!("{error:?}"),
+				Ok(Some(_)) => {},
+				Ok(None) | Err(_) => panic!("honest peer was not admitted"),
+			}
+		}
+		assert!(
+			started.elapsed() < crate::transport::INBOUND_OPENING_TIMEOUT,
+			"admitted only after the silent connections timed out: {:?}",
+			started.elapsed()
+		);
+
+		// The oldest silent connection was closed to make room.
+		let mut buf = [0u8; 1];
+		let closed = tokio::time::timeout(
+			std::time::Duration::from_secs(1),
+			silent.remove(0).read(&mut buf),
+		)
+		.await
+		.expect("evicted connection is closed by the victim");
+		assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
 	}
 }

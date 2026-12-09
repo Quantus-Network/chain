@@ -24,6 +24,7 @@ use crate::{
 			Reserved,
 		},
 	},
+	peer_store::PeerStoreProvider,
 	service::traits::{self, ValidationResult},
 	ProtocolName,
 };
@@ -1356,4 +1357,204 @@ async fn get_connected_peers_returns_only_connected_peers() {
 		assert!(connected.contains(&peer));
 		assert_eq!(direction, traits::Direction::Outbound);
 	}
+}
+
+// A remote that churns fresh identities against a node with no free inbound slots must not be
+// able to grow the peer map: each rejected non-reserved peer should leave no entry behind.
+#[tokio::test]
+async fn rejected_inbound_peers_are_not_retained() {
+	sp_tracing::try_init_simple();
+
+	let peerstore_handle = Arc::new(peerstore_handle_test());
+	let (mut peerset, _to_peerset) = Peerset::new(
+		ProtocolName::from("/notif/1"),
+		0, // max_out
+		0, // max_in: no inbound slots, so every inbound peer is rejected
+		false,
+		Default::default(),
+		Default::default(),
+		peerstore_handle,
+	);
+
+	for _ in 0..1000 {
+		let peer = PeerId::random();
+		assert_eq!(peerset.report_inbound_substream(peer), ValidationResult::Reject);
+	}
+
+	assert!(peerset.peers().is_empty());
+}
+
+fn peerset_with_disconnected_reserved_peers(
+	reserved_peers: HashSet<PeerId>,
+) -> (Peerset, sc_utils::mpsc::TracingUnboundedSender<PeersetCommand>) {
+	let (peerset, to_peerset) = Peerset::new(
+		ProtocolName::from("/notif/1"),
+		0,
+		0,
+		true,
+		reserved_peers.clone(),
+		Default::default(),
+		Arc::new(peerstore_handle_test()),
+	);
+
+	assert_eq!(peerset.peers().len(), reserved_peers.len());
+	assert!(peerset.peers().values().all(|state| state == &PeerState::Disconnected));
+
+	(peerset, to_peerset)
+}
+
+#[tokio::test]
+async fn disconnected_peers_are_not_retained_after_remove_reserved_peers() {
+	sp_tracing::try_init_simple();
+
+	let reserved_peers = (0..1000).map(|_| PeerId::random()).collect::<HashSet<_>>();
+	let (mut peerset, to_peerset) =
+		peerset_with_disconnected_reserved_peers(reserved_peers.clone());
+
+	to_peerset
+		.unbounded_send(PeersetCommand::RemoveReservedPeers { peers: reserved_peers })
+		.unwrap();
+
+	match peerset.next().await {
+		Some(PeersetNotificationCommand::CloseSubstream { peers }) => assert!(peers.is_empty()),
+		event => panic!("invalid event: {event:?}"),
+	}
+
+	assert!(peerset.reserved_peers().is_empty());
+	assert!(peerset.peers().is_empty());
+}
+
+#[tokio::test]
+async fn disconnected_peers_are_not_retained_after_set_reserved_peers() {
+	sp_tracing::try_init_simple();
+
+	let reserved_peers = (0..1000).map(|_| PeerId::random()).collect::<HashSet<_>>();
+	let kept_peer = *reserved_peers.iter().next().unwrap();
+	let (mut peerset, to_peerset) = peerset_with_disconnected_reserved_peers(reserved_peers);
+
+	to_peerset
+		.unbounded_send(PeersetCommand::SetReservedPeers { peers: HashSet::from_iter([kept_peer]) })
+		.unwrap();
+
+	match peerset.next().await {
+		Some(PeersetNotificationCommand::CloseSubstream { peers }) => assert!(peers.is_empty()),
+		event => panic!("invalid event: {event:?}"),
+	}
+
+	assert_eq!(peerset.reserved_peers(), &HashSet::from_iter([kept_peer]));
+	assert_eq!(peerset.peers().len(), 1);
+	assert_eq!(peerset.peers().get(&kept_peer), Some(&PeerState::Disconnected));
+}
+
+// commands that make `Peerset` emit nothing must all be handled by one poll, as nothing wakes
+// `Peerset` for the commands it leaves in the channel
+#[tokio::test]
+async fn queued_commands_are_handled_by_one_poll() {
+	let (mut peerset, to_peerset) = peerset_with_disconnected_reserved_peers(HashSet::new());
+
+	let mut replies = (0..3)
+		.map(|_| {
+			let (tx, rx) = futures::channel::oneshot::channel();
+			to_peerset.unbounded_send(PeersetCommand::GetReservedPeers { tx }).unwrap();
+			rx
+		})
+		.collect::<Vec<_>>();
+
+	futures::future::poll_fn(|cx| match peerset.poll_next_unpin(cx) {
+		Poll::Pending => Poll::Ready(()),
+		_ => panic!("unexpected event"),
+	})
+	.await;
+
+	for reply in &mut replies {
+		assert_eq!(reply.try_recv(), Ok(Some(Vec::new())));
+	}
+}
+
+// a peer that was unreserved while it still had a pending backoff must keep its entry until the
+// backoff expires
+#[tokio::test]
+async fn backed_off_peer_is_retained_after_remove_reserved_peers() {
+	sp_tracing::try_init_simple();
+
+	let peer = PeerId::random();
+	let (mut peerset, to_peerset) =
+		peerset_with_disconnected_reserved_peers(HashSet::from_iter([peer]));
+	peerset.peers_mut().insert(peer, PeerState::Backoff);
+
+	to_peerset
+		.unbounded_send(PeersetCommand::RemoveReservedPeers { peers: HashSet::from_iter([peer]) })
+		.unwrap();
+
+	match peerset.next().await {
+		Some(PeersetNotificationCommand::CloseSubstream { peers }) => assert!(peers.is_empty()),
+		event => panic!("invalid event: {event:?}"),
+	}
+
+	assert_eq!(peerset.peers().get(&peer), Some(&PeerState::Backoff));
+}
+
+// a remote can open and close substreams as fast as it likes, so a peer that is backed off again
+// while its backoff is pending must not get another timer
+#[tokio::test]
+async fn backed_off_peer_has_one_pending_backoff() {
+	sp_tracing::try_init_simple();
+
+	let peerstore_handle = Arc::new(peerstore_handle_test());
+	let (mut peerset, _to_peerset) = Peerset::new(
+		ProtocolName::from("/notif/1"),
+		0,
+		1,
+		false,
+		Default::default(),
+		Default::default(),
+		peerstore_handle.clone(),
+	);
+	let peer = PeerId::random();
+
+	let open_and_close = |peerset: &mut Peerset| {
+		assert_eq!(peerset.report_inbound_substream(peer), ValidationResult::Accept);
+		assert!(std::matches!(
+			peerset.report_substream_opened(peer, traits::Direction::Inbound),
+			OpenResult::Accept { .. }
+		));
+		peerset.report_substream_closed(peer);
+	};
+	let fail_to_open = |peerset: &mut Peerset| {
+		assert_eq!(peerset.report_inbound_substream(peer), ValidationResult::Accept);
+		peerset.report_substream_open_failure(peer, NotificationError::Rejected);
+	};
+
+	// the adjustment of the first backoff is reported once the backoff expires
+	open_and_close(&mut peerset);
+	assert_eq!(peerset.num_pending_backoffs(), 1);
+	assert_eq!(peerstore_handle.peer_reputation(&peer), 0);
+
+	for _ in 0..100 {
+		let reputation = peerstore_handle.peer_reputation(&peer);
+		open_and_close(&mut peerset);
+		assert!(peerstore_handle.peer_reputation(&peer) < reputation);
+
+		let reputation = peerstore_handle.peer_reputation(&peer);
+		fail_to_open(&mut peerset);
+		assert!(peerstore_handle.peer_reputation(&peer) < reputation);
+	}
+
+	assert_eq!(peerset.num_pending_backoffs(), 1);
+	assert_eq!(peerset.peers().get(&peer), Some(&PeerState::Backoff));
+	assert_eq!(peerset.num_in(), 0);
+
+	// the backoff expires, after which the peer is backed off like the first time
+	tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		while peerset.num_pending_backoffs() > 0 {
+			assert!(futures::poll!(peerset.next()).is_pending());
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.expect("backoff to expire");
+	assert!(peerset.peers().is_empty());
+
+	open_and_close(&mut peerset);
+	assert_eq!(peerset.num_pending_backoffs(), 1);
 }

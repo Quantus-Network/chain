@@ -305,7 +305,7 @@ impl NotificationProtocol {
 			notif_tx: config.notif_tx,
 			command_rx: config.command_rx,
 			pending_outbound: HashMap::new(),
-			negotiation: HandshakeService::new(config.handshake),
+			negotiation: HandshakeService::new(config.handshake, config.max_handshake_size),
 			sync_channel_size: config.sync_channel_size,
 			async_channel_size: config.async_channel_size,
 			should_dial: config.should_dial,

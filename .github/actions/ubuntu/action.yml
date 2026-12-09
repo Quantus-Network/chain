@@ -22,27 +22,16 @@ runs:
       shell: bash
     - name: Set LIBCLANG_PATH for clang-sys (bindgen/rocksdb etc.)
       run: |
-        # Runner may set wrong LIBCLANG_PATH; use known dirs then find then llvm-config.
+        # clang-sys links against an unversioned libclang.so, which only libclang-dev installs. Other LLVM
+        # versions on the image have just versioned files, and the Android NDK's copy is built for musl.
         DIR=
-        for ver in 18 17 16 15 14; do
-          D="/usr/lib/llvm-$ver/lib"
-          if [ -d "$D" ] && ls "$D"/libclang*.so* 1>/dev/null 2>&1; then
-            DIR=$D
-            break
-          fi
+        for D in $(ls -d /usr/lib/llvm-*/lib 2>/dev/null | sort -V); do
+          [ -e "$D/libclang.so" ] && DIR=$D
         done
         if [ -z "$DIR" ]; then
-          LIB=$(find /usr -name 'libclang.so*' \( -type f -o -type l \) 2>/dev/null | head -1)
-          [ -n "$LIB" ] && DIR=$(dirname "$LIB")
+          echo "::error::no libclang.so in /usr/lib/llvm-*/lib"
+          exit 1
         fi
-        if [ -z "$DIR" ] && command -v llvm-config >/dev/null 2>&1; then
-          D=$(llvm-config --libdir 2>/dev/null)
-          if [ -n "$D" ] && [ -d "$D" ] && ls "$D"/libclang*.so* 1>/dev/null 2>&1; then
-            DIR=$D
-          fi
-        fi
-        if [ -n "$DIR" ] && [ "$DIR" != "." ]; then
-          echo "LIBCLANG_PATH=$DIR" >> $GITHUB_ENV
-        fi
-        echo "LIBCLANG_PATH=${LIBCLANG_PATH:-not set}"
+        echo "LIBCLANG_PATH=$DIR" >> "$GITHUB_ENV"
+        echo "LIBCLANG_PATH=$DIR"
       shell: bash

@@ -21,7 +21,7 @@
 use crate::{
 	addresses::PublicAddresses,
 	codec::ProtocolCodec,
-	crypto::dilithium::Keypair,
+	crypto::{dilithium::Keypair, noise::AuthenticKeypair},
 	error::{AddressError, DialError, Error},
 	executor::Executor,
 	protocol::{InnerTransportEvent, TransportService},
@@ -30,7 +30,7 @@ use crate::{
 			address::AddressRecord,
 			handle::InnerTransportManagerCommand,
 			peer_state::{ConnectionRecord, PeerState, StateDialResult},
-			types::PeerContext,
+			types::{limit_idle_peers, PeerContext},
 		},
 		Endpoint, Transport, TransportEvent,
 	},
@@ -43,7 +43,7 @@ use futures::{future::BoxFuture, stream::FuturesUnordered, Stream, StreamExt};
 use indexmap::IndexMap;
 use multiaddr::{Multiaddr, Protocol};
 use parking_lot::RwLock;
-use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::mpsc::{channel, error::TrySendError, Receiver, Sender};
 
 use std::{
 	collections::{HashMap, HashSet},
@@ -72,6 +72,10 @@ pub(crate) mod handle;
 
 /// Logging target for the file.
 const LOG_TARGET: &str = "litep2p::transport-manager";
+
+/// Number of dial failure reports that may wait for protocols whose channel is full. Once reached,
+/// the manager stops handling the commands and transport events that produce such reports.
+const MAX_PENDING_DIAL_FAILURES: usize = 1024;
 
 /// The connection established result.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -151,6 +155,13 @@ impl TransportContext {
 		self.transports.get_mut(key)
 	}
 
+	/// Get mutable access to every transport.
+	pub fn values_mut(
+		&mut self,
+	) -> impl Iterator<Item = &mut Box<dyn Transport<Item = TransportEvent>>> {
+		self.transports.values_mut()
+	}
+
 	/// Register `transport` to `TransportContext`.
 	pub fn register_transport(
 		&mut self,
@@ -214,8 +225,8 @@ pub struct TransportManager {
 	/// Local peer ID.
 	local_peer_id: PeerId,
 
-	/// Keypair.
-	keypair: Keypair,
+	/// Noise static key and identity payload, shared by every connection.
+	authentic_keypair: Arc<AuthenticKeypair>,
 
 	/// Bandwidth sink.
 	bandwidth_sink: BandwidthSink,
@@ -267,6 +278,9 @@ pub struct TransportManager {
 
 	/// Pending accept futures with associated connection information.
 	pending_accept: FuturesUnordered<BoxFuture<'static, (PeerId, Endpoint, crate::Result<()>)>>,
+
+	/// Dial failure reports that wait for room in the channel of a protocol.
+	pending_dial_failures: FuturesUnordered<BoxFuture<'static, ()>>,
 }
 
 /// Builder for [`crate::transport::manager::TransportManager`].
@@ -335,6 +349,9 @@ impl TransportManagerBuilder {
 	pub fn build(self) -> TransportManager {
 		let keypair = self.keypair.unwrap_or_else(Keypair::generate);
 		let local_peer_id = PeerId::from_public_key(&keypair.public().into());
+		let authentic_keypair = Arc::new(
+			AuthenticKeypair::new(&keypair).expect("signing with the local node key succeeds"),
+		);
 		let peers = Arc::new(RwLock::new(HashMap::new()));
 		let (cmd_tx, cmd_rx) = channel(256);
 		let (event_tx, event_rx) = channel(256);
@@ -352,7 +369,7 @@ impl TransportManagerBuilder {
 
 		TransportManager {
 			local_peer_id,
-			keypair,
+			authentic_keypair,
 			bandwidth_sink: self.bandwidth_sink.unwrap_or_else(BandwidthSink::new),
 			protocols: HashMap::new(),
 			protocol_names: HashSet::new(),
@@ -370,6 +387,7 @@ impl TransportManagerBuilder {
 			connection_limits: limits::ConnectionLimits::new(self.connection_limits_config),
 			opening_errors: HashMap::new(),
 			pending_accept: FuturesUnordered::new(),
+			pending_dial_failures: FuturesUnordered::new(),
 		}
 	}
 }
@@ -462,7 +480,7 @@ impl TransportManager {
 		TransportHandle {
 			tx: self.event_tx.clone(),
 			executor,
-			keypair: self.keypair.clone(),
+			authentic_keypair: self.authentic_keypair.clone(),
 			protocols: self.protocols.clone(),
 			bandwidth_sink: self.bandwidth_sink.clone(),
 			next_substream_id: self.next_substream_id.clone(),
@@ -506,6 +524,25 @@ impl TransportManager {
 		self.transport_manager_handle.add_known_address(&peer, address)
 	}
 
+	/// Add one or more known addresses for `peer` and exempt the peer from idle eviction.
+	pub fn add_pinned_address(
+		&mut self,
+		peer: PeerId,
+		address: impl Iterator<Item = Multiaddr>,
+	) -> usize {
+		self.transport_manager_handle.add_pinned_address(&peer, address)
+	}
+
+	/// Exempt `peer` from idle eviction, including addresses that are learned for it later.
+	pub fn pin_peer(&mut self, peer: PeerId) {
+		self.transport_manager_handle.pin_peer(&peer)
+	}
+
+	/// Make `peer` subject to idle eviction again.
+	pub fn unpin_peer(&mut self, peer: PeerId) {
+		self.transport_manager_handle.unpin_peer(&peer)
+	}
+
 	/// Return multiple addresses to dial on supported protocols.
 	fn supported_transports_addresses(
 		addresses: &[Multiaddr],
@@ -529,22 +566,26 @@ impl TransportManager {
 	///
 	/// Returns an error if the peer is unknown or the peer is already connected.
 	pub async fn dial(&mut self, peer: PeerId) -> crate::Result<()> {
-		// Don't alter the peer state if there's no capacity to dial.
-		let available_capacity = self.connection_limits.on_dial_address()?;
-
 		if peer == self.local_peer_id {
 			return Err(Error::TriedToDialSelf);
 		}
 		let mut peers = self.peers.write();
 
-		let context = peers.entry(peer).or_default();
+		let Some(context) = peers.get_mut(&peer) else {
+			return Err(Error::NoAddressAvailable(peer));
+		};
 
-		// Check if dialing is possible before allocating addresses.
+		// Check if dialing is possible before allocating addresses. This comes before the
+		// connection limit: a peer that is connected or already being dialed needs no new
+		// connection, and reporting the limit instead would look like that dial had failed.
 		match context.state.can_dial() {
 			StateDialResult::AlreadyConnected => return Err(Error::AlreadyConnected),
 			StateDialResult::DialingInProgress => return Ok(()),
 			StateDialResult::Ok => {},
 		};
+
+		// Don't alter the peer state if there's no capacity to dial.
+		let available_capacity = self.connection_limits.on_dial_address()?;
 
 		// The addresses are sorted by score and contain the remote peer ID.
 		// We double checked above that the remote peer is not the local peer.
@@ -746,12 +787,24 @@ impl TransportManager {
 		Ok(())
 	}
 
+	/// Admit a pending inbound connection, aborting the one evicted to make room.
 	fn on_pending_incoming_connection(
 		&mut self,
 		connection_id: ConnectionId,
 		address: std::net::IpAddr,
 	) -> crate::Result<()> {
-		self.connection_limits.on_incoming(connection_id, address)?;
+		if let Some(evicted) = self.connection_limits.on_incoming(connection_id, address)? {
+			tracing::debug!(
+				target: LOG_TARGET,
+				?evicted,
+				for_connection = ?connection_id,
+				?address,
+				"evict pending incoming connection",
+			);
+			for transport in self.transports.values_mut() {
+				transport.abort_pending_inbound(evicted);
+			}
+		}
 		Ok(())
 	}
 
@@ -789,6 +842,14 @@ impl TransportManager {
 				"on connection closed completed"
 			);
 		}
+
+		// Without limits here a remote could exhaust memory by connecting with a stream of fresh
+		// peer identities, each of which would otherwise be remembered forever.
+		//
+		// Every inbound-only peer holds no address, see `update_address_on_connection_established`,
+		// and is dropped here. A peer that advertised addresses for itself is kept, but only
+		// within the idle peer limit.
+		limit_idle_peers(&mut peers, &peer);
 
 		connection_closed.then_some(TransportEvent::ConnectionClosed { peer, connection_id })
 	}
@@ -842,6 +903,16 @@ impl TransportManager {
 				?error,
 				"connection limit exceeded, rejecting connection",
 			);
+
+			// The transport reports nothing more about a rejected connection, so the dial ends
+			// here. With its dial record left in place the peer would count as being dialed
+			// forever: never dialed again and never evicted.
+			if !endpoint.is_listener() {
+				if let Some(context) = self.peers.write().get_mut(&peer) {
+					context.state.on_dial_failure(endpoint.connection_id());
+				}
+			}
+
 			return Ok(ConnectionEstablishedResult::Reject);
 		}
 
@@ -1049,10 +1120,39 @@ impl TransportManager {
 		Ok(None)
 	}
 
+	/// Report a failed dial of `peer` to all protocols.
+	///
+	/// This does not wait for a protocol whose channel is full. Waiting would stop the manager for
+	/// all protocols, and the report would be lost if the future of [`TransportManager::next()`]
+	/// was dropped in the meantime. Such a report is delivered through `pending_dial_failures`.
+	fn report_dial_failure(&self, peer: PeerId, addresses: Vec<Multiaddr>) {
+		for (protocol, context) in &self.protocols {
+			let event = InnerTransportEvent::DialFailure { peer, addresses: addresses.clone() };
+
+			let Err(TrySendError::Full(event)) = context.tx.try_send(event) else { continue };
+
+			tracing::trace!(
+				target: LOG_TARGET,
+				?peer,
+				%protocol,
+				"dial failure, channel to protocol clogged, report it later",
+			);
+
+			let tx = context.tx.clone();
+			self.pending_dial_failures.push(Box::pin(async move {
+				let _ = tx.send(event).await;
+			}));
+		}
+	}
+
 	/// Poll next event from [`crate::transport::manager::TransportManager`].
 	pub async fn next(&mut self) -> Option<TransportEvent> {
 		loop {
+			let can_report_dial_failures =
+				self.pending_dial_failures.len() < MAX_PENDING_DIAL_FAILURES;
+
 			tokio::select! {
+				_ = self.pending_dial_failures.select_next_some(), if !self.pending_dial_failures.is_empty() => {}
 				(peer, endpoint, result) = self.pending_accept.select_next_some(), if !self.pending_accept.is_empty() => {
 					match result {
 						Ok(()) => {
@@ -1102,7 +1202,7 @@ impl TransportManager {
 					};
 				},
 
-				command = self.cmd_rx.recv() =>{
+				command = self.cmd_rx.recv(), if can_report_dial_failures => {
 					let Some(command) = command else {
 						tracing::error!(
 							target: LOG_TARGET,
@@ -1115,7 +1215,15 @@ impl TransportManager {
 					match command {
 						InnerTransportManagerCommand::DialPeer { peer } => {
 							if let Err(error) = self.dial(peer).await {
-								tracing::debug!(target: LOG_TARGET, ?peer, ?error, "failed to dial peer")
+								tracing::debug!(target: LOG_TARGET, ?peer, ?error, "failed to dial peer");
+
+								// `TransportManagerHandle::dial` already accepted this dial, so
+								// protocols wait for its outcome, but the peer may have been
+								// evicted since. `AlreadyConnected` needs no report because the
+								// connection was announced to them.
+								if !std::matches!(error, Error::AlreadyConnected) {
+									self.report_dial_failure(peer, Vec::new());
+								}
 							}
 						}
 						InnerTransportManagerCommand::DialAddress { address } => {
@@ -1129,7 +1237,7 @@ impl TransportManager {
 					}
 				},
 
-				event = self.transports.next() => {
+				event = self.transports.next(), if can_report_dial_failures => {
 					let Some((transport, event)) = event else {
 						tracing::error!(
 							target: LOG_TARGET,
@@ -1168,47 +1276,7 @@ impl TransportManager {
 												"dial failure, notify protocols",
 											);
 
-											for (protocol, context) in &self.protocols {
-												tracing::trace!(
-													target: LOG_TARGET,
-													?connection_id,
-													?error,
-													?address,
-													?protocol,
-													"dial failure, notify protocol",
-												);
-												match context.tx.try_send(InnerTransportEvent::DialFailure {
-													peer,
-													addresses: vec![address.clone()],
-												}) {
-													Ok(()) => {}
-													Err(_) => {
-														tracing::trace!(
-															target: LOG_TARGET,
-															?connection_id,
-															?error,
-															?address,
-															?protocol,
-															"dial failure, channel to protocol clogged, use await",
-														);
-														let _ = context
-															.tx
-															.send(InnerTransportEvent::DialFailure {
-																peer,
-																addresses: vec![address.clone()],
-															})
-															.await;
-													}
-												}
-											}
-
-											tracing::trace!(
-												target: LOG_TARGET,
-												?connection_id,
-												?error,
-												?address,
-												"all protocols notified",
-											);
+											self.report_dial_failure(peer, vec![address.clone()]);
 										}
 										Err(error) => {
 											tracing::warn!(
@@ -1308,6 +1376,11 @@ impl TransportManager {
 									if endpoint.is_listener() {
 										self.connection_limits
 											.on_pending_incoming_failed(endpoint.connection_id());
+									} else {
+										// Protocols wait for the outcome of the dial that led to
+										// this connection. The address is left out because
+										// protocols would score it as unreachable.
+										self.report_dial_failure(peer, Vec::new());
 									}
 
 									let _ = self
@@ -1360,33 +1433,7 @@ impl TransportManager {
 										.map(|(address, _)| address.clone())
 										.collect::<Vec<_>>();
 
-									for (protocol, context) in &self.protocols {
-										let _ = match context
-											.tx
-											.try_send(InnerTransportEvent::DialFailure {
-												peer,
-												addresses: addresses.clone(),
-											}) {
-											Ok(_) => Ok(()),
-											Err(_) => {
-												tracing::trace!(
-													target: LOG_TARGET,
-													?peer,
-													%protocol,
-													?connection_id,
-													"call to protocol would block try sending in a blocking way",
-												);
-
-												context
-													.tx
-													.send(InnerTransportEvent::DialFailure {
-														peer,
-														addresses: addresses.clone(),
-													})
-													.await
-											}
-										};
-									}
+									self.report_dial_failure(peer, addresses);
 
 									let mut grouped_errors = self.opening_errors.remove(&connection_id).unwrap_or_default();
 									grouped_errors.extend(errors);
@@ -1453,14 +1500,25 @@ impl TransportManager {
 
 #[cfg(test)]
 mod tests {
-	use crate::transport::manager::{address::AddressStore, peer_state::SecondaryOrDialing};
+	use crate::transport::manager::{
+		address::AddressStore, peer_state::SecondaryOrDialing, types::MAX_IDLE_PEERS,
+	};
 	use limits::ConnectionLimitsConfig;
 
 	use super::*;
 	#[cfg(debug_assertions)]
 	use crate::transport::KEEP_ALIVE_TIMEOUT;
 	use crate::{
-		crypto::dilithium::Keypair, executor::DefaultExecutor, transport::dummy::DummyTransport,
+		crypto::dilithium::Keypair,
+		executor::DefaultExecutor,
+		protocol::{
+			notification::{
+				Config as NotificationConfig, NotificationError, NotificationEvent,
+				NotificationProtocol,
+			},
+			TransportEvent as ProtocolEvent,
+		},
+		transport::dummy::DummyTransport,
 	};
 	#[cfg(feature = "websocket")]
 	use std::borrow::Cow;
@@ -1722,6 +1780,7 @@ mod tests {
 			PeerContext {
 				state: PeerState::Disconnected { dial_record: None },
 				addresses: AddressStore::new(),
+				pinned: false,
 			},
 		);
 
@@ -1902,6 +1961,665 @@ mod tests {
 			},
 			state => panic!("invalid state: {state:?}"),
 		}
+	}
+
+	// An inbound-only peer never gets a dialable address, so once it disconnects its entry must
+	// be evicted. Otherwise a remote could exhaust memory by connecting with fresh identities.
+	#[tokio::test]
+	async fn inbound_only_peer_is_evicted_on_close() {
+		let _ = tracing_subscriber::fmt()
+			.with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+			.try_init();
+
+		let mut manager = TransportManagerBuilder::new().build();
+		let _handle = manager.transport_handle(Arc::new(DefaultExecutor {}));
+		manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+
+		let peer = PeerId::random();
+		let connect_address = Multiaddr::empty()
+			.with(Protocol::Ip4(Ipv4Addr::new(192, 168, 1, 173)))
+			.with(Protocol::Tcp(8888))
+			.with(Protocol::P2p(peer.into()));
+
+		// remote peer dials us: we are the listener, so no address is recorded for the peer.
+		manager
+			.on_connection_established(
+				peer,
+				&Endpoint::listener(connect_address, ConnectionId::from(0usize)),
+			)
+			.unwrap();
+		assert!(manager.peers.read().contains_key(&peer));
+		assert!(manager.peers.read().get(&peer).unwrap().addresses.is_empty());
+
+		// once the inbound connection closes, the addressless entry is evicted entirely.
+		manager.on_connection_closed(peer, ConnectionId::from(0usize)).unwrap();
+		assert!(!manager.peers.read().contains_key(&peer));
+
+		// an address update without anything dialable must not bring the entry back.
+		assert_eq!(manager.add_known_address(peer, std::iter::empty()), 0);
+		assert!(!manager.peers.read().contains_key(&peer));
+	}
+
+	fn tcp_address(peer: PeerId) -> Multiaddr {
+		Multiaddr::empty()
+			.with(Protocol::Ip4(Ipv4Addr::new(192, 168, 1, 173)))
+			.with(Protocol::Tcp(8888))
+			.with(Protocol::P2p(peer.into()))
+	}
+
+	fn idle_unpinned_peers(manager: &TransportManager) -> usize {
+		manager.peers.read().values().filter(|context| context.is_evictable()).count()
+	}
+
+	#[tokio::test]
+	async fn undialable_address_update_does_not_track_peer() {
+		let mut manager = TransportManagerBuilder::new().build();
+		manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+
+		let peer = PeerId::random();
+		let unsupported_transport = Multiaddr::empty()
+			.with(Protocol::Ip4(Ipv4Addr::new(192, 168, 1, 173)))
+			.with(Protocol::Udp(8888))
+			.with(Protocol::QuicV1)
+			.with(Protocol::P2p(peer.into()));
+		let other_peer_address = tcp_address(PeerId::random());
+
+		assert_eq!(manager.add_known_address(peer, std::iter::empty()), 0);
+		assert_eq!(
+			manager.add_known_address(
+				peer,
+				vec![unsupported_transport, other_peer_address].into_iter()
+			),
+			0
+		);
+		assert_eq!(manager.add_pinned_address(peer, std::iter::empty()), 0);
+
+		assert!(manager.peers.read().is_empty());
+	}
+
+	// A remote can make the local node learn an address for it, e.g. by advertising one through
+	// Identify, so remembering every disconnected peer that has an address is not bounded either.
+	#[tokio::test]
+	async fn idle_peers_with_addresses_are_bounded() {
+		let mut manager = TransportManagerBuilder::new().build();
+		let _handle = manager.transport_handle(Arc::new(DefaultExecutor {}));
+		manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+
+		let pinned_peer = PeerId::random();
+		assert_eq!(
+			manager.add_pinned_address(pinned_peer, std::iter::once(tcp_address(pinned_peer))),
+			1
+		);
+
+		let connected_peer = PeerId::random();
+		manager
+			.on_connection_established(
+				connected_peer,
+				&Endpoint::listener(tcp_address(connected_peer), ConnectionId::from(0usize)),
+			)
+			.unwrap();
+		assert_eq!(
+			manager.add_known_address(connected_peer, std::iter::once(tcp_address(connected_peer))),
+			1
+		);
+
+		for connection_id in 1..=2 * MAX_IDLE_PEERS {
+			let peer = PeerId::random();
+			let connection_id = ConnectionId::from(connection_id);
+
+			manager
+				.on_connection_established(
+					peer,
+					&Endpoint::listener(tcp_address(peer), connection_id),
+				)
+				.unwrap();
+			assert_eq!(manager.add_known_address(peer, std::iter::once(tcp_address(peer))), 1);
+			manager.on_connection_closed(peer, connection_id).unwrap();
+
+			assert!(idle_unpinned_peers(&manager) < MAX_IDLE_PEERS);
+		}
+
+		let peers = manager.peers.read();
+		assert!(peers.len() < MAX_IDLE_PEERS + 2);
+		assert!(!peers.get(&pinned_peer).unwrap().addresses.is_empty());
+		assert!(matches!(peers.get(&connected_peer).unwrap().state, PeerState::Connected { .. }));
+		assert!(!peers.get(&connected_peer).unwrap().addresses.is_empty());
+	}
+
+	// Addresses of peers that never connected are learned from the DHT, which a remote controls.
+	#[tokio::test]
+	async fn discovered_peers_are_bounded() {
+		let mut manager = TransportManagerBuilder::new().build();
+		manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+
+		let pinned_peer = PeerId::random();
+		assert_eq!(
+			manager.add_pinned_address(pinned_peer, std::iter::once(tcp_address(pinned_peer))),
+			1
+		);
+
+		for _ in 0..2 * MAX_IDLE_PEERS {
+			let peer = PeerId::random();
+			assert_eq!(manager.add_known_address(peer, std::iter::once(tcp_address(peer))), 1);
+
+			// the peer that was just learned is still dialable
+			assert!(manager.peers.read().contains_key(&peer));
+			assert!(idle_unpinned_peers(&manager) <= MAX_IDLE_PEERS);
+		}
+
+		assert!(manager.peers.read().get(&pinned_peer).unwrap().pinned);
+	}
+
+	// A peer that was learned from the network stays dialable once the local node pins it.
+	#[tokio::test]
+	async fn pinning_known_peer_exempts_it_from_eviction() {
+		let mut manager = TransportManagerBuilder::new().build();
+		manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+
+		let peer = PeerId::random();
+		assert_eq!(manager.add_known_address(peer, std::iter::once(tcp_address(peer))), 1);
+		assert!(!manager.peers.read().get(&peer).unwrap().pinned);
+
+		assert_eq!(manager.add_pinned_address(peer, std::iter::once(tcp_address(peer))), 1);
+
+		for _ in 0..2 * MAX_IDLE_PEERS {
+			let peer = PeerId::random();
+			manager.add_known_address(peer, std::iter::once(tcp_address(peer)));
+		}
+
+		assert!(manager.peers.read().contains_key(&peer));
+	}
+
+	// A reserved peer can be given by peer ID only, its address is then learned from the network.
+	#[tokio::test]
+	async fn address_learned_for_pinned_peer_is_kept() {
+		let mut manager = TransportManagerBuilder::new().build();
+		manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+
+		let peer = PeerId::random();
+		manager.pin_peer(peer);
+		assert_eq!(manager.add_known_address(peer, std::iter::once(tcp_address(peer))), 1);
+		assert!(!manager.peers.read().get(&peer).unwrap().is_evictable());
+
+		for _ in 0..2 * MAX_IDLE_PEERS {
+			let peer = PeerId::random();
+			manager.add_known_address(peer, std::iter::once(tcp_address(peer)));
+		}
+
+		assert!(!manager.peers.read().get(&peer).unwrap().addresses.is_empty());
+	}
+
+	#[tokio::test]
+	async fn unpinned_peer_is_subject_to_idle_peer_limits() {
+		let mut manager = TransportManagerBuilder::new().build();
+		manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+
+		let unknown_peer = PeerId::random();
+		manager.unpin_peer(unknown_peer);
+		assert!(manager.peers.read().is_empty());
+
+		let addressless_peer = PeerId::random();
+		manager.pin_peer(addressless_peer);
+		assert!(manager.peers.read().contains_key(&addressless_peer));
+		manager.unpin_peer(addressless_peer);
+		assert!(!manager.peers.read().contains_key(&addressless_peer));
+
+		let peer = PeerId::random();
+		assert_eq!(manager.add_pinned_address(peer, std::iter::once(tcp_address(peer))), 1);
+		manager.unpin_peer(peer);
+		assert!(manager.peers.read().get(&peer).unwrap().is_evictable());
+
+		let connected_peer = PeerId::random();
+		manager.pin_peer(connected_peer);
+		manager
+			.on_connection_established(
+				connected_peer,
+				&Endpoint::listener(tcp_address(connected_peer), ConnectionId::from(0usize)),
+			)
+			.unwrap();
+		manager.unpin_peer(connected_peer);
+		assert!(matches!(
+			manager.peers.read().get(&connected_peer).unwrap().state,
+			PeerState::Connected { .. }
+		));
+
+		// unpinning leaves no more idle peers behind than discovery does
+		for _ in 0..MAX_IDLE_PEERS {
+			let peer = PeerId::random();
+			assert_eq!(manager.add_pinned_address(peer, std::iter::once(tcp_address(peer))), 1);
+			manager.unpin_peer(peer);
+		}
+		assert!(idle_unpinned_peers(&manager) < MAX_IDLE_PEERS);
+	}
+
+	// The handle accepts a dial before the manager starts it, and the peer can be evicted in
+	// between. The protocol must then learn that the dial failed, it has no other way out of
+	// waiting for the connection.
+	#[tokio::test]
+	async fn queued_dial_of_evicted_peer_reports_failure() {
+		let mut manager = TransportManagerBuilder::new().build();
+		manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+
+		let service = manager.register_protocol(
+			ProtocolName::from("/notif/1"),
+			Vec::new(),
+			ProtocolCodec::UnsignedVarint(None),
+			Duration::from_secs(5),
+			SubstreamKeepAlive::Yes,
+		);
+		let (config, mut handle) = NotificationConfig::new(
+			ProtocolName::from("/notif/1"),
+			1024usize,
+			vec![1, 2, 3, 4],
+			Vec::new(),
+			false,
+			64,
+			64,
+			true,
+		);
+		tokio::spawn(
+			NotificationProtocol::new(service, config, Arc::new(DefaultExecutor {})).run(),
+		);
+
+		// fill the idle peer cache, so that the next discovered peer causes an eviction
+		for _ in 0..MAX_IDLE_PEERS {
+			let discovered = PeerId::random();
+			manager.add_known_address(discovered, std::iter::once(tcp_address(discovered)));
+		}
+
+		// the eviction scans the peers in iteration order, so it starts with this one
+		let peer = *manager.peers.read().keys().next().unwrap();
+		handle.open_substream(peer).await.unwrap();
+
+		tokio::time::timeout(Duration::from_secs(10), async {
+			while manager.cmd_rx.is_empty() {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("protocol to queue its dial");
+
+		let discovered = PeerId::random();
+		manager.add_known_address(discovered, std::iter::once(tcp_address(discovered)));
+		assert!(!manager.peers.read().contains_key(&peer));
+
+		let event = tokio::time::timeout(Duration::from_secs(10), async {
+			tokio::select! {
+				event = handle.next() => event,
+				event = manager.next() => panic!("unexpected transport event: {event:?}"),
+			}
+		})
+		.await
+		.expect("protocol to be notified about the failed dial");
+
+		match event {
+			Some(NotificationEvent::NotificationStreamOpenFailure {
+				peer: failed_peer,
+				error: NotificationError::DialFailure,
+			}) => assert_eq!(failed_peer, peer),
+			event => panic!("invalid event: {event:?}"),
+		}
+
+		// the failed dial did not bring the peer back as an undialable entry
+		assert!(!manager.peers.read().contains_key(&peer));
+	}
+
+	fn register_test_protocol(manager: &mut TransportManager) -> TransportService {
+		manager.register_protocol(
+			ProtocolName::from("/notif/1"),
+			Vec::new(),
+			ProtocolCodec::UnsignedVarint(None),
+			Duration::from_secs(5),
+			SubstreamKeepAlive::Yes,
+		)
+	}
+
+	/// Queue a dial that the manager is going to reject, because the peer is forgotten before
+	/// the manager handles the dial. Returns `None` if the dial could not be queued.
+	fn queue_rejected_dial(manager: &mut TransportManager) -> Option<PeerId> {
+		let peer = PeerId::random();
+		manager.add_known_address(peer, std::iter::once(tcp_address(peer)));
+		let queued = manager.transport_manager_handle.dial(&peer);
+		manager.peers.write().remove(&peer);
+
+		queued.ok().map(|()| peer)
+	}
+
+	/// Fill the channel of the only protocol with dial failures of the returned peer.
+	fn clog_protocol(manager: &TransportManager) -> PeerId {
+		let peer = PeerId::random();
+		let tx = &manager.protocols.values().next().unwrap().tx;
+
+		while tx
+			.try_send(InnerTransportEvent::DialFailure { peer, addresses: Vec::new() })
+			.is_ok()
+		{}
+
+		peer
+	}
+
+	/// Let the protocol catch up until it is told about a failed dial of a peer other than `clog`.
+	async fn next_dial_failure(
+		manager: &mut TransportManager,
+		service: &mut TransportService,
+		clog: Option<PeerId>,
+	) -> (PeerId, Vec<Multiaddr>) {
+		tokio::time::timeout(Duration::from_secs(10), async {
+			loop {
+				tokio::select! {
+					event = service.next() => match event {
+						Some(ProtocolEvent::DialFailure { peer, .. }) if Some(peer) == clog => {},
+						Some(ProtocolEvent::DialFailure { peer, addresses }) =>
+							return (peer, addresses),
+						event => panic!("invalid event: {event:?}"),
+					},
+					event = manager.next() => panic!("unexpected transport event: {event:?}"),
+				}
+			}
+		})
+		.await
+		.expect("protocol to be told about the failed dial")
+	}
+
+	// A protocol that does not keep up with its events must not stop the manager for everyone.
+	#[tokio::test]
+	async fn rejected_dial_report_does_not_wait_for_clogged_protocol() {
+		let mut manager = TransportManagerBuilder::new().build();
+		manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+		let mut service = register_test_protocol(&mut manager);
+		let clog = clog_protocol(&manager);
+		let peer = queue_rejected_dial(&mut manager).unwrap();
+
+		// the future is dropped after every poll, which must not lose the report either
+		tokio::time::timeout(Duration::from_secs(10), async {
+			while manager.pending_dial_failures.is_empty() {
+				assert!(futures::poll!(Box::pin(manager.next())).is_pending());
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("manager to handle the rejected dial");
+
+		let connected = PeerId::random();
+		let connection_id = ConnectionId::from(0usize);
+		manager
+			.on_connection_established(
+				connected,
+				&Endpoint::listener(tcp_address(connected), connection_id),
+			)
+			.unwrap();
+		manager
+			.event_tx
+			.send(TransportManagerEvent::ConnectionClosed {
+				peer: connected,
+				connection: connection_id,
+			})
+			.await
+			.unwrap();
+
+		match tokio::time::timeout(Duration::from_secs(10), manager.next()).await {
+			Ok(Some(TransportEvent::ConnectionClosed { peer, .. })) => assert_eq!(peer, connected),
+			event => panic!("invalid event: {event:?}"),
+		}
+
+		assert_eq!(
+			next_dial_failure(&mut manager, &mut service, Some(clog)).await,
+			(peer, Vec::new())
+		);
+		assert!(manager.pending_dial_failures.is_empty());
+	}
+
+	/// Create a manager that dials the returned address, for which the transport reports a
+	/// failure.
+	async fn manager_with_failing_dial() -> (TransportManager, PeerId, Multiaddr) {
+		let peer = PeerId::random();
+		let address = tcp_address(peer);
+
+		let mut manager = TransportManagerBuilder::new().build();
+		manager.register_transport(
+			SupportedTransport::Tcp,
+			Box::new({
+				let mut transport = DummyTransport::new();
+				transport.inject_event(TransportEvent::DialFailure {
+					connection_id: ConnectionId::from(0usize),
+					address: address.clone(),
+					error: DialError::Timeout,
+				});
+				transport
+			}),
+		);
+		manager.dial_address(address.clone()).await.unwrap();
+
+		(manager, peer, address)
+	}
+
+	async fn expect_dial_failure(manager: &mut TransportManager, address: &Multiaddr) {
+		match tokio::time::timeout(Duration::from_secs(10), manager.next()).await {
+			Ok(Some(TransportEvent::DialFailure { address: failed, .. })) =>
+				assert_eq!(&failed, address),
+			event => panic!("invalid event: {event:?}"),
+		}
+	}
+
+	#[tokio::test]
+	async fn failed_dial_report_does_not_wait_for_clogged_protocol() {
+		let (mut manager, peer, address) = manager_with_failing_dial().await;
+		let mut service = register_test_protocol(&mut manager);
+		let clog = clog_protocol(&manager);
+
+		expect_dial_failure(&mut manager, &address).await;
+
+		assert_eq!(
+			next_dial_failure(&mut manager, &mut service, Some(clog)).await,
+			(peer, vec![address])
+		);
+	}
+
+	#[tokio::test]
+	async fn transport_events_wait_for_pending_dial_failures() {
+		let (mut manager, _peer, address) = manager_with_failing_dial().await;
+
+		for _ in 0..MAX_PENDING_DIAL_FAILURES {
+			manager.pending_dial_failures.push(Box::pin(std::future::pending()));
+		}
+		assert!(futures::poll!(Box::pin(manager.next())).is_pending());
+
+		manager.pending_dial_failures.clear();
+		expect_dial_failure(&mut manager, &address).await;
+	}
+
+	// `tokio` makes a task yield once the task has used up its budget, which makes sending on a
+	// channel wait even if the channel has room. Whoever polls the manager may then drop the
+	// future, as `tokio::select!` does when another branch completes.
+	#[tokio::test]
+	async fn dial_failure_report_survives_dropped_poll() {
+		let mut manager = TransportManagerBuilder::new().build();
+		manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+		let mut service = register_test_protocol(&mut manager);
+		let peer = queue_rejected_dial(&mut manager).unwrap();
+
+		tokio::task::yield_now().await;
+		let mut budget = 0;
+		while tokio::task::coop::has_budget_remaining() {
+			tokio::task::consume_budget().await;
+			budget += 1;
+		}
+
+		// leave just enough of the budget for the manager to receive the dial
+		tokio::task::yield_now().await;
+		for _ in 1..budget {
+			tokio::task::consume_budget().await;
+		}
+		assert!(futures::poll!(Box::pin(manager.next())).is_pending());
+		assert!(manager.cmd_rx.is_empty());
+		assert!(!tokio::task::coop::has_budget_remaining());
+
+		assert_eq!(next_dial_failure(&mut manager, &mut service, None).await, (peer, Vec::new()));
+	}
+
+	// Reports for a protocol that never catches up must not pile up without limit.
+	#[tokio::test]
+	async fn pending_dial_failures_are_bounded() {
+		let mut manager = TransportManagerBuilder::new().build();
+		manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+		let mut service = register_test_protocol(&mut manager);
+		let clog = clog_protocol(&manager);
+
+		// reject dials until the manager stops taking them and the handle refuses more
+		let mut dials = 0;
+		while queue_rejected_dial(&mut manager).is_some() {
+			dials += 1;
+			assert!(dials <= 2 * MAX_PENDING_DIAL_FAILURES);
+
+			assert!(futures::poll!(Box::pin(manager.next())).is_pending());
+			tokio::task::yield_now().await;
+		}
+
+		assert_eq!(manager.pending_dial_failures.len(), MAX_PENDING_DIAL_FAILURES);
+		assert_eq!(dials, MAX_PENDING_DIAL_FAILURES + manager.cmd_rx.len());
+
+		// every dial is reported once the protocol catches up
+		for _ in 0..dials {
+			next_dial_failure(&mut manager, &mut service, Some(clog)).await;
+		}
+		assert!(manager.pending_dial_failures.is_empty());
+		assert!(manager.cmd_rx.is_empty());
+	}
+
+	// Several protocols can queue a dial of the same peer before the manager starts it. The dials
+	// that the manager handles after the first one share its outcome, whatever happened to the
+	// connection limit in between.
+	#[tokio::test]
+	async fn duplicate_dial_at_connection_limit_is_not_reported_as_failure() {
+		let mut manager = TransportManagerBuilder::new()
+			.with_connection_limits_config(
+				ConnectionLimitsConfig::default().max_outgoing_connections(Some(1)),
+			)
+			.build();
+		manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+		let mut service = register_test_protocol(&mut manager);
+
+		let peer = PeerId::random();
+		manager.add_known_address(peer, std::iter::once(tcp_address(peer)));
+
+		// a dial is queued, and another one of the same peer starts before the manager handles it
+		manager.transport_manager_handle.dial(&peer).unwrap();
+		manager.dial(peer).await.unwrap();
+
+		// another connection takes the last outgoing slot
+		let connected = PeerId::random();
+		assert_eq!(
+			manager
+				.on_connection_established(
+					connected,
+					&Endpoint::dialer(tcp_address(connected), ConnectionId::from(usize::MAX)),
+				)
+				.unwrap(),
+			ConnectionEstablishedResult::Accept
+		);
+		assert!(manager.connection_limits.on_dial_address().is_err());
+
+		tokio::task::yield_now().await;
+		assert!(futures::poll!(Box::pin(manager.next())).is_pending());
+		assert!(manager.cmd_rx.is_empty());
+
+		assert!(futures::poll!(service.next()).is_pending());
+		assert_eq!(
+			manager.peers.read().get(&peer).unwrap().state.can_dial(),
+			StateDialResult::DialingInProgress
+		);
+	}
+
+	// Dials are checked against the number of established connections, so more of them can be in
+	// progress than there is room for. One that finds the limit reached once it is established has
+	// failed like any other dial.
+	#[tokio::test]
+	async fn dial_rejected_at_connection_limit_is_a_failed_dial() {
+		let first = PeerId::random();
+		let second = PeerId::random();
+
+		let mut manager = TransportManagerBuilder::new()
+			.with_connection_limits_config(
+				ConnectionLimitsConfig::default().max_outgoing_connections(Some(1)),
+			)
+			.build();
+		manager.register_transport(
+			SupportedTransport::Tcp,
+			Box::new({
+				let mut transport = DummyTransport::new();
+				for (connection_id, peer) in [first, second].into_iter().enumerate() {
+					transport.inject_event(TransportEvent::ConnectionEstablished {
+						peer,
+						endpoint: Endpoint::dialer(
+							tcp_address(peer),
+							ConnectionId::from(connection_id),
+						),
+					});
+				}
+				transport
+			}),
+		);
+		let mut service = register_test_protocol(&mut manager);
+
+		manager.dial_address(tcp_address(first)).await.unwrap();
+		manager.dial_address(tcp_address(second)).await.unwrap();
+
+		match tokio::time::timeout(Duration::from_secs(10), manager.next()).await {
+			Ok(Some(TransportEvent::ConnectionEstablished { peer, .. })) => assert_eq!(peer, first),
+			event => panic!("invalid event: {event:?}"),
+		}
+
+		// the address is not reported, it is not what made the dial fail
+		assert_eq!(next_dial_failure(&mut manager, &mut service, None).await, (second, Vec::new()));
+		assert!(manager.peers.read().get(&second).unwrap().is_evictable());
+
+		// the peer is dialed again once there is room
+		assert!(manager.on_connection_closed(first, ConnectionId::from(0usize)).is_some());
+		manager.dial(second).await.unwrap();
+		assert_eq!(manager.pending_connections.values().collect::<Vec<_>>(), [&second]);
+	}
+
+	#[tokio::test]
+	async fn dial_rejected_at_connection_limit_leaves_no_dial_record() {
+		let mut manager = TransportManagerBuilder::new()
+			.with_connection_limits_config(
+				ConnectionLimitsConfig::default().max_outgoing_connections(Some(1)),
+			)
+			.build();
+		manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+
+		let peer = PeerId::random();
+		let (address, dialed) = setup_dial_addr(peer, 0);
+		let inbound = ConnectionId::from(1usize);
+		manager.dial_address(address.clone()).await.unwrap();
+
+		// the peer connects to the local node first, and another connection takes the last
+		// outgoing slot
+		let connected = PeerId::random();
+		for (peer, endpoint) in [
+			(peer, Endpoint::listener(address.clone(), inbound)),
+			(connected, Endpoint::dialer(tcp_address(connected), ConnectionId::from(2usize))),
+		] {
+			assert_eq!(
+				manager.on_connection_established(peer, &endpoint).unwrap(),
+				ConnectionEstablishedResult::Accept
+			);
+		}
+
+		assert_eq!(
+			manager
+				.on_connection_established(peer, &Endpoint::dialer(address, dialed))
+				.unwrap(),
+			ConnectionEstablishedResult::Reject
+		);
+		assert!(std::matches!(
+			manager.peers.read().get(&peer).unwrap().state,
+			PeerState::Connected { secondary: None, .. }
+		));
+
+		// without a dial record the peer is idle once its connection closes
+		assert!(manager.on_connection_closed(peer, inbound).is_some());
+		assert!(manager.peers.read().get(&peer).unwrap().is_evictable());
 	}
 
 	// local node tried to dial a node and it failed but in the mean
@@ -2599,6 +3317,7 @@ mod tests {
 							.with(Protocol::P2p(peer.into()))]
 						.into_iter(),
 					),
+					pinned: false,
 				},
 			);
 			drop(peers);
@@ -2640,6 +3359,7 @@ mod tests {
 							.with(Protocol::P2p(peer.into()))]
 						.into_iter(),
 					),
+					pinned: false,
 				},
 			);
 			drop(peers);
@@ -2692,6 +3412,7 @@ mod tests {
 					},
 
 					addresses: AddressStore::new(),
+					pinned: false,
 				},
 			);
 			drop(peers);
@@ -2869,7 +3590,9 @@ mod tests {
 
 		let peers = manager.peers.read();
 		match peers.get(&peer).unwrap() {
-			PeerContext { state: PeerState::Connected { record, secondary }, addresses } => {
+			PeerContext {
+				state: PeerState::Connected { record, secondary }, addresses, ..
+			} => {
 				assert!(!addresses.addresses.contains_key(&record.address));
 				assert!(secondary.is_none());
 				assert_eq!(record.address, dial_address);
@@ -2938,7 +3661,9 @@ mod tests {
 
 		let peers = manager.peers.read();
 		match peers.get(&peer).unwrap() {
-			PeerContext { state: PeerState::Connected { record, secondary }, addresses } => {
+			PeerContext {
+				state: PeerState::Connected { record, secondary }, addresses, ..
+			} => {
 				// Saved from the dial attempt.
 				assert_eq!(addresses.addresses.get(&dial_address).unwrap().score(), 0);
 
@@ -3166,11 +3891,16 @@ mod tests {
 		// since the transport will eagerly accept and negotiate them. This requires
 		// a refactor into the transport manager, to not waste resources on
 		// negotiating connections that will be rejected.
-		let result = manager.dial(peer).await.unwrap_err();
+		let disconnected_peer = PeerId::random();
+		manager
+			.add_known_address(disconnected_peer, std::iter::once(tcp_address(disconnected_peer)));
+		let result = manager.dial(disconnected_peer).await.unwrap_err();
 		assert!(std::matches!(
 			result,
 			Error::ConnectionLimit(limits::ConnectionLimitsError::MaxOutgoingConnectionsExceeded)
 		));
+		// A connected peer needs no new connection, so the limit does not apply to it.
+		assert!(std::matches!(manager.dial(peer).await, Err(Error::AlreadyConnected)));
 		let result = manager.dial_address(first_addr.clone()).await.unwrap_err();
 		assert!(std::matches!(
 			result,
@@ -3219,6 +3949,7 @@ mod tests {
 			let peer_context = PeerContext {
 				state,
 				addresses: AddressStore::from_iter(vec![first_addr.clone()].into_iter()),
+				pinned: false,
 			};
 
 			peers.insert(peer, peer_context);
