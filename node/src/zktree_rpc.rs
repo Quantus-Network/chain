@@ -13,7 +13,6 @@ use sc_rpc_spec_v2::{
 	runtime_call_policy::{
 		is_runtime_call_allowed, is_runtime_call_input_allowed, is_trusted_caller,
 		untrusted_runtime_call_denied_message, untrusted_runtime_call_input_too_long_message,
-		MAX_PUBLIC_FEE_QUERY_INPUT_LEN, PUBLIC_EXTRINSIC_INPUT_CALLS,
 	},
 };
 use serde::{Deserialize, Serialize};
@@ -203,8 +202,9 @@ pub const ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL: &str = "ZkTreeApi_get_merkle_pro
 ///   [`is_runtime_call_allowed`] first: that helper does not allow the proof.
 /// * Other APIs on the shared allowlist, including `TaggedTransactionQueue_validate_transaction`,
 ///   run at the caller's chosen block. Calls that decode a caller-supplied extrinsic or call are
-///   refused above [`MAX_PUBLIC_FEE_QUERY_INPUT_LEN`] (error 9010), the payment RPC's pre-decode
-///   cap: the JSON-RPC request-body limit alone admits inputs larger than any block can include.
+///   refused above [`sc_rpc_spec_v2::runtime_call_policy::MAX_PUBLIC_FEE_QUERY_INPUT_LEN`] (error
+///   9010), the payment RPC's pre-decode cap: the JSON-RPC request-body limit alone admits inputs
+///   larger than any block can include.
 /// * Every other runtime API is rejected, which closes the unauthenticated griefing/DoS vector:
 ///   heavy unmetered APIs such as `GenesisBuilder_build_state` and `BlockBuilder_apply_extrinsic`
 ///   are no longer reachable by the public.
@@ -452,6 +452,9 @@ where
 mod tests {
 	use super::*;
 	use sc_rpc_api::DenyUnsafe;
+	use sc_rpc_spec_v2::runtime_call_policy::{
+		MAX_PUBLIC_FEE_QUERY_INPUT_LEN, PUBLIC_EXTRINSIC_INPUT_CALLS,
+	};
 	use sp_blockchain::{BlockStatus, Info, Result as BlockchainResult};
 	use sp_core::Get;
 	use sp_runtime::traits::{Block as BlockT, NumberFor};
