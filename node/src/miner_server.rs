@@ -28,13 +28,13 @@
 //! - When a new job is broadcast, miners implicitly cancel their current work
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, VecDeque},
 	fs,
 	io::Write,
 	path::{Path, PathBuf},
 	sync::{
 		atomic::{AtomicU64, Ordering},
-		Arc,
+		Arc, Mutex,
 	},
 	time::Duration,
 };
@@ -45,7 +45,11 @@ use quantus_miner_api::{
 };
 use rand::RngCore;
 use sp_io::hashing::sha2_256;
-use tokio::sync::{mpsc, RwLock, Semaphore};
+use tokio::{
+	io::{AsyncRead, AsyncWrite},
+	sync::{mpsc, RwLock},
+	task::AbortHandle,
+};
 
 /// Default filename for the miner auth token under the chain config directory.
 pub const DEFAULT_MINER_AUTH_TOKEN_FILENAME: &str = "miner-auth-token";
@@ -61,10 +65,12 @@ pub const DEFAULT_MINER_TLS_CERT_SHA256_FILENAME: &str = "miner-tls-cert-sha256"
 /// indistinguishable from a wrong token. `/2` = authenticated `Ready { token }`.
 pub const MINER_ALPN: &[u8] = b"quantus-miner/2";
 
-/// Max time for stream accept + `Ready` auth before the connection is dropped.
+/// Max time for the whole pre-auth path (QUIC/TLS handshake, stream accept, and
+/// `Ready` auth) before the connection is dropped and its pre-auth slot freed.
 const AUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Cap on connections that have not yet completed auth (prevents pre-auth task/memory DoS).
+/// See [`MinerServer::admit_preauth_handshake`] for what happens when it is reached.
 const MAX_UNAUTHENTICATED_CONNECTIONS: usize = 32;
 
 /// Everything needed to start the external-miner server.
@@ -91,8 +97,8 @@ pub struct MinerServer {
 	next_miner_id: AtomicU64,
 	/// Shared secret required in the miner's `Ready` message.
 	auth_token: String,
-	/// Limits concurrent pre-auth handshakes.
-	unauth_slots: Arc<Semaphore>,
+	/// In-flight pre-auth handshakes, oldest first.
+	preauth_handshakes: Mutex<VecDeque<AbortHandle>>,
 }
 
 /// Handle for communicating with a connected miner.
@@ -130,7 +136,7 @@ impl MinerServer {
 			current_job: Arc::new(RwLock::new(None)),
 			next_miner_id: AtomicU64::new(1),
 			auth_token,
-			unauth_slots: Arc::new(Semaphore::new(MAX_UNAUTHENTICATED_CONNECTIONS)),
+			preauth_handshakes: Mutex::new(VecDeque::new()),
 		});
 
 		// Start the acceptor task
@@ -210,6 +216,31 @@ impl MinerServer {
 	/// Get the current job (if any) for newly connecting miners.
 	async fn get_current_job(&self) -> Option<MiningRequest> {
 		self.current_job.read().await.clone()
+	}
+
+	/// Track a just-spawned pre-auth handshake, aborting the oldest one still in
+	/// flight once more than `MAX_UNAUTHENTICATED_CONNECTIONS` are.
+	///
+	/// Evicting the oldest handshake instead of refusing the newest keeps a
+	/// legitimate miner admissible no matter how many tokenless peers connect
+	/// and stall: it completes `Ready` within a couple of round-trips, so
+	/// displacing it takes `MAX_UNAUTHENTICATED_CONNECTIONS` fresh handshakes
+	/// inside that window, whereas a refuse-when-full budget (global or per-IP)
+	/// is held hostage by a trickle of stallers reconnecting as slots free up.
+	fn admit_preauth_handshake(&self, handshake: AbortHandle) {
+		let mut inflight = self.preauth_handshakes.lock().expect("preauth_handshakes poisoned");
+		inflight.retain(|tracked| !tracked.is_finished());
+		if inflight.len() >= MAX_UNAUTHENTICATED_CONNECTIONS {
+			if let Some(oldest) = inflight.pop_front() {
+				oldest.abort();
+			}
+			// Debug rather than warn: a tokenless flood can trigger this at line rate.
+			log::debug!(
+				"⛏️ {} unauthenticated handshakes in flight; dropped the oldest to admit a new one",
+				MAX_UNAUTHENTICATED_CONNECTIONS
+			);
+		}
+		inflight.push_back(handshake);
 	}
 }
 
@@ -599,68 +630,75 @@ async fn acceptor_task(endpoint: quinn::Endpoint, server: Arc<MinerServer>) {
 	log::debug!("Acceptor task started");
 
 	while let Some(connecting) = endpoint.accept().await {
-		let server = server.clone();
-
-		// Refuse early when the pre-auth budget is exhausted so we do not spawn
-		// unbounded tasks for silent connect-and-stall peers.
-		let Ok(unauth_permit) = server.unauth_slots.clone().try_acquire_owned() else {
-			log::warn!(
-				"⛏️ Rejecting miner connection: {} unauthenticated handshakes already in flight",
-				MAX_UNAUTHENTICATED_CONNECTIONS
-			);
-			connecting.refuse();
-			continue;
-		};
-		tokio::spawn(async move {
-			// The QUIC/TLS handshake must be bounded too: a peer that sends an
-			// Initial and then stalls would otherwise pin this pre-auth permit
-			// until max_idle_timeout (60s), letting ~32 cheap half-open
-			// handshakes lock every legitimate miner out. Dropping the
-			// `Connecting` future on timeout abandons the handshake.
-			let remote = connecting.remote_address();
-			match tokio::time::timeout(AUTH_HANDSHAKE_TIMEOUT, connecting).await {
-				Ok(Ok(connection)) => {
-					log::debug!("New QUIC connection from {:?}", connection.remote_address());
-					match authenticate_miner_connection(&connection, &server).await {
-						Some((send, recv)) => {
-							// Auth succeeded — free the pre-auth slot before the
-							// long-lived miner session so authenticated miners do
-							// not consume the unauth budget. The streams keep the
-							// quinn connection alive; no handle needs to be held.
-							drop(unauth_permit);
-							drop(connection);
-							serve_authenticated_miner(server, send, recv).await;
-							return;
-						},
-						None => {
-							// Rejection/timeout already logged + connection closed.
-						},
-					}
-				},
-				Ok(Err(e)) => {
-					log::warn!("Failed to accept connection: {}", e);
-				},
-				Err(_) => {
-					log::warn!(
-						"⛏️ Rejected miner {}: QUIC handshake timed out after {:?}",
-						remote,
-						AUTH_HANDSHAKE_TIMEOUT
-					);
-				},
+		// An `Incoming` is built from a single client Initial, whose source
+		// address is unproven and trivially spoofable. Spend nothing on it until
+		// a stateless Retry round-trip proves the peer can receive at that
+		// address; otherwise forged Initials could evict real miners' handshakes
+		// for free. `may_retry()` is guaranteed true while the address is
+		// unvalidated.
+		if !connecting.remote_address_validated() {
+			if let Err(err) = connecting.retry() {
+				err.into_incoming().refuse();
 			}
-			drop(unauth_permit);
-		});
+			continue;
+		}
+
+		let handshake = tokio::spawn(preauth_handshake(connecting, server.clone()));
+		server.admit_preauth_handshake(handshake.abort_handle());
 	}
 
 	log::info!("Acceptor task stopped");
 }
 
-/// Run the stream accept + `Ready` auth handshake under a timeout.
+/// Take one Retry-validated connection through the QUIC/TLS handshake and
+/// `Ready` auth, then hand it to its own session task.
 ///
-/// Returns the bi-streams on success. On failure the connection is closed.
+/// This task is the unit the pre-auth budget counts and evicts, so it must end
+/// as soon as auth succeeds: the long-lived session runs in a fresh task that
+/// no eviction can reach.
+async fn preauth_handshake(connecting: quinn::Incoming, server: Arc<MinerServer>) {
+	let remote = connecting.remote_address();
+	// One deadline bounds the whole pre-auth path (QUIC/TLS handshake, stream
+	// accept, and `Ready`), so a budget entry is held for at most
+	// AUTH_HANDSHAKE_TIMEOUT rather than two back-to-back timeouts. A peer that
+	// sends an Initial and then stalls would otherwise hold it until
+	// max_idle_timeout (60s). Dropping the `Connecting` future on timeout
+	// abandons the handshake.
+	let deadline = tokio::time::Instant::now() + AUTH_HANDSHAKE_TIMEOUT;
+	match tokio::time::timeout_at(deadline, connecting).await {
+		Ok(Ok(connection)) => {
+			log::debug!("New QUIC connection from {:?}", connection.remote_address());
+			// On rejection/timeout the connection is already logged and closed.
+			if let Some((send, recv)) =
+				authenticate_miner_connection(&connection, &server, deadline).await
+			{
+				// The streams keep the quinn connection alive; no handle needs to be held.
+				drop(connection);
+				tokio::spawn(serve_authenticated_miner(server, send, recv));
+			}
+		},
+		Ok(Err(e)) => {
+			log::warn!("Failed to accept connection: {}", e);
+		},
+		Err(_) => {
+			log::warn!(
+				"⛏️ Rejected miner {}: QUIC handshake timed out after {:?}",
+				remote,
+				AUTH_HANDSHAKE_TIMEOUT
+			);
+		},
+	}
+}
+
+/// Run the stream accept + `Ready` auth handshake, finishing by `deadline`.
+///
+/// `deadline` is shared with the preceding QUIC handshake so the whole pre-auth
+/// path is bounded by a single `AUTH_HANDSHAKE_TIMEOUT`. Returns the bi-streams
+/// on success. On failure the connection is closed.
 async fn authenticate_miner_connection(
 	connection: &quinn::Connection,
 	server: &MinerServer,
+	deadline: tokio::time::Instant,
 ) -> Option<(quinn::SendStream, quinn::RecvStream)> {
 	let addr = connection.remote_address();
 	log::info!("⛏️ New miner connection from {}", addr);
@@ -690,7 +728,7 @@ async fn authenticate_miner_connection(
 		}
 	};
 
-	match tokio::time::timeout(AUTH_HANDSHAKE_TIMEOUT, handshake).await {
+	match tokio::time::timeout_at(deadline, handshake).await {
 		Ok(Ok(streams)) => Some(streams),
 		Ok(Err(e)) => {
 			log::warn!("⛏️ {}", e);
@@ -782,17 +820,88 @@ async fn forward_result(
 	}
 }
 
-/// Handle communication with a single miner.
-async fn connection_handler(
+/// Drain a miner's results until the connection ends.
+///
+/// `read_message` is awaited to completion here and deliberately never appears as a
+/// `tokio::select!` branch: it is built from two `read_exact` calls, which are
+/// documented as cancel-unsafe. Dropping one part-way through discards the bytes it
+/// has already taken off the stream, and those bytes cannot be put back.
+async fn read_loop<R>(
 	miner_id: u64,
-	mut send: quinn::SendStream,
-	mut recv: quinn::RecvStream,
+	recv: &mut R,
+	result_tx: &mpsc::Sender<MiningResult>,
+) -> Result<(), String>
+where
+	R: AsyncRead + Unpin,
+{
+	let mut consecutive_drops = 0u32;
+
+	loop {
+		match read_message(recv).await {
+			Ok(MinerMessage::JobResult(mut result)) => {
+				log::info!(
+					"⛏️ Received result from miner {}: job_id={}, status={:?}",
+					miner_id,
+					result.job_id,
+					result.status
+				);
+				// Tag the result with the miner ID
+				result.miner_id = Some(miner_id);
+				forward_result(miner_id, result_tx, result, &mut consecutive_drops).await?;
+			},
+			Ok(MinerMessage::Ready { .. }) => {
+				log::debug!("Ignoring duplicate Ready from miner {}", miner_id);
+			},
+			Ok(MinerMessage::NewJob(_)) => {
+				log::warn!("Received unexpected NewJob from miner {}", miner_id);
+			},
+			Err(e) => {
+				if e.kind() == std::io::ErrorKind::UnexpectedEof {
+					return Err("Miner disconnected".to_string());
+				}
+				return Err(format!("Read error: {}", e));
+			},
+		}
+	}
+}
+
+/// Forward job broadcasts to a miner until its job channel closes.
+async fn write_loop<S>(
+	miner_id: u64,
+	send: &mut S,
+	job_rx: &mut mpsc::Receiver<MiningRequest>,
+) -> Result<(), String>
+where
+	S: AsyncWrite + Unpin,
+{
+	while let Some(job) = job_rx.recv().await {
+		log::debug!("Sending job {} to miner {}", job.job_id, miner_id);
+		let msg = MinerMessage::NewJob(job);
+		write_message(send, &msg)
+			.await
+			.map_err(|e| format!("Failed to send job: {}", e))?;
+	}
+
+	// Channel closed, shut down
+	Ok(())
+}
+
+/// Handle communication with a single miner.
+///
+/// Generic over the stream types so the loop can be driven by an in-memory duplex in
+/// tests; production instantiates it with quinn's `SendStream`/`RecvStream`.
+async fn connection_handler<S, R>(
+	miner_id: u64,
+	mut send: S,
+	mut recv: R,
 	mut job_rx: mpsc::Receiver<MiningRequest>,
 	result_tx: mpsc::Sender<MiningResult>,
 	initial_job: Option<MiningRequest>,
-) -> Result<(), String> {
-	let mut consecutive_drops = 0u32;
-
+) -> Result<(), String>
+where
+	S: AsyncWrite + Unpin,
+	R: AsyncRead + Unpin,
+{
 	// Send initial job if there is one (Ready/auth already handled by the caller)
 	if let Some(job) = initial_job {
 		log::debug!("Sending initial job {} to miner {}", job.job_id, miner_id);
@@ -802,58 +911,26 @@ async fn connection_handler(
 			.map_err(|e| format!("Failed to send initial job: {}", e))?;
 	}
 
-	loop {
-		tokio::select! {
-			// Prioritize reading to detect disconnection faster
-			biased;
+	// The two directions run as independent long-lived futures rather than as branches
+	// of a per-iteration `select!`. With the read in the `select!`, a job broadcast
+	// winning the race dropped a half-read frame together with the bytes it had already
+	// consumed, leaving the next `read_message` to start mid-frame: it read body bytes
+	// as a length prefix and failed with `InvalidData` (or handed `serde_json` garbage),
+	// which tore the connection down and lost the in-flight seal. `biased` did not help
+	// — it only orders polling, and the read is still dropped once it returns `Pending`.
+	// Broadcasts happen on every block-template rebuild, so this fired most often at
+	// exactly the moment miners are submitting.
+	//
+	// A broadcast is now handled inside `write_loop` without completing it, so an
+	// in-progress read is only ever dropped when the connection itself is going away.
+	// Running the directions concurrently also stops a miner that has stopped reading
+	// from parking the handler inside `write_message` and starving its own reads.
+	tokio::select! {
+		// Prioritize reading to detect disconnection faster
+		biased;
 
-			// Receive results from miner
-			msg_result = read_message(&mut recv) => {
-				match msg_result {
-					Ok(MinerMessage::JobResult(mut result)) => {
-						log::info!(
-							"⛏️ Received result from miner {}: job_id={}, status={:?}",
-							miner_id,
-							result.job_id,
-							result.status
-						);
-					// Tag the result with the miner ID
-					result.miner_id = Some(miner_id);
-					forward_result(miner_id, &result_tx, result, &mut consecutive_drops)
-						.await?;
-					}
-					Ok(MinerMessage::Ready { .. }) => {
-						log::debug!("Ignoring duplicate Ready from miner {}", miner_id);
-					}
-					Ok(MinerMessage::NewJob(_)) => {
-						log::warn!("Received unexpected NewJob from miner {}", miner_id);
-					}
-					Err(e) => {
-						if e.kind() == std::io::ErrorKind::UnexpectedEof {
-							return Err("Miner disconnected".to_string());
-						}
-						return Err(format!("Read error: {}", e));
-					}
-				}
-			}
-
-			// Send jobs to miner
-			job = job_rx.recv() => {
-				match job {
-					Some(job) => {
-						log::debug!("Sending job {} to miner {}", job.job_id, miner_id);
-						let msg = MinerMessage::NewJob(job);
-						if let Err(e) = write_message(&mut send, &msg).await {
-							return Err(format!("Failed to send job: {}", e));
-						}
-					}
-					None => {
-						// Channel closed, shut down
-						return Ok(());
-					}
-				}
-			}
-		}
+		res = read_loop(miner_id, &mut recv, &result_tx) => res,
+		res = write_loop(miner_id, &mut send, &mut job_rx) => res,
 	}
 }
 
@@ -862,6 +939,7 @@ mod tests {
 	use super::*;
 	use quantus_miner_api::ApiResponseStatus;
 	use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+	use tokio::io::AsyncWriteExt;
 
 	fn dummy_result(job_id: &str) -> MiningResult {
 		MiningResult {
@@ -886,7 +964,7 @@ mod tests {
 			current_job: Arc::new(RwLock::new(None)),
 			next_miner_id: AtomicU64::new(1),
 			auth_token: String::new(),
-			unauth_slots: Arc::new(Semaphore::new(1)),
+			preauth_handshakes: Mutex::new(VecDeque::new()),
 		};
 		// Poll until recv holds the mutex, then cancel the pending future.
 		assert!(server.recv_result().now_or_never().is_none());
@@ -970,8 +1048,68 @@ mod tests {
 			current_job: Arc::new(RwLock::new(None)),
 			next_miner_id: AtomicU64::new(1),
 			auth_token: "token".to_string(),
-			unauth_slots: Arc::new(Semaphore::new(MAX_UNAUTHENTICATED_CONNECTIONS)),
+			preauth_handshakes: Mutex::new(VecDeque::new()),
 		}
+	}
+
+	/// A handshake that never completes on its own, like a peer that connects and stalls.
+	fn stalled_handshake() -> tokio::task::JoinHandle<()> {
+		tokio::spawn(std::future::pending())
+	}
+
+	async fn was_aborted(handshake: tokio::task::JoinHandle<()>) -> bool {
+		handshake.await.unwrap_err().is_cancelled()
+	}
+
+	/// With the budget full of stalled peers, the next connection must still be
+	/// admitted, at the expense of the oldest staller; a legitimate miner is
+	/// therefore never refused, and the live handshake count stays bounded.
+	#[tokio::test]
+	async fn admitting_past_the_budget_evicts_the_oldest_handshake() {
+		let server = test_server();
+		let mut stallers: Vec<_> = (0..MAX_UNAUTHENTICATED_CONNECTIONS)
+			.map(|_| {
+				let handshake = stalled_handshake();
+				server.admit_preauth_handshake(handshake.abort_handle());
+				handshake
+			})
+			.collect();
+
+		let newcomer = stalled_handshake();
+		server.admit_preauth_handshake(newcomer.abort_handle());
+
+		assert!(was_aborted(stallers.remove(0)).await, "the oldest staller must be evicted");
+		assert!(!newcomer.is_finished(), "the newcomer must be admitted");
+		assert!(
+			stallers.iter().all(|staller| !staller.is_finished()),
+			"exactly one handshake is evicted per admission over budget"
+		);
+		assert_eq!(
+			server.preauth_handshakes.lock().unwrap().len(),
+			MAX_UNAUTHENTICATED_CONNECTIONS
+		);
+	}
+
+	/// Handshakes that already finished (authenticated, failed, or timed out)
+	/// must not count against the budget, or an idle node would evict live
+	/// handshakes for no reason.
+	#[tokio::test]
+	async fn finished_handshakes_do_not_count_against_the_budget() {
+		let server = test_server();
+		for _ in 0..MAX_UNAUTHENTICATED_CONNECTIONS {
+			let handshake = tokio::spawn(async {});
+			server.admit_preauth_handshake(handshake.abort_handle());
+			handshake.await.unwrap();
+		}
+
+		let live = stalled_handshake();
+		server.admit_preauth_handshake(live.abort_handle());
+		let newcomer = stalled_handshake();
+		server.admit_preauth_handshake(newcomer.abort_handle());
+
+		tokio::task::yield_now().await;
+		assert!(!live.is_finished(), "a live handshake must not be evicted while under budget");
+		assert_eq!(server.preauth_handshakes.lock().unwrap().len(), 2);
 	}
 
 	fn dummy_job(job_id: &str) -> MiningRequest {
@@ -1001,6 +1139,74 @@ mod tests {
 		server.clear_current_job().await;
 		server.broadcast_job(dummy_job("2")).await;
 		assert_eq!(server.get_current_job().await.unwrap().job_id, "2");
+	}
+
+	/// `read_message` is not cancel-safe: it is two `read_exact` calls, and dropping it
+	/// part-way through throws away the bytes it has already consumed. It must therefore
+	/// never be a `select!` branch racing the job broadcast — a broadcast happens on every
+	/// block-template rebuild, so it lands exactly when miners are submitting seals.
+	///
+	/// Drives a real `connection_handler` over an in-memory duplex: a `JobResult` frame is
+	/// delivered in two halves with a burst of job broadcasts in between. The result must
+	/// still arrive intact. With the read as a `select!` branch the broadcasts discarded
+	/// the consumed prefix, so the next read started mid-frame and the handler died with
+	/// an `InvalidData`/parse error instead of forwarding the seal.
+	#[tokio::test]
+	async fn job_broadcast_does_not_corrupt_a_partially_read_result() {
+		// Miner -> node direction, and node -> miner direction.
+		let (mut miner_send, node_recv) = tokio::io::duplex(64 * 1024);
+		let (node_send, mut miner_recv) = tokio::io::duplex(64 * 1024);
+
+		let (job_tx, job_rx) = mpsc::channel::<MiningRequest>(16);
+		let (result_tx, mut result_rx) = mpsc::channel::<MiningResult>(16);
+
+		let handler =
+			tokio::spawn(connection_handler(7, node_send, node_recv, job_rx, result_tx, None));
+
+		// Frame the result exactly as `write_message` does, then hand it over in halves.
+		let payload = serde_json::to_vec(&MinerMessage::JobResult(dummy_result("seal"))).unwrap();
+		let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+		frame.extend_from_slice(&payload);
+		let split = frame.len() / 2;
+		assert!(split > 4, "the split must land inside the JSON body, past the length prefix");
+
+		miner_send.write_all(&frame[..split]).await.unwrap();
+		miner_send.flush().await.unwrap();
+
+		// Let the handler consume the prefix and park mid-frame.
+		for _ in 0..16 {
+			tokio::task::yield_now().await;
+		}
+
+		// Broadcast jobs while the read is in flight, draining them so the write side
+		// never backs up and the only thing under test is the read's cancel-safety.
+		for i in 0..8 {
+			job_tx.send(dummy_job(&format!("job-{i}"))).await.unwrap();
+			let msg = tokio::time::timeout(Duration::from_secs(5), read_message(&mut miner_recv))
+				.await
+				.expect("broadcast must reach the miner")
+				.expect("broadcast frame must be well formed");
+			assert!(matches!(msg, MinerMessage::NewJob(_)));
+		}
+
+		// Deliver the rest of the frame.
+		miner_send.write_all(&frame[split..]).await.unwrap();
+		miner_send.flush().await.unwrap();
+
+		let result = tokio::time::timeout(Duration::from_secs(5), result_rx.recv())
+			.await
+			.expect("the seal must be forwarded, not lost to a dropped partial read")
+			.expect("result channel must stay open");
+		assert_eq!(result.job_id, "seal");
+		assert_eq!(result.miner_id, Some(7), "results must be tagged with the miner id");
+
+		// Closing the job channel ends the handler cleanly.
+		drop(job_tx);
+		let outcome = tokio::time::timeout(Duration::from_secs(5), handler)
+			.await
+			.expect("handler must exit once its job channel closes")
+			.expect("handler task must not panic");
+		assert!(outcome.is_ok(), "clean shutdown, got {outcome:?}");
 	}
 
 	fn temp_token_path(name: &str) -> PathBuf {
@@ -1102,5 +1308,139 @@ mod tests {
 		assert_eq!(fp_before, fp_after, "distributed fingerprint must survive a bad cert load");
 
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// A miner server on loopback plus a client endpoint that pins its certificate,
+	/// for driving the real accept loop end to end.
+	struct LiveNode {
+		server: Arc<MinerServer>,
+		addr: std::net::SocketAddr,
+		client: quinn::Endpoint,
+	}
+
+	impl LiveNode {
+		fn start(name: &str) -> Self {
+			let dir = temp_tls_dir(name);
+			let port =
+				std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+			let server = MinerServer::start(MinerServerConfig {
+				port,
+				auth_token_path: dir.join(DEFAULT_MINER_AUTH_TOKEN_FILENAME),
+				tls_dir: dir.clone(),
+			})
+			.unwrap();
+
+			let mut roots = rustls::RootCertStore::empty();
+			let cert = fs::read(dir.join(DEFAULT_MINER_TLS_CERT_FILENAME)).unwrap();
+			roots.add(rustls::pki_types::CertificateDer::from(cert)).unwrap();
+			let mut crypto = rustls::ClientConfig::builder()
+				.with_root_certificates(roots)
+				.with_no_client_auth();
+			crypto.alpn_protocols = vec![MINER_ALPN.to_vec()];
+			let client_config = quinn::ClientConfig::new(Arc::new(
+				quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap(),
+			));
+			let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+			client.set_default_client_config(client_config);
+
+			Self { server, addr: ([127, 0, 0, 1], port).into(), client }
+		}
+
+		/// A tokenless peer that completes the QUIC handshake and then never opens a stream.
+		async fn stall(&self) -> quinn::Connection {
+			self.client
+				.connect(self.addr, "localhost")
+				.unwrap()
+				.await
+				.expect("QUIC handshake")
+		}
+
+		async fn authenticate(
+			&self,
+			token: &str,
+		) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream) {
+			let connection = self.stall().await;
+			let (mut send, recv) = connection.open_bi().await.unwrap();
+			write_message(&mut send, &MinerMessage::Ready { token: token.to_string() })
+				.await
+				.unwrap();
+			(connection, send, recv)
+		}
+
+		async fn broadcast_and_expect(&self, recv: &mut quinn::RecvStream, job_id: &str) {
+			self.server.broadcast_job(dummy_job(job_id)).await;
+			let message = tokio::time::timeout(Duration::from_secs(5), read_message(recv))
+				.await
+				.expect("job must arrive")
+				.unwrap();
+			assert!(
+				matches!(&message, MinerMessage::NewJob(job) if job.job_id == job_id),
+				"expected job {job_id}, got {message:?}"
+			);
+		}
+
+		async fn miner_count(&self) -> usize {
+			self.server.miners.read().await.len()
+		}
+	}
+
+	/// Lets the acceptor and handshake tasks run after a burst of connects.
+	async fn settle() {
+		tokio::time::sleep(Duration::from_millis(300)).await;
+	}
+
+	/// The lockout both v12 findings describe: tokenless peers (here all on one
+	/// address) hold the entire pre-auth budget. A legitimate miner arriving on
+	/// top must still be admitted, at the cost of the oldest staller only.
+	#[tokio::test]
+	async fn legit_miner_is_admitted_while_stallers_hold_the_whole_budget() {
+		let node = LiveNode::start("stall-flood");
+		let mut stallers = Vec::new();
+		for _ in 0..MAX_UNAUTHENTICATED_CONNECTIONS {
+			stallers.push(node.stall().await);
+		}
+		settle().await;
+
+		let (_connection, _send, mut recv) = node.authenticate(&node.server.auth_token).await;
+		node.broadcast_and_expect(&mut recv, "after-flood").await;
+		assert_eq!(node.miner_count().await, 1);
+
+		tokio::time::timeout(Duration::from_secs(5), stallers[0].closed())
+			.await
+			.expect("the oldest staller is evicted");
+		assert!(
+			stallers[1..].iter().all(|staller| staller.close_reason().is_none()),
+			"only the oldest staller pays for the admission"
+		);
+	}
+
+	/// An authenticated session is outside the pre-auth budget, so no amount of
+	/// later stallers may evict it.
+	#[tokio::test]
+	async fn authenticated_miner_survives_a_later_flood() {
+		let node = LiveNode::start("post-auth-flood");
+		let (connection, _send, mut recv) = node.authenticate(&node.server.auth_token).await;
+		node.broadcast_and_expect(&mut recv, "before-flood").await;
+
+		let mut stallers = Vec::new();
+		for _ in 0..2 * MAX_UNAUTHENTICATED_CONNECTIONS {
+			stallers.push(node.stall().await);
+		}
+		settle().await;
+
+		assert!(connection.close_reason().is_none(), "authenticated miner must not be evicted");
+		node.broadcast_and_expect(&mut recv, "during-flood").await;
+		assert_eq!(node.miner_count().await, 1);
+	}
+
+	#[tokio::test]
+	async fn wrong_token_is_closed_by_the_node() {
+		let node = LiveNode::start("wrong-token");
+		let (connection, _send, _recv) = node.authenticate("not-the-token").await;
+		let reason = tokio::time::timeout(Duration::from_secs(5), connection.closed())
+			.await
+			.expect("rejected by the node");
+		assert!(matches!(reason, quinn::ConnectionError::ApplicationClosed(_)), "{reason}");
+		assert_eq!(node.miner_count().await, 0);
 	}
 }

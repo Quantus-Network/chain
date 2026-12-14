@@ -30,6 +30,9 @@ coordinate a fix and disclosure with you.
 
 If you used AI tooling to find or write up the report, please say so.
 
+**We do not accept PDF files.** Write the report as plain text or Markdown in
+the advisory or email body, and attach code or logs as text files.
+
 ## Our commitment (safe harbor)
 
 We consider security research conducted in good faith under this policy to be
@@ -63,6 +66,16 @@ security@quantus.com.
 reports generated solely by automated scanners without a demonstrated impact;
 low-severity or informational issues on our marketing and landing websites;
 and social-engineering or physical attacks.
+
+**Attacker-supplied keys:** we will not fix reports whose attack depends on an
+attacker having or providing a special key that the victim then uses, such as:
+
+- a key the attacker controls; or
+- a key the attacker intentionally crafts to be weak or useless (for example,
+  one anyone can forge signatures for) that the victim then uses, sends funds
+  to, or enrolls as a signer or guardian.
+
+These are not vulnerabilities in the code and will not be fixed.
 
 ## Rewards
 

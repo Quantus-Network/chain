@@ -9,7 +9,7 @@ license = "Apache-2.0"
 name = "quantus-node"
 publish = false
 repository.workspace = true
-version = "1.0.2-Qm"
+version = "1.0.10"
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
@@ -47,7 +47,6 @@ parking_lot.workspace = true
 prometheus.workspace = true
 qp-dilithium-crypto = { workspace = true }
 qp-plonky2 = { workspace = true, features = ["parallel", "rand", "std"] }
-qp-rusty-crystals-dilithium.workspace = true
 qp-rusty-crystals-hdwallet.workspace = true
 qp-wormhole.workspace = true
 qp-wormhole-aggregator = { workspace = true, features = ["multithread", "std"] }

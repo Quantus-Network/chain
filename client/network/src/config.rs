@@ -180,8 +180,11 @@ pub struct MultiaddrWithPeerId {
 impl MultiaddrWithPeerId {
 	/// Concatenates the multiaddress and peer ID into one multiaddress containing both.
 	pub fn concat(&self) -> Multiaddr {
-		let proto = multiaddr::Protocol::P2p(self.peer_id.into());
-		self.multiaddr.clone().with(proto)
+		let mut addr = self.multiaddr.clone();
+		if matches!(addr.iter().last(), Some(multiaddr::Protocol::P2p(_))) {
+			addr.pop();
+		}
+		addr.with(multiaddr::Protocol::P2p(self.peer_id.into()))
 	}
 }
 
@@ -588,9 +591,6 @@ pub struct NetworkConfiguration {
 	/// Maximum number of blocks per request.
 	pub max_blocks_per_request: u32,
 
-	/// Number of peers that need to be connected before warp sync is started.
-	pub min_peers_to_start_warp_sync: Option<usize>,
-
 	/// Initial syncing mode.
 	pub sync_mode: SyncMode,
 
@@ -647,7 +647,6 @@ impl NetworkConfiguration {
 			idle_connection_timeout: DEFAULT_IDLE_CONNECTION_TIMEOUT,
 			max_parallel_downloads: 5,
 			max_blocks_per_request: 64,
-			min_peers_to_start_warp_sync: None,
 			sync_mode: SyncMode::Full,
 			enable_dht_random_walk: true,
 			allow_non_globals_in_dht: false,

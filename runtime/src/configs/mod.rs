@@ -41,7 +41,7 @@ use frame_support::{
 		NeverEnsureOrigin, VariantCountOf,
 	},
 	weights::{
-		constants::{RocksDbWeight, WEIGHT_REF_TIME_PER_SECOND},
+		constants::{ParityDbWeight, WEIGHT_REF_TIME_PER_SECOND},
 		Weight, WeightToFeeCoefficient, WeightToFeeCoefficients, WeightToFeePolynomial,
 	},
 	PalletId,
@@ -63,11 +63,11 @@ use sp_version::RuntimeVersion;
 
 // Local module imports
 use super::{
-	scale_fee, AccountId, AssetId, Balance, Balances, Block, BlockNumber, Hash, Nonce,
-	OriginCaller, PalletInfo, Preimage, Runtime, RuntimeCall, RuntimeEvent, RuntimeFreezeReason,
-	RuntimeHoldReason, RuntimeOrigin, RuntimeTask, Scheduler, System, Timestamp, Vesting, Wormhole,
-	ZkTree, DAYS, EXISTENTIAL_DEPOSIT, FEE_SCALE_DEN, FEE_SCALE_NUM, MAX_SUPPLY, MILLIS_PER_DAY,
-	TARGET_BLOCK_TIME_MS, UNIT, VERSION,
+	scale_fee, AccountId, AssetId, Balance, Balances, Block, BlockNumber, Hash,
+	MultiBlockMigrations, Nonce, OriginCaller, PalletInfo, Preimage, Runtime, RuntimeCall,
+	RuntimeEvent, RuntimeFreezeReason, RuntimeHoldReason, RuntimeOrigin, RuntimeTask, Scheduler,
+	System, Timestamp, Vesting, Wormhole, ZkTree, DAYS, EXISTENTIAL_DEPOSIT, FEE_SCALE_DEN,
+	FEE_SCALE_NUM, MAX_SUPPLY, TARGET_BLOCK_TIME_MS, UNIT, VERSION,
 };
 use sp_core::U512;
 
@@ -123,7 +123,11 @@ impl frame_system::Config for Runtime {
 	/// Maximum number of block number to block hash mappings to keep (oldest pruned first).
 	type BlockHashCount = BlockHashCount;
 	/// The weight of database operations that the runtime can invoke.
-	type DbWeight = RocksDbWeight;
+	///
+	/// Priced for ParityDb, the node's default backend. A node still on RocksDB imports
+	/// DB-heavy blocks slower than their weight claims and should migrate (see README,
+	/// "Database Backend").
+	type DbWeight = ParityDbWeight;
 	/// Version of the runtime.
 	type Version = Version;
 	/// The data to be stored in an account.
@@ -135,9 +139,36 @@ impl frame_system::Config for Runtime {
 	/// fast-upgrade track's `FastUpgrade` origin. `set_code` and
 	/// `authorize_upgrade_without_checks` remain Root-only.
 	type AuthorizeUpgradeOrigin = EitherOfDiverse<EnsureRoot<AccountId>, FastUpgrade>;
+	/// Drives multi-block migrations: `Executive` steps it from `on_initialize` / `on_poll`
+	/// and withholds non-inherent extrinsics while one is ongoing; `set_code` is refused
+	/// until it finishes.
+	type MultiBlockMigrator = MultiBlockMigrations;
 }
 
 impl pallet_custom_origins::Config for Runtime {}
+
+parameter_types! {
+	/// Per-block weight budget for multi-block migration steps. Blocks that run a step
+	/// carry only inherents, so most of the block is available.
+	pub MbmServiceWeight: Weight = Perbill::from_percent(80) * RuntimeBlockWeights::get().max_block;
+}
+
+impl pallet_migrations::Config for Runtime {
+	type RuntimeEvent = RuntimeEvent;
+	/// Multi-block migrations to run on upgrade. Append in release PRs; remove once the
+	/// `Cursor` is `None` again on-chain (`Historic` keeps completed ones from re-running).
+	#[cfg(not(feature = "runtime-benchmarks"))]
+	type Migrations = ();
+	// Benchmarks need mocked migrations to guarantee that they succeed.
+	#[cfg(feature = "runtime-benchmarks")]
+	type Migrations = pallet_migrations::mock_helpers::MockedMigrations;
+	type CursorMaxLen = ConstU32<65_536>;
+	type IdentifierMaxLen = ConstU32<256>;
+	type MigrationStatusHandler = ();
+	type FailedMigrationHandler = frame_support::migrations::FreezeChainOnFailedMigration;
+	type MaxServiceWeight = MbmServiceWeight;
+	type WeightInfo = pallet_migrations::weights::SubstrateWeight<Runtime>;
+}
 
 parameter_types! {
 	pub const MiningUnit: Balance = UNIT;
@@ -556,14 +587,18 @@ pub const MAX_HIGH_SECURITY_EXTRINSIC_LEN: u32 = 10 * 1024;
 /// Unlike the per-call shape rules (Id-only dest, flat batch, arity, the
 /// length cap above), this bounds the fee itself, so a future whitelisted
 /// call with an unforeseen length or weight surface cannot reopen the
-/// fee-drain channel. The costliest legitimate extrinsic today is
-/// `recover_funds` at ~0.098 UNIT (17 statically charged wormhole proof
-/// reservations); a 16-leaf `batch_all` of `schedule_transfer`s is
-/// ~0.021 UNIT. 1 UNIT gives ~10x headroom for re-benchmarking drift and
-/// caps the worst-case drain at `MaxHighSecurityTxsPerWindow` UNIT per
-/// rolling day. Deterministic: `FeeMultiplierUpdate` is a constant one.
-/// Scaled by `FEE_SCALE` in lockstep with the fees it bounds, so the headroom
-/// is scale-invariant.
+/// fee-drain channel. Measured at the current `FEE_SCALE` (see
+/// `high_security_fee_ceiling_admits_worst_case_legitimate_extrinsics`), the
+/// costliest legitimate leaf call is `recover_funds` at ~4.5e9 planck (65
+/// statically charged wormhole leaf reservations: 17 credits plus the
+/// supply-bounded split surplus, mostly refunded post-dispatch), then `cancel`
+/// at ~3.3e9 (49 reservations); the ceiling of 1e11 gives them 22x+ headroom.
+/// A full 16-leaf `batch_all` of `recover_funds` is ~6.2e10 and of `cancel`
+/// ~4.2e10: admitted, with 1.6x and 2.4x headroom. The ceiling caps the
+/// worst-case drain at `MaxHighSecurityTxsPerWindow` × this per rolling day.
+/// Deterministic: `FeeMultiplierUpdate` is a constant one. Scaled by
+/// `FEE_SCALE` in lockstep with the fees it bounds, so the headroom is
+/// scale-invariant.
 pub const MAX_HIGH_SECURITY_INCLUSION_FEE: Balance = scale_fee(UNIT);
 
 impl pallet_reversible_transfers::Config for Runtime {
@@ -601,7 +636,6 @@ parameter_types! {
 	/// (`SCALE_DOWN_FACTOR`): a sub-quantum transfer would be committed as a
 	/// zero-value leaf, stranding funds paid to keyless beneficiaries.
 	pub const VestingPayoutQuantum: Balance = pallet_wormhole::SCALE_DOWN_FACTOR;
-	pub const VestingMinClaimInterval: u64 = MILLIS_PER_DAY;
 }
 
 /// The quantum above is anchored to the wormhole pallet's constant, but the value that
@@ -613,14 +647,17 @@ const _: () = assert!(
 	"vesting payout quantum must match the ZK tree's leaf amount scale factor"
 );
 
-/// A ZK leaf commits `amount / AMOUNT_SCALE_DOWN_FACTOR` as a `u32`, saturating at
-/// `u32::MAX`. A payout past that ceiling would move real funds while committing a
-/// clamped leaf, leaving the excess unexitable for a keyless beneficiary. Nothing in
-/// the runtime bounds a single vesting payout below the ceiling — total issuance does:
-/// no payout can exceed the maximum supply.
+/// A ZK leaf commits its amount as a `u32` and is capped at
+/// `pallet_zk_tree::tree::LEAF_AMOUNT_CAP`; the wormhole records a larger credit as
+/// several leaves, at most `MAX_LEAVES_PER_CREDIT`. Nothing in the runtime bounds a
+/// single credit below the cap — total issuance does: no credit can exceed the maximum
+/// supply, so the supply must fit the leaf bound or a large credit would be clamped
+/// into chunks above the cap, each committing a saturated (partly unexitable) amount.
 const _: () = assert!(
-	MAX_SUPPLY < (u32::MAX as Balance) * pallet_zk_tree::tree::AMOUNT_SCALE_DOWN_FACTOR,
-	"a single payout could exceed the ZK leaf's u32 amount ceiling"
+	MAX_SUPPLY <=
+		(pallet_zk_tree::tree::MAX_LEAVES_PER_CREDIT as Balance) *
+			pallet_zk_tree::tree::LEAF_AMOUNT_CAP,
+	"a single credit could exceed the ZK tree's leaves-per-credit bound"
 );
 
 /// The configured treasury account as an `Option` — unlike
@@ -668,7 +705,6 @@ impl pallet_vesting::Config for Runtime {
 	// extension skips pot-touching events to avoid double-recording signed paths.
 	type ProofRecorder = Wormhole;
 	type PayoutQuantum = VestingPayoutQuantum;
-	type MinClaimInterval = VestingMinClaimInterval;
 	type WeightInfo = pallet_vesting::weights::SubstrateWeight<Runtime>;
 }
 

@@ -10,7 +10,6 @@ async-trait.workspace = true
 codec = { workspace = true, default-features = false }
 futures = { features = ["thread-pool"], workspace = true }
 futures-timer = { workspace = true }
-hex = { workspace = true }
 log = { workspace = true, default-features = false }
 parking_lot = { workspace = true, default-features = true }
 primitive-types = { workspace = true, default-features = false }
@@ -28,6 +27,10 @@ sp-inherents = { workspace = true, default-features = true }
 sp-runtime = { workspace = true, default-features = false }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+sc-client-db = { features = ["test-helpers"], workspace = true }
+tempfile = { workspace = true }
 
 [features]
 default = ["std"]

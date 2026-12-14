@@ -18,6 +18,8 @@
 //! Helper for handling (i.e. answering) state requests from a remote peer via the
 //! `crate::request_responses::RequestResponsesBehaviour`.
 
+use crate::request_limits::SeenRequest as SeenRequestsValue;
+
 use crate::{
 	schema::v1::{KeyValueStateEntry, StateEntry, StateRequest, StateResponse},
 	LOG_TARGET,
@@ -36,22 +38,21 @@ use sc_network::{
 	request_responses::{IncomingRequest, OutgoingResponse},
 	NetworkBackend, MAX_RESPONSE_SIZE,
 };
-use sp_runtime::traits::Block as BlockT;
+use sp_runtime::traits::{Block as BlockT, Hash as HashT, HashingFor};
 
 use std::{
 	hash::{Hash, Hasher},
 	sync::Arc,
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024; // Actual reponse may be bigger.
-const MAX_NUMBER_OF_SAME_REQUESTS_PER_PEER: usize = 2;
 
 mod rep {
 	use sc_network::ReputationChange as Rep;
 
 	/// Reputation change when a peer sent us the same request multiple times.
-	pub const SAME_REQUEST: Rep = Rep::new(i32::MIN, "Same state request multiple times");
+	pub const SAME_REQUEST: Rep = Rep::new(-(1 << 12), "Same state request multiple times");
 }
 
 /// Generates a `RequestResponseProtocolConfig` for the state request protocol, refusing incoming
@@ -91,12 +92,22 @@ fn generate_legacy_protocol_name(protocol_id: &ProtocolId) -> String {
 	format!("/{}/state/2", protocol_id.as_ref())
 }
 
-/// The key of [`BlockRequestHandler::seen_requests`].
-#[derive(Eq, PartialEq, Clone)]
+/// The key of [`StateRequestHandler::seen_requests`].
+///
+/// The request's start keys are stored as a hash: they may be as large as the request
+/// itself, and the map keeps an entry per peer and request, so keeping them verbatim
+/// would let peers pin `capacity * max_request_size` bytes in the map.
+#[derive(Debug, Eq, PartialEq, Clone)]
 struct SeenRequestsKey<B: BlockT> {
 	peer: PeerId,
 	block: B::Hash,
-	start: Vec<Vec<u8>>,
+	start: B::Hash,
+}
+
+impl<B: BlockT> SeenRequestsKey<B> {
+	fn new(peer: PeerId, block: B::Hash, start: &[Vec<u8>]) -> Self {
+		Self { peer, block, start: HashingFor::<B>::hash_of(&start) }
+	}
 }
 
 #[allow(clippy::derived_hash_with_manual_eq)]
@@ -106,14 +117,6 @@ impl<B: BlockT> Hash for SeenRequestsKey<B> {
 		self.block.hash(state);
 		self.start.hash(state);
 	}
-}
-
-/// The value of [`StateRequestHandler::seen_requests`].
-enum SeenRequestsValue {
-	/// First time we have seen the request.
-	First,
-	/// We have fulfilled the request `n` times.
-	Fulfilled(usize),
 }
 
 /// Handler for incoming block requests from a remote peer.
@@ -165,6 +168,13 @@ where
 		while let Some(request) = self.request_receiver.next().await {
 			let IncomingRequest { peer, payload, pending_response } = request;
 
+			// The network gave up on the request while it was queued: nobody is
+			// listening for the response, so do not spend the work on it.
+			if pending_response.is_canceled() {
+				debug!(target: LOG_TARGET, "Skipping expired state request from {}.", peer);
+				continue;
+			}
+
 			match self.handle_request(payload, pending_response, &peer) {
 				Ok(()) => debug!(target: LOG_TARGET, "Handled block request from {}.", peer),
 				Err(e) => debug!(
@@ -184,19 +194,15 @@ where
 		let request = StateRequest::decode(&payload[..])?;
 		let block: B::Hash = Decode::decode(&mut request.block.as_ref())?;
 
-		let key = SeenRequestsKey { peer: *peer, block, start: request.start.clone() };
+		let key = SeenRequestsKey::<B>::new(*peer, block, &request.start);
 
 		let mut reputation_changes = Vec::new();
 
 		match self.seen_requests.get(&key) {
-			Some(SeenRequestsValue::First) => {},
-			Some(SeenRequestsValue::Fulfilled(ref mut requests)) => {
-				*requests = requests.saturating_add(1);
-
-				if *requests > MAX_NUMBER_OF_SAME_REQUESTS_PER_PEER {
+			Some(value) =>
+				if value.exceeds_limit(Instant::now()) {
 					reputation_changes.push(rep::SAME_REQUEST);
-				}
-			},
+				},
 			None => {
 				self.seen_requests.insert(key.clone(), SeenRequestsValue::First);
 			},
@@ -258,9 +264,7 @@ where
 			if let Some(value) = self.seen_requests.get(&key) {
 				// If this is the first time we have processed this request, we need to change
 				// it to `Fulfilled`.
-				if let SeenRequestsValue::First = value {
-					*value = SeenRequestsValue::Fulfilled(1);
-				}
+				value.note_fulfilled(Instant::now());
 			}
 
 			let mut data = Vec::with_capacity(response.encoded_len());
@@ -292,4 +296,32 @@ enum HandleRequestError {
 
 	#[error("Failed to send response.")]
 	SendResponse,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use sp_core::H256;
+	use sp_runtime::testing::{Block as RawBlock, MockCallU64, TestXt};
+
+	type Block = RawBlock<TestXt<MockCallU64, ()>>;
+
+	#[test]
+	fn seen_requests_key_distinguishes_start_keys_without_storing_them() {
+		let peer = PeerId::random();
+		let block = H256::repeat_byte(1);
+		let start = vec![vec![1u8; 512 * 1024], vec![2u8; 512 * 1024]];
+
+		let key = SeenRequestsKey::<Block>::new(peer, block, &start);
+		assert_eq!(key, SeenRequestsKey::<Block>::new(peer, block, &start.clone()));
+		assert_ne!(key, SeenRequestsKey::<Block>::new(peer, block, &start[..1]));
+		assert_ne!(key, SeenRequestsKey::<Block>::new(peer, block, &[]));
+		assert_ne!(key, SeenRequestsKey::<Block>::new(PeerId::random(), block, &start));
+
+		// The key holds a hash of the start keys, not the keys themselves.
+		assert_eq!(
+			std::mem::size_of::<SeenRequestsKey<Block>>(),
+			std::mem::size_of::<PeerId>() + 2 * std::mem::size_of::<H256>()
+		);
+	}
 }

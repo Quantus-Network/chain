@@ -63,6 +63,7 @@ futures_ringbuf = { workspace = true }
 hex-literal = { workspace = true }
 quickcheck = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
 
 [features]
