@@ -120,12 +120,13 @@ fn generate_key(
 			fs::create_dir_all(network_path.as_path())?;
 
 			let key_path = network_path.join(NODE_KEY_DILITHIUM_FILE);
-			if key_path.exists() {
-				eprintln!("Skip generation, a key already exists in {:?}", key_path);
-				return Err(Error::KeyAlreadyExistsInPath(key_path));
-			} else {
-				eprintln!("Generating key in {:?}", key_path);
-				write_secret_file(&key_path, &file_data)?
+			match create_secret_file(&key_path, &file_data) {
+				Ok(()) => eprintln!("Generating key in {:?}", key_path),
+				Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+					eprintln!("Skip generation, a key already exists in {:?}", key_path);
+					return Err(Error::KeyAlreadyExistsInPath(key_path));
+				},
+				Err(e) => return Err(e.into()),
 			}
 		},
 		(None, None, false) => io::stdout().lock().write_all(&file_data)?,
@@ -167,6 +168,22 @@ fn write_secret_file(path: &Path, data: &[u8]) -> io::Result<()> {
 	}
 }
 
+/// Writes `data` to a new file at `path`, created with mode `0o600`.
+///
+/// Fails with [`io::ErrorKind::AlreadyExists`] if anything is at `path`. The check and the
+/// creation are a single operation, and a symlink at `path` is reported as existing instead of
+/// being followed.
+fn create_secret_file(path: &Path, data: &[u8]) -> io::Result<()> {
+	let mut options = fs::OpenOptions::new();
+	options.write(true).create_new(true);
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::OpenOptionsExt;
+		options.mode(0o600);
+	}
+	options.open(path)?.write_all(data)
+}
+
 #[cfg(test)]
 pub mod tests {
 	use crate::DEFAULT_NETWORK_CONFIG_PATH;
@@ -206,7 +223,10 @@ pub mod tests {
 		let bytes = array_bytes::hex2bytes(&buf).unwrap();
 		assert_eq!(bytes.len(), 32, "Expected 32-byte seed, got {} bytes", bytes.len());
 
-		assert!(generate.run("test_id", &String::from("test")).is_err());
+		assert!(matches!(
+			generate.run("test_id", &String::from("test")),
+			Err(Error::KeyAlreadyExistsInPath(_))
+		));
 		let new_buf = fs::read_to_string(key_path).unwrap();
 		assert_eq!(
 			array_bytes::hex2bytes(&new_buf).unwrap(),
@@ -264,5 +284,25 @@ pub mod tests {
 			.join(DEFAULT_NETWORK_CONFIG_PATH)
 			.join(NODE_KEY_DILITHIUM_FILE);
 		assert_eq!(mode(&key_path), 0o600);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn base_path_does_not_write_through_a_symlink() {
+		let base_dir = Builder::new().prefix("keyfile").tempdir().unwrap();
+		let network_dir = base_dir.path().join("chains/test_id/").join(DEFAULT_NETWORK_CONFIG_PATH);
+		fs::create_dir_all(&network_dir).unwrap();
+		let key_path = network_dir.join(NODE_KEY_DILITHIUM_FILE);
+		let target = base_dir.path().join("target");
+		std::os::unix::fs::symlink(&target, &key_path).unwrap();
+
+		let base_path = base_dir.path().display().to_string();
+		let generate =
+			GenerateNodeKeyCmd::parse_from(&["generate-node-key", "--base-path", &base_path]);
+		assert!(matches!(
+			generate.run("test_id", &String::from("test")),
+			Err(Error::KeyAlreadyExistsInPath(path)) if path == key_path
+		));
+		assert!(!target.exists());
 	}
 }
