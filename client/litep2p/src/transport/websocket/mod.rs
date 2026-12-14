@@ -36,7 +36,10 @@ use crate::{
 	DialError, PeerId,
 };
 
-use futures::{future::BoxFuture, stream::AbortHandle, Stream, StreamExt, TryFutureExt};
+use futures::{
+	future::{AbortHandle, Abortable, BoxFuture},
+	Stream, StreamExt, TryFutureExt,
+};
 use hickory_resolver::TokioResolver;
 use multiaddr::{Multiaddr, Protocol};
 use socket2::{Domain, Socket, Type};
@@ -104,6 +107,9 @@ pub(crate) struct WebSocketTransport {
 	/// Pending inbound connections.
 	pending_inbound_connections: HashMap<ConnectionId, PendingInboundConnection>,
 
+	/// Abort handles for inbound connections still negotiating in `Self::pending_connections`.
+	inbound_negotiations: HashMap<ConnectionId, AbortHandle>,
+
 	/// Pending connections.
 	pending_connections:
 		FuturesStream<BoxFuture<'static, Result<NegotiatedConnection, (ConnectionId, DialError)>>>,
@@ -134,7 +140,7 @@ impl WebSocketTransport {
 		connection: TcpStream,
 		address: SocketAddr,
 	) {
-		let keypair = self.context.keypair.clone();
+		let authentic_keypair = self.context.authentic_keypair.clone();
 		let yamux_config = self.config.yamux_config.clone();
 		let connection_open_timeout = self.config.connection_open_timeout;
 		let max_read_ahead_factor = self.config.noise_read_ahead_frame_count;
@@ -145,26 +151,29 @@ impl WebSocketTransport {
 			.with(Protocol::Tcp(address.port()))
 			.with(Protocol::Ws(std::borrow::Cow::Borrowed("/")));
 
+		let (abort_handle, abort_registration) = AbortHandle::new_pair();
+		self.inbound_negotiations.insert(connection_id, abort_handle);
 		self.pending_connections.push(Box::pin(async move {
-			match tokio::time::timeout(connection_open_timeout, async move {
+			let negotiation = tokio::time::timeout(
+				connection_open_timeout,
 				WebSocketConnection::accept_connection(
 					connection,
 					connection_id,
-					keypair,
+					authentic_keypair,
 					address,
 					yamux_config,
 					max_read_ahead_factor,
 					max_write_buffer_size,
 					substream_open_timeout,
-				)
-				.await
-				.map_err(|error| (connection_id, error.into()))
-			})
-			.await
-			{
-				Err(_) => Err((connection_id, DialError::Timeout)),
-				Ok(Err(error)) => Err(error),
-				Ok(Ok(result)) => Ok(result),
+				),
+			);
+			match Abortable::new(negotiation, abort_registration).await {
+				Err(_aborted) => Err((
+					connection_id,
+					NegotiationError::IoError(std::io::ErrorKind::ConnectionAborted).into(),
+				)),
+				Ok(Err(_elapsed)) => Err((connection_id, DialError::Timeout)),
+				Ok(Ok(result)) => result.map_err(|error| (connection_id, error.into())),
 			}
 		}));
 	}
@@ -274,10 +283,15 @@ impl WebSocketTransport {
 
 			Ok((
 				address,
-				tokio_tungstenite::client_async_tls(url, stream)
-					.await
-					.map_err(NegotiationError::WebSocket)?
-					.0,
+				tokio_tungstenite::client_async_tls_with_config(
+					url,
+					stream,
+					Some(stream::websocket_config()),
+					None,
+				)
+				.await
+				.map_err(NegotiationError::WebSocket)?
+				.0,
 			))
 		};
 
@@ -323,6 +337,7 @@ impl TransportBuilder for WebSocketTransport {
 				pending_open: HashMap::new(),
 				pending_dials: HashMap::new(),
 				pending_inbound_connections: HashMap::new(),
+				inbound_negotiations: HashMap::new(),
 				pending_connections: FuturesStream::new(),
 				pending_raw_connections: FuturesStream::new(),
 				cancel_futures: HashMap::new(),
@@ -336,7 +351,7 @@ impl TransportBuilder for WebSocketTransport {
 impl Transport for WebSocketTransport {
 	fn dial(&mut self, connection_id: ConnectionId, address: Multiaddr) -> crate::Result<()> {
 		let yamux_config = self.config.yamux_config.clone();
-		let keypair = self.context.keypair.clone();
+		let authentic_keypair = self.context.authentic_keypair.clone();
 		let (ws_address, peer) = Self::multiaddr_into_url(address.clone())?;
 		let connection_open_timeout = self.config.connection_open_timeout;
 		let max_read_ahead_factor = self.config.noise_read_ahead_frame_count;
@@ -363,7 +378,7 @@ impl Transport for WebSocketTransport {
 
 			WebSocketConnection::open_connection(
 				connection_id,
-				keypair,
+				authentic_keypair,
 				stream,
 				address,
 				peer,
@@ -483,7 +498,7 @@ impl Transport for WebSocketTransport {
 		let num_addresses = addresses.len();
 
 		let yamux_config = self.config.yamux_config.clone();
-		let keypair = self.context.keypair.clone();
+		let authentic_keypair = self.context.authentic_keypair.clone();
 		let connection_open_timeout = self.config.connection_open_timeout;
 		let max_read_ahead_factor = self.config.noise_read_ahead_frame_count;
 		let max_write_buffer_size = self.config.noise_write_buffer_size;
@@ -495,7 +510,7 @@ impl Transport for WebSocketTransport {
 
 		let futures = futures::stream::iter(addresses.into_iter().map(move |address| {
 			let yamux_config = yamux_config.clone();
-			let keypair = keypair.clone();
+			let authentic_keypair = authentic_keypair.clone();
 			let dial_addresses = dial_addresses.clone();
 			let resolver = resolver.clone();
 
@@ -516,7 +531,7 @@ impl Transport for WebSocketTransport {
 
 				WebSocketConnection::open_connection(
 					connection_id,
-					keypair,
+					authentic_keypair,
 					stream,
 					address,
 					peer,
@@ -612,6 +627,12 @@ impl Transport for WebSocketTransport {
 		// Cancel the future if it exists.
 		// State clean-up happens inside the `poll_next`.
 		if let Some(handle) = self.cancel_futures.get(&connection_id) {
+			handle.abort();
+		}
+	}
+
+	fn abort_pending_inbound(&mut self, connection_id: ConnectionId) {
+		if let Some(handle) = self.inbound_negotiations.get(&connection_id) {
 			handle.abort();
 		}
 	}
@@ -723,6 +744,7 @@ impl Stream for WebSocketTransport {
 					let peer = connection.peer();
 					let endpoint = connection.endpoint();
 					self.pending_dials.remove(&connection.connection_id());
+					self.inbound_negotiations.remove(&connection.connection_id());
 					self.pending_open.insert(connection.connection_id(), connection);
 
 					return Poll::Ready(Some(TransportEvent::ConnectionEstablished {
@@ -731,6 +753,7 @@ impl Stream for WebSocketTransport {
 					}));
 				},
 				Err((connection_id, error)) => {
+					self.inbound_negotiations.remove(&connection_id);
 					if let Some(address) = self.pending_dials.remove(&connection_id) {
 						return Poll::Ready(Some(TransportEvent::DialFailure {
 							connection_id,

@@ -106,6 +106,8 @@ impl Transport for DummyTransport {
 
 	/// Cancel opening connections.
 	fn cancel(&mut self, _: ConnectionId) {}
+
+	fn abort_pending_inbound(&mut self, _: ConnectionId) {}
 }
 
 #[cfg(test)]
