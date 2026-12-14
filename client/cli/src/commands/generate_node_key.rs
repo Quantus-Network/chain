@@ -143,18 +143,19 @@ fn generate_key(
 	Ok(())
 }
 
-/// Writes `data` to `path`. A file created here is owner-only; an existing file keeps its mode.
+/// Writes `data` to `path`, replacing a file that already exists. A regular file ends up with
+/// mode `0o600`.
 ///
-/// `mode` applies only when the file is created. A umask can clear bits from that mode, so
-/// `0o600` stays owner-only. Replacing the contents of a file that already exists does not
-/// change the mode the operator set.
+/// `mode` applies only when the file is created, so an existing file is set to `0o600` before
+/// its contents are replaced.
 fn write_secret_file(path: &Path, data: &[u8]) -> io::Result<()> {
 	#[cfg(unix)]
 	{
-		use std::os::unix::fs::OpenOptionsExt;
+		use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 		let mut file = fs::OpenOptions::new().write(true).create(true).mode(0o600).open(path)?;
-		// A non-regular target, such as a pipe, is written as a stream.
+		// A non-regular target, such as a pipe, is written as a stream and keeps its mode.
 		if file.metadata()?.is_file() {
+			file.set_permissions(fs::Permissions::from_mode(0o600))?;
 			file.set_len(0)?;
 		}
 		file.write_all(data)
@@ -244,7 +245,7 @@ pub mod tests {
 			&existing_file.display().to_string(),
 		]);
 		generate.run("test", &String::from("test")).unwrap();
-		assert_eq!(mode(&existing_file), 0o644);
+		assert_eq!(mode(&existing_file), 0o600);
 		assert_eq!(fs::read(&existing_file).unwrap().len(), 64);
 	}
 
