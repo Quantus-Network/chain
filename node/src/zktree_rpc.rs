@@ -10,7 +10,10 @@ use quantus_runtime::opaque::Block;
 use sc_client_api::{CallExecutor, ExecutorProvider};
 use sc_rpc_spec_v2::{
 	archive::{error::Error as ArchiveRpcError, MethodResult},
-	runtime_call_policy::{is_public_runtime_call_allowed, is_trusted_caller},
+	runtime_call_policy::{
+		is_public_runtime_call_allowed, is_public_runtime_call_input_allowed, is_trusted_caller,
+		MAX_PUBLIC_FEE_QUERY_INPUT_LEN,
+	},
 };
 use serde::{Deserialize, Serialize};
 use sp_api::ProvideRuntimeApi;
@@ -197,7 +200,9 @@ pub const ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL: &str = "ZkTreeApi_get_merkle_pro
 ///   sc-rpc-spec-v2's `archive_v1_call`), so `check_if_safe` cannot close this; the check has to
 ///   happen here, before the executor loads state.
 /// * Other cheap read-only APIs on the shared [`is_public_runtime_call_allowed`] allowlist run at
-///   the caller's chosen block.
+///   the caller's chosen block. Fee queries that decode a caller-supplied extrinsic or call are
+///   refused above [`MAX_PUBLIC_FEE_QUERY_INPUT_LEN`] (error 9010), the payment RPC's pre-decode
+///   cap: the JSON-RPC request-body limit alone admits inputs larger than any block can include.
 /// * Every other runtime API is rejected, which closes the unauthenticated griefing/DoS vector:
 ///   heavy unmetered APIs such as `GenesisBuilder_build_state` and `BlockBuilder_apply_extrinsic`
 ///   are no longer reachable by the public.
@@ -209,6 +214,7 @@ pub const ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL: &str = "ZkTreeApi_get_merkle_pro
 fn resolve_runtime_call_block<C>(
 	client: &C,
 	method: &str,
+	input_len: usize,
 	at_block: Option<H256>,
 	is_trusted: bool,
 ) -> Result<H256, jsonrpsee::types::error::ErrorObject<'static>>
@@ -224,6 +230,16 @@ where
 	}
 
 	if is_public_runtime_call_allowed(method) {
+		if !is_public_runtime_call_input_allowed(method, input_len) {
+			return Err(jsonrpsee::types::error::ErrorObject::owned(
+				9010,
+				format!(
+					"input length ({input_len}) of runtime API `{method}` exceeds the maximum \
+					 allowed for untrusted callers ({MAX_PUBLIC_FEE_QUERY_INPUT_LEN})"
+				),
+				None::<()>,
+			));
+		}
 		return Ok(at_block.unwrap_or_else(|| client.info().best_hash));
 	}
 
@@ -345,7 +361,13 @@ where
 		bytes: Bytes,
 		hash: Option<H256>,
 	) -> RpcResult<Bytes> {
-		let at = resolve_runtime_call_block(&*self.client, &name, hash, is_trusted_caller(ext))?;
+		let at = resolve_runtime_call_block(
+			&*self.client,
+			&name,
+			bytes.len(),
+			hash,
+			is_trusted_caller(ext),
+		)?;
 		self.client
 			.executor()
 			.call(at, &name, bytes.as_ref(), CallContext::Offchain)
@@ -420,6 +442,7 @@ where
 		let at = resolve_runtime_call_block(
 			&*self.client,
 			&function,
+			call_parameters.len(),
 			Some(hash),
 			is_trusted_caller(ext),
 		)?;
@@ -453,6 +476,15 @@ mod tests {
 	fn hash_for(number: u32) -> H256 {
 		H256::from_low_u64_be(u64::from(number) + 1)
 	}
+
+	/// Allowlisted fee queries whose input is a caller-supplied extrinsic or
+	/// `RuntimeCall`.
+	const EXTRINSIC_FEE_QUERIES: [&str; 4] = [
+		"TransactionPaymentApi_query_info",
+		"TransactionPaymentApi_query_fee_details",
+		"TransactionPaymentCallApi_query_call_info",
+		"TransactionPaymentCallApi_query_call_fee_details",
+	];
 
 	/// Minimal chain view: a best block, the known (hash -> number) blocks the
 	/// backend has imported (canonical *and* side-fork), and the canonical
@@ -645,6 +677,7 @@ mod tests {
 		let err = resolve_runtime_call_block(
 			&chain,
 			ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL,
+			0,
 			Some(hash_for(too_old)),
 			false,
 		)
@@ -662,6 +695,7 @@ mod tests {
 		let err = resolve_runtime_call_block(
 			&chain,
 			ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL,
+			0,
 			Some(fork_hash),
 			false,
 		)
@@ -679,6 +713,7 @@ mod tests {
 			resolve_runtime_call_block(
 				&chain,
 				ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL,
+				0,
 				Some(hash_for(recent)),
 				false,
 			)
@@ -686,8 +721,14 @@ mod tests {
 			hash_for(recent)
 		);
 		assert_eq!(
-			resolve_runtime_call_block(&chain, ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL, None, false)
-				.unwrap(),
+			resolve_runtime_call_block(
+				&chain,
+				ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL,
+				0,
+				None,
+				false
+			)
+			.unwrap(),
 			hash_for(best)
 		);
 	}
@@ -709,6 +750,7 @@ mod tests {
 			resolve_runtime_call_block(
 				&chain,
 				ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL,
+				0,
 				Some(hash_for(too_old)),
 				true,
 			)
@@ -719,6 +761,7 @@ mod tests {
 			resolve_runtime_call_block(
 				&chain,
 				ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL,
+				0,
 				Some(fork_hash),
 				true,
 			)
@@ -739,7 +782,8 @@ mod tests {
 
 		for method in sc_rpc_spec_v2::runtime_call_policy::PUBLIC_RUNTIME_CALL_ALLOWLIST {
 			assert_eq!(
-				resolve_runtime_call_block(&chain, method, Some(hash_for(ancient)), false).unwrap(),
+				resolve_runtime_call_block(&chain, method, 0, Some(hash_for(ancient)), false)
+					.unwrap(),
 				hash_for(ancient),
 				"allowlisted method {method} must run at the caller's chosen block"
 			);
@@ -764,7 +808,7 @@ mod tests {
 			"TaggedTransactionQueue_validate_transaction",
 			"OffchainWorkerApi_offchain_worker",
 		] {
-			let err = resolve_runtime_call_block(&chain, method, None, false)
+			let err = resolve_runtime_call_block(&chain, method, 0, None, false)
 				.expect_err("untrusted caller must not reach a non-allowlisted runtime API");
 			assert_eq!(err.code(), 9009, "method {method} must be refused with 9009");
 		}
@@ -779,19 +823,113 @@ mod tests {
 		let chain = MockChain::with_blocks(best, &[best, ancient]);
 
 		assert_eq!(
-			resolve_runtime_call_block(&chain, "GenesisBuilder_build_state", None, true).unwrap(),
+			resolve_runtime_call_block(&chain, "GenesisBuilder_build_state", 0, None, true)
+				.unwrap(),
 			hash_for(best)
 		);
 		assert_eq!(
 			resolve_runtime_call_block(
 				&chain,
 				"BlockBuilder_apply_extrinsic",
+				0,
 				Some(hash_for(ancient)),
 				true,
 			)
 			.unwrap(),
 			hash_for(ancient)
 		);
+	}
+
+	/// The generic runtime-call surfaces must not accept a larger fee-query
+	/// input than the dedicated payment RPC accepts as an encoded extrinsic.
+	#[test]
+	fn fee_query_input_cap_matches_the_payment_rpc_cap() {
+		assert_eq!(
+			MAX_PUBLIC_FEE_QUERY_INPUT_LEN,
+			pallet_transaction_payment_rpc::MAX_ENCODED_EXTRINSIC_LEN
+		);
+	}
+
+	/// Fee queries stay public, but the ones that decode a caller-supplied
+	/// extrinsic or call are held to the payment RPC's pre-decode cap: the
+	/// JSON-RPC request-body limit alone admits inputs no block can include.
+	#[test]
+	fn state_call_caps_extrinsic_fee_query_input_for_untrusted_callers() {
+		let best = 10 * window();
+		let chain = MockChain::with_blocks(best, &[best]);
+
+		for method in EXTRINSIC_FEE_QUERIES {
+			assert_eq!(
+				resolve_runtime_call_block(
+					&chain,
+					method,
+					MAX_PUBLIC_FEE_QUERY_INPUT_LEN,
+					None,
+					false
+				)
+				.unwrap(),
+				hash_for(best),
+				"fee query {method} must stay public up to the cap"
+			);
+
+			let err = resolve_runtime_call_block(
+				&chain,
+				method,
+				MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1,
+				None,
+				false,
+			)
+			.expect_err("untrusted fee query above the payment RPC cap must be refused");
+			assert_eq!(err.code(), 9010, "method {method} must be refused with 9010");
+		}
+	}
+
+	/// The cap is specific to the extrinsic-carrying fee queries; the rest of
+	/// the allowlist (including `query_weight_to_fee` / `query_length_to_fee`,
+	/// which take a fixed-size argument) is not length-gated here.
+	#[test]
+	fn state_call_does_not_cap_other_allowlisted_methods() {
+		let best = 10 * window();
+		let chain = MockChain::with_blocks(best, &[best]);
+
+		for method in sc_rpc_spec_v2::runtime_call_policy::PUBLIC_RUNTIME_CALL_ALLOWLIST
+			.iter()
+			.filter(|method| !EXTRINSIC_FEE_QUERIES.contains(method))
+		{
+			assert_eq!(
+				resolve_runtime_call_block(
+					&chain,
+					method,
+					MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1,
+					None,
+					false
+				)
+				.unwrap(),
+				hash_for(best),
+				"allowlisted method {method} must not be length-capped"
+			);
+		}
+	}
+
+	#[test]
+	fn state_call_does_not_cap_fee_query_input_for_trusted_callers() {
+		let best = 10 * window();
+		let chain = MockChain::with_blocks(best, &[best]);
+
+		for method in EXTRINSIC_FEE_QUERIES {
+			assert_eq!(
+				resolve_runtime_call_block(
+					&chain,
+					method,
+					MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1,
+					None,
+					true
+				)
+				.unwrap(),
+				hash_for(best),
+				"trusted fee query {method} must not be length-capped"
+			);
+		}
 	}
 
 	/// End-to-end tests for the gated `archive_v1_call` replacement: the
@@ -807,7 +945,7 @@ mod tests {
 
 		/// Payload the mock executor returns for any runtime call it is
 		/// allowed to reach; `archive_v1_call` reports it hex-encoded.
-		const EXECUTOR_RESPONSE: &[u8] = &[0x2a];
+		pub(super) const EXECUTOR_RESPONSE: &[u8] = &[0x2a];
 
 		pub(super) struct MockExecutor;
 
@@ -891,12 +1029,24 @@ mod tests {
 			at: H256,
 			function: &str,
 		) -> Result<MethodResult, MethodsError> {
-			let mut module = GatedArchiveCall::new(Arc::new(chain)).into_rpc();
-			module.extensions_mut().insert(deny_unsafe);
-			module.call("archive_v1_call", jsonrpsee::rpc_params![at, function, "0x"]).await
+			archive_call_with_parameters(chain, deny_unsafe, at, function, "0x").await
 		}
 
-		fn expect_rpc_error(err: MethodsError) -> jsonrpsee::types::ErrorObjectOwned {
+		async fn archive_call_with_parameters(
+			chain: MockChain,
+			deny_unsafe: DenyUnsafe,
+			at: H256,
+			function: &str,
+			call_parameters: &str,
+		) -> Result<MethodResult, MethodsError> {
+			let mut module = GatedArchiveCall::new(Arc::new(chain)).into_rpc();
+			module.extensions_mut().insert(deny_unsafe);
+			module
+				.call("archive_v1_call", jsonrpsee::rpc_params![at, function, call_parameters])
+				.await
+		}
+
+		pub(super) fn expect_rpc_error(err: MethodsError) -> jsonrpsee::types::ErrorObjectOwned {
 			match err {
 				MethodsError::JsonRpc(err) => err,
 				other => panic!("expected a JSON-RPC error object, got: {other:?}"),
@@ -1014,6 +1164,119 @@ mod tests {
 				.expect_err("malformed hex parameters must be rejected");
 			// Upstream `archive_v1_call` invalid-parameter error code.
 			assert_eq!(expect_rpc_error(err).code(), 3001);
+		}
+
+		/// The cap is measured on the decoded call parameters, not on their
+		/// hex encoding: a fee query of exactly the cap still runs.
+		#[tokio::test]
+		async fn caps_fee_query_input_for_untrusted_callers() {
+			let best = 10 * window();
+			let at_cap = sc_rpc_spec_v2::hex_string(&vec![0u8; MAX_PUBLIC_FEE_QUERY_INPUT_LEN]);
+			let oversized =
+				sc_rpc_spec_v2::hex_string(&vec![0u8; MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1]);
+
+			let result = archive_call_with_parameters(
+				MockChain::with_blocks(best, &[best]),
+				DenyUnsafe::Yes,
+				hash_for(best),
+				"TransactionPaymentApi_query_info",
+				&at_cap,
+			)
+			.await
+			.expect("fee queries stay public up to the payment RPC cap");
+			assert_eq!(result, MethodResult::ok("0x2a"));
+
+			let err = archive_call_with_parameters(
+				MockChain::with_blocks(best, &[best]),
+				DenyUnsafe::Yes,
+				hash_for(best),
+				"TransactionPaymentApi_query_info",
+				&oversized,
+			)
+			.await
+			.expect_err("untrusted archive_v1_call must not run an oversized fee query");
+			assert_eq!(expect_rpc_error(err).code(), 9010);
+		}
+
+		#[tokio::test]
+		async fn oversized_fee_queries_stay_available_to_trusted_callers() {
+			let best = 10 * window();
+			let oversized =
+				sc_rpc_spec_v2::hex_string(&vec![0u8; MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1]);
+
+			let result = archive_call_with_parameters(
+				MockChain::with_blocks(best, &[best]),
+				DenyUnsafe::No,
+				hash_for(best),
+				"TransactionPaymentApi_query_info",
+				&oversized,
+			)
+			.await
+			.expect("trusted callers keep the unrestricted path");
+			assert_eq!(result, MethodResult::ok("0x2a"));
+		}
+	}
+
+	/// End-to-end tests for the gated `state_call` / `state_callAt`
+	/// replacement, which shares the gate and the mock executor above.
+	mod state_call {
+		use super::{
+			archive_call::{expect_rpc_error, EXECUTOR_RESPONSE},
+			*,
+		};
+		use jsonrpsee::MethodsError;
+
+		async fn state_call(
+			chain: MockChain,
+			deny_unsafe: DenyUnsafe,
+			name: &str,
+			input_len: usize,
+		) -> Result<Bytes, MethodsError> {
+			let mut module = GatedStateCall::new(Arc::new(chain)).into_rpc();
+			module.extensions_mut().insert(deny_unsafe);
+			module
+				.call("state_call", jsonrpsee::rpc_params![name, Bytes::from(vec![0u8; input_len])])
+				.await
+		}
+
+		#[tokio::test]
+		async fn caps_fee_query_input_for_untrusted_callers() {
+			let best = 10 * window();
+
+			let result = state_call(
+				MockChain::with_blocks(best, &[best]),
+				DenyUnsafe::Yes,
+				"TransactionPaymentCallApi_query_call_info",
+				MAX_PUBLIC_FEE_QUERY_INPUT_LEN,
+			)
+			.await
+			.expect("fee queries stay public up to the payment RPC cap");
+			assert_eq!(result, Bytes::from(EXECUTOR_RESPONSE.to_vec()));
+
+			let err = state_call(
+				MockChain::with_blocks(best, &[best]),
+				DenyUnsafe::Yes,
+				"TransactionPaymentCallApi_query_call_info",
+				MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1,
+			)
+			.await
+			.expect_err("untrusted state_call must not run an oversized fee query");
+			assert_eq!(expect_rpc_error(err).code(), 9010);
+		}
+
+		#[tokio::test]
+		async fn oversized_fee_queries_stay_available_to_trusted_callers() {
+			let best = 10 * window();
+
+			let result = state_call(
+				MockChain::with_blocks(best, &[best]),
+				DenyUnsafe::No,
+				"TransactionPaymentCallApi_query_call_info",
+				MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1,
+			)
+			.await
+			.expect("trusted callers keep the unrestricted path");
+			assert_eq!(result, Bytes::from(EXECUTOR_RESPONSE.to_vec()));
 		}
 	}
 }

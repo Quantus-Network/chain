@@ -21,6 +21,7 @@ use crate::{
 	chain_head::{api::ChainHeadApiClient, event::MethodResponse, test_utils::ChainHeadMockClient},
 	common::events::{StorageQuery, StorageQueryType, StorageResultType},
 	hex_string,
+	runtime_call_policy::MAX_PUBLIC_FEE_QUERY_INPUT_LEN,
 };
 use assert_matches::assert_matches;
 use codec::{Decode, Encode};
@@ -698,6 +699,46 @@ async fn call_runtime_denied_for_untrusted_callers() {
 			get_next_event::<FollowEvent<String>>(&mut block_sub).await,
 			FollowEvent::OperationError(error) if error.operation_id == operation_id && error.error.contains("Execution failed")
 	);
+}
+
+#[tokio::test]
+async fn call_runtime_fee_query_input_capped_for_untrusted_callers() {
+	let (_client, mut api, _block_sub, sub_id, block) = setup_api().await;
+	let block_hash = format!("{:?}", block.header.hash());
+	let oversized = hex_string(&vec![0u8; MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1]);
+
+	// Untrusted (public) connection: a fee query above the payment RPC's
+	// pre-decode cap is refused synchronously, before the executor is spawned.
+	api.extensions_mut().insert(DenyUnsafe::Yes);
+	for method in [
+		"TransactionPaymentApi_query_info",
+		"TransactionPaymentApi_query_fee_details",
+		"TransactionPaymentCallApi_query_call_info",
+		"TransactionPaymentCallApi_query_call_fee_details",
+	] {
+		let err = api
+			.call::<_, serde_json::Value>(
+				"chainHead_v1_call",
+				[&sub_id, &block_hash, method, &oversized],
+			)
+			.await
+			.unwrap_err();
+		assert_matches!(err,
+			Error::JsonRpc(ref err) if err.code() == super::error::json_rpc_spec::INVALID_PARAM_ERROR && err.message().contains("exceeds the maximum allowed")
+		);
+	}
+
+	// A trusted connection keeps the unrestricted path: the same call passes
+	// the gate and is handed to the executor.
+	api.extensions_mut().insert(DenyUnsafe::No);
+	let response: MethodResponse = api
+		.call(
+			"chainHead_v1_call",
+			[&sub_id, &block_hash, "TransactionPaymentApi_query_info", &oversized],
+		)
+		.await
+		.unwrap();
+	assert_matches!(response, MethodResponse::Started(_));
 }
 
 #[tokio::test]

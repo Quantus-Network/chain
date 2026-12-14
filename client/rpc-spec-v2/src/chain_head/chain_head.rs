@@ -33,7 +33,9 @@ use crate::{
 	},
 	common::{events::StorageQuery, storage::QueryResult},
 	hex_string,
-	runtime_call_policy::is_runtime_call_allowed,
+	runtime_call_policy::{
+		is_runtime_call_allowed, is_runtime_call_input_allowed, MAX_PUBLIC_FEE_QUERY_INPUT_LEN,
+	},
 	SubscriptionTaskExecutor,
 };
 use codec::Encode;
@@ -518,6 +520,17 @@ where
 			return ResponsePayload::error(ChainHeadRpcError::InvalidRuntimeCall(format!(
 				"runtime API `{function}` is not available to untrusted callers; \
 				 use a trusted connection (local, or --rpc-methods unsafe)"
+			)));
+		}
+
+		// Allowlisted fee queries decode a caller-supplied extrinsic or call;
+		// hold them to the payment RPC's pre-decode cap rather than the larger
+		// JSON-RPC request-body limit.
+		if !is_runtime_call_input_allowed(ext, &function, call_parameters.len()) {
+			return ResponsePayload::error(ChainHeadRpcError::InvalidParam(format!(
+				"input length ({}) of runtime API `{function}` exceeds the maximum allowed \
+				 for untrusted callers ({MAX_PUBLIC_FEE_QUERY_INPUT_LEN})",
+				call_parameters.len()
 			)));
 		}
 

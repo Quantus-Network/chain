@@ -62,10 +62,40 @@ pub const PUBLIC_RUNTIME_CALL_ALLOWLIST: &[&str] = &[
 	"TransactionPaymentCallApi_query_length_to_fee",
 ];
 
+/// Maximum input length an untrusted (public) caller may pass to a fee query
+/// that decodes a caller-supplied extrinsic or `RuntimeCall`.
+///
+/// Same value as `MAX_ENCODED_EXTRINSIC_LEN` in `pallet-transaction-payment-rpc`
+/// (5 MiB, this chain's maximum block length), which `payment_queryInfo` /
+/// `payment_queryFeeDetails` enforce before SCALE decode. The JSON-RPC
+/// request-body limit is larger (15 MB by default), so without this cap the
+/// generic runtime-call surfaces would decode and weigh an extrinsic that no
+/// block can include. The cap covers the whole input: the encoded extrinsic or
+/// call plus its `len: u32` argument.
+pub const MAX_PUBLIC_FEE_QUERY_INPUT_LEN: usize = 5 * 1024 * 1024;
+
+/// Allowlisted fee queries whose input carries a caller-supplied extrinsic or
+/// `RuntimeCall`, capped at [`MAX_PUBLIC_FEE_QUERY_INPUT_LEN`] for untrusted
+/// callers. `query_weight_to_fee` / `query_length_to_fee` take a fixed-size
+/// argument and are not capped.
+const PUBLIC_FEE_QUERIES_WITH_INPUT_CAP: &[&str] = &[
+	"TransactionPaymentApi_query_info",
+	"TransactionPaymentApi_query_fee_details",
+	"TransactionPaymentCallApi_query_call_info",
+	"TransactionPaymentCallApi_query_call_fee_details",
+];
+
 /// Whether an untrusted (public) caller may invoke `method` as an offchain
 /// runtime call. See [`PUBLIC_RUNTIME_CALL_ALLOWLIST`].
 pub fn is_public_runtime_call_allowed(method: &str) -> bool {
 	PUBLIC_RUNTIME_CALL_ALLOWLIST.contains(&method)
+}
+
+/// Whether an untrusted (public) caller may pass `input_len` bytes of call data
+/// to `method`. See [`MAX_PUBLIC_FEE_QUERY_INPUT_LEN`].
+pub fn is_public_runtime_call_input_allowed(method: &str, input_len: usize) -> bool {
+	input_len <= MAX_PUBLIC_FEE_QUERY_INPUT_LEN ||
+		!PUBLIC_FEE_QUERIES_WITH_INPUT_CAP.contains(&method)
 }
 
 /// Whether the connection behind `ext` is trusted, following the per-connection
@@ -84,6 +114,13 @@ pub fn is_runtime_call_allowed(ext: &Extensions, method: &str) -> bool {
 	is_trusted_caller(ext) || is_public_runtime_call_allowed(method)
 }
 
+/// Whether the caller behind `ext` may pass `input_len` bytes of call data to
+/// `method`: trusted callers are not capped, untrusted callers are held to
+/// [`is_public_runtime_call_input_allowed`].
+pub fn is_runtime_call_input_allowed(ext: &Extensions, method: &str, input_len: usize) -> bool {
+	is_trusted_caller(ext) || is_public_runtime_call_input_allowed(method, input_len)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -95,6 +132,13 @@ mod tests {
 		"BlockBuilder_check_inherents",
 		"TaggedTransactionQueue_validate_transaction",
 		"OffchainWorkerApi_offchain_worker",
+	];
+
+	const EXTRINSIC_FEE_QUERIES: &[&str] = &[
+		"TransactionPaymentApi_query_info",
+		"TransactionPaymentApi_query_fee_details",
+		"TransactionPaymentCallApi_query_call_info",
+		"TransactionPaymentCallApi_query_call_fee_details",
 	];
 
 	fn ext_with(deny_unsafe: Option<DenyUnsafe>) -> Extensions {
@@ -143,6 +187,54 @@ mod tests {
 		let ext = ext_with(Some(DenyUnsafe::No));
 		for method in HEAVY_METHODS.iter().chain(PUBLIC_RUNTIME_CALL_ALLOWLIST) {
 			assert!(is_runtime_call_allowed(&ext, method), "{method} should be allowed");
+		}
+	}
+
+	#[test]
+	fn extrinsic_fee_queries_stay_public_up_to_the_input_cap() {
+		for method in EXTRINSIC_FEE_QUERIES {
+			assert!(is_public_runtime_call_allowed(method), "{method} should be allowed");
+			assert!(is_public_runtime_call_input_allowed(method, 0));
+			assert!(is_public_runtime_call_input_allowed(method, MAX_PUBLIC_FEE_QUERY_INPUT_LEN));
+			assert!(
+				!is_public_runtime_call_input_allowed(method, MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1),
+				"{method} should be capped"
+			);
+		}
+	}
+
+	#[test]
+	fn only_extrinsic_fee_queries_are_input_capped() {
+		let uncapped = PUBLIC_RUNTIME_CALL_ALLOWLIST
+			.iter()
+			.filter(|m| !EXTRINSIC_FEE_QUERIES.contains(m));
+		for method in uncapped {
+			assert!(
+				is_public_runtime_call_input_allowed(method, MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1),
+				"{method} should not be capped"
+			);
+		}
+	}
+
+	#[test]
+	fn input_cap_applies_to_untrusted_callers_only() {
+		let oversized = MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1;
+		for method in EXTRINSIC_FEE_QUERIES {
+			for ext in [ext_with(Some(DenyUnsafe::Yes)), ext_with(None)] {
+				assert!(is_runtime_call_input_allowed(
+					&ext,
+					method,
+					MAX_PUBLIC_FEE_QUERY_INPUT_LEN
+				));
+				assert!(
+					!is_runtime_call_input_allowed(&ext, method, oversized),
+					"{method} should be capped"
+				);
+			}
+			assert!(
+				is_runtime_call_input_allowed(&ext_with(Some(DenyUnsafe::No)), method, oversized),
+				"{method} should not be capped"
+			);
 		}
 	}
 }
