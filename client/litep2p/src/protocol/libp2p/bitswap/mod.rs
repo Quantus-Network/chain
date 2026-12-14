@@ -21,7 +21,7 @@
 //! [`/ipfs/bitswap/1.2.0`](https://github.com/ipfs/specs/blob/main/BITSWAP.md) implementation.
 
 use crate::{
-	error::{Error, ImmediateDialError},
+	error::{Error, ImmediateDialError, SubstreamError},
 	protocol::{Direction, TransportEvent, TransportService},
 	substream::Substream,
 	types::{
@@ -59,6 +59,12 @@ const LOG_TARGET: &str = "litep2p::ipfs::bitswap";
 
 /// Write timeout for outbound messages.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum number of actions queued for a peer while its outbound substream is being opened.
+///
+/// Further actions are dropped, so that a peer cannot take up memory without limit by sending
+/// requests while it keeps the substream from opening.
+const MAX_PENDING_ACTIONS: usize = 16;
 
 /// Bitswap metadata.
 #[derive(Debug)]
@@ -137,6 +143,9 @@ pub(crate) struct Bitswap {
 	cmd_rx: Receiver<BitswapCommand>,
 
 	/// Pending outbound actions.
+	///
+	/// A peer has an entry only while a dial ([`Self::pending_dials`]) or an outbound substream
+	/// ([`Self::pending_substreams`]) is pending for it.
 	pending_outbound: HashMap<PeerId, Vec<SubstreamAction>>,
 
 	/// Inbound substreams.
@@ -147,6 +156,9 @@ pub(crate) struct Bitswap {
 
 	/// Peers waiting for dial.
 	pending_dials: HashSet<PeerId>,
+
+	/// Outbound substreams that are being opened.
+	pending_substreams: HashMap<SubstreamId, PeerId>,
 }
 
 impl Bitswap {
@@ -160,6 +172,7 @@ impl Bitswap {
 			inbound: StreamMap::new(),
 			outbound: HashMap::new(),
 			pending_dials: HashSet::new(),
+			pending_substreams: HashMap::new(),
 		}
 	}
 
@@ -178,11 +191,7 @@ impl Bitswap {
 	}
 
 	/// Message received from remote peer.
-	async fn on_message_received(
-		&mut self,
-		peer: PeerId,
-		message: bytes::BytesMut,
-	) -> Result<(), Error> {
+	fn on_message_received(&mut self, peer: PeerId, message: bytes::BytesMut) -> Result<(), Error> {
 		tracing::trace!(target: LOG_TARGET, ?peer, "handle inbound message");
 
 		let message = schema::bitswap::Message::decode(message)?;
@@ -207,7 +216,7 @@ impl Bitswap {
 					.collect::<Vec<_>>();
 
 				if !cids.is_empty() {
-					let _ = self.event_tx.send(BitswapEvent::Request { peer, cids }).await;
+					self.emit(peer, BitswapEvent::Request { peer, cids });
 				}
 			}
 		}
@@ -276,11 +285,29 @@ impl Bitswap {
 			}
 
 			if !responses.is_empty() {
-				let _ = self.event_tx.send(BitswapEvent::Response { peer, responses }).await;
+				self.emit(peer, BitswapEvent::Response { peer, responses });
 			}
 		}
 
 		Ok(())
+	}
+
+	/// Hand `event` to the user without waiting for room in the channel.
+	///
+	/// The event loop below is the only thing polling the inbound substreams, and with
+	/// them the partial-frame deadlines that bound the memory a stalled peer can hold.
+	/// Blocking it on a slow user would suspend those deadlines for every peer, so a
+	/// full channel drops the event instead; Bitswap is best effort and the peer can ask
+	/// again.
+	fn emit(&self, peer: PeerId, event: BitswapEvent) {
+		if let Err(error) = self.event_tx.try_send(event) {
+			tracing::debug!(
+				target: LOG_TARGET,
+				?peer,
+				?error,
+				"user is not keeping up with bitswap events, dropping event",
+			);
+		}
 	}
 
 	/// Handle opened outbound substream.
@@ -290,6 +317,8 @@ impl Bitswap {
 		substream_id: SubstreamId,
 		mut substream: Substream,
 	) {
+		self.pending_substreams.remove(&substream_id);
+
 		let Some(actions) = self.pending_outbound.remove(&peer) else {
 			tracing::warn!(target: LOG_TARGET, ?peer, ?substream_id, "pending outbound entry doesn't exist");
 			return;
@@ -329,7 +358,7 @@ impl Bitswap {
 				"open substream after connection established",
 			);
 
-			if let Err(error) = self.service.open_substream(peer) {
+			if let Err(error) = self.open_substream(peer) {
 				tracing::debug!(
 					target: LOG_TARGET,
 					?peer,
@@ -343,11 +372,48 @@ impl Bitswap {
 		}
 	}
 
+	/// Handle connection closed event.
+	fn on_connection_closed(&mut self, peer: PeerId) {
+		self.outbound.remove(&peer);
+		// The transport does not report the substreams that were still opening on the connection.
+		self.pending_substreams.retain(|_, pending_peer| pending_peer != &peer);
+
+		// A dial started after the connection broke reports its own outcome.
+		if !self.pending_dials.contains(&peer) {
+			self.pending_outbound.remove(&peer);
+		}
+	}
+
+	/// Handle dial failure.
+	fn on_dial_failure(&mut self, peer: PeerId) {
+		// Dial failures are reported for dials that other protocols started as well.
+		if self.pending_dials.remove(&peer) {
+			tracing::debug!(target: LOG_TARGET, ?peer, "failed to dial peer");
+			self.pending_outbound.remove(&peer);
+		}
+	}
+
+	/// Handle failure to open an outbound substream.
+	fn on_substream_open_failure(&mut self, substream_id: SubstreamId, error: SubstreamError) {
+		if let Some(peer) = self.pending_substreams.remove(&substream_id) {
+			tracing::debug!(target: LOG_TARGET, ?peer, ?substream_id, ?error, "failed to open substream");
+			self.pending_outbound.remove(&peer);
+		}
+	}
+
+	/// Start opening an outbound substream to `peer`.
+	fn open_substream(&mut self, peer: PeerId) -> Result<(), SubstreamError> {
+		let substream_id = self.service.open_substream(peer)?;
+		self.pending_substreams.insert(substream_id, peer);
+
+		Ok(())
+	}
+
 	/// Open substream or dial a peer.
 	fn open_substream_or_dial(&mut self, peer: PeerId) {
 		tracing::trace!(target: LOG_TARGET, ?peer, "open substream");
 
-		if let Err(error) = self.service.open_substream(peer) {
+		if let Err(error) = self.open_substream(peer) {
 			tracing::trace!(
 				target: LOG_TARGET,
 				?peer,
@@ -363,19 +429,40 @@ impl Bitswap {
 				},
 				Err(ImmediateDialError::AlreadyConnected) => {
 					// By the time we tried to dial peer, it got connected.
-					if let Err(error) = self.service.open_substream(peer) {
+					if let Err(error) = self.open_substream(peer) {
 						tracing::trace!(
 							target: LOG_TARGET,
 							?peer,
 							?error,
 							"failed to open substream for a second time",
 						);
+						self.pending_outbound.remove(&peer);
 					}
 				},
 				Err(error) => {
 					tracing::debug!(target: LOG_TARGET, ?peer, ?error, "failed to dial peer");
+					self.pending_outbound.remove(&peer);
 				},
 			}
+		}
+	}
+
+	/// Queue `action` until an outbound substream to `peer` is open, opening one if needed.
+	fn queue_action(&mut self, peer: PeerId, action: SubstreamAction) {
+		let pending_actions = self.pending_outbound.entry(peer).or_default();
+		// If we inserted the default empty entry above, this means no substream was requested
+		// for a previous action. We will request a substream in this case below.
+		let no_substream_pending = pending_actions.is_empty();
+
+		if pending_actions.len() >= MAX_PENDING_ACTIONS {
+			tracing::debug!(target: LOG_TARGET, ?peer, "too many pending actions, dropping action");
+			return;
+		}
+
+		pending_actions.push(action);
+
+		if no_substream_pending {
+			self.open_substream_or_dial(peer);
 		}
 	}
 
@@ -395,18 +482,7 @@ impl Bitswap {
 			}
 		}
 
-		// Store pending actions for once the substream is opened.
-		let pending_actions = self.pending_outbound.entry(peer).or_default();
-		// If we inserted the default empty entry above, this means no pending substream
-		// was requested by previous calls to `on_bitswap_request`. We will request a substream
-		// in this case below.
-		let no_substream_pending = pending_actions.is_empty();
-
-		pending_actions.push(SubstreamAction::SendRequest(cids));
-
-		if no_substream_pending {
-			self.open_substream_or_dial(peer);
-		}
+		self.queue_action(peer, SubstreamAction::SendRequest(cids));
 	}
 
 	/// Handle bitswap response.
@@ -425,13 +501,23 @@ impl Bitswap {
 			}
 		}
 
-		// Store pending actions for later and open substream if not requested already.
-		let pending_actions = self.pending_outbound.entry(peer).or_default();
-		let no_pending_substream = pending_actions.is_empty();
-		pending_actions.push(SubstreamAction::SendResponse(responses));
+		self.queue_action(peer, SubstreamAction::SendResponse(responses));
+	}
 
-		if no_pending_substream {
-			self.open_substream_or_dial(peer);
+	/// Handle event from the transport.
+	async fn on_transport_event(&mut self, event: TransportEvent) {
+		match event {
+			TransportEvent::ConnectionEstablished { peer, .. } =>
+				self.on_connection_established(peer),
+			TransportEvent::ConnectionClosed { peer } => self.on_connection_closed(peer),
+			TransportEvent::DialFailure { peer, .. } => self.on_dial_failure(peer),
+			TransportEvent::SubstreamOpened { peer, substream, direction, .. } => match direction {
+				Direction::Inbound => self.on_inbound_substream(peer, substream),
+				Direction::Outbound(substream_id) =>
+					self.on_outbound_substream(peer, substream_id, substream).await,
+			},
+			TransportEvent::SubstreamOpenFailure { substream, error } =>
+				self.on_substream_open_failure(substream, error),
 		}
 	}
 
@@ -442,21 +528,8 @@ impl Bitswap {
 		loop {
 			tokio::select! {
 				event = self.service.next() => match event {
-					Some(TransportEvent::ConnectionEstablished { peer, .. }) => {
-						self.on_connection_established(peer);
-					}
-					Some(TransportEvent::SubstreamOpened {
-						peer,
-						substream,
-						direction,
-						..
-					}) => match direction {
-						Direction::Inbound => self.on_inbound_substream(peer, substream),
-						Direction::Outbound(substream_id) =>
-							self.on_outbound_substream(peer, substream_id, substream).await,
-					},
+					Some(event) => self.on_transport_event(event).await,
 					None => return,
-					event => tracing::trace!(target: LOG_TARGET, ?event, "unhandled event"),
 				},
 				command = self.cmd_rx.recv() => match command {
 					Some(BitswapCommand::SendRequest { peer, cids }) => {
@@ -469,7 +542,7 @@ impl Bitswap {
 				},
 				Some((peer, message)) = self.inbound.next(), if !self.inbound.is_empty() => {
 					match message {
-						Ok(message) => if let Err(e) = self.on_message_received(peer, message).await {
+						Ok(message) => if let Err(e) = self.on_message_received(peer, message) {
 							tracing::trace!(
 								target: LOG_TARGET,
 								?peer,
@@ -681,8 +754,22 @@ fn extract_next_batch<'a>(
 #[cfg(test)]
 mod tests {
 	use cid::multihash::Multihash;
+	use multiaddr::{Multiaddr, Protocol};
+	use tokio::sync::mpsc::channel;
 
 	use super::*;
+	use crate::{
+		mock::substream::DummySubstream,
+		protocol::{
+			connection::ConnectionHandle, InnerTransportEvent, ProtocolCommand, SubstreamKeepAlive,
+		},
+		transport::{
+			dummy::DummyTransport,
+			manager::{SupportedTransport, TransportManager, TransportManagerBuilder},
+			Endpoint, KEEP_ALIVE_TIMEOUT,
+		},
+		types::{protocol::ProtocolName, ConnectionId},
+	};
 
 	fn cid(block: &[u8]) -> Cid {
 		let codec = 0x55;
@@ -691,6 +778,220 @@ mod tests {
 			Multihash::wrap(multihash.code(), multihash.digest()).expect("to be valid multihash");
 
 		Cid::new_v1(codec, multihash)
+	}
+
+	fn make_bitswap() -> (Bitswap, TransportManager, Sender<InnerTransportEvent>) {
+		let mut manager = TransportManagerBuilder::new().build();
+		manager.register_transport(SupportedTransport::Tcp, Box::new(DummyTransport::new()));
+
+		let (service, tx) = TransportService::new(
+			PeerId::random(),
+			ProtocolName::from(config::PROTOCOL_NAME),
+			Vec::new(),
+			std::sync::Arc::new(Default::default()),
+			manager.transport_manager_handle(),
+			KEEP_ALIVE_TIMEOUT,
+			SubstreamKeepAlive::Yes,
+		);
+		let (config, _handle) = Config::new();
+
+		(Bitswap::new(service, config), manager, tx)
+	}
+
+	/// Add a peer that [`Bitswap`] is able to dial.
+	fn add_dialable_peer(manager: &mut TransportManager) -> PeerId {
+		let peer = PeerId::random();
+		let address = Multiaddr::empty()
+			.with(Protocol::Ip4(std::net::Ipv4Addr::new(192, 168, 1, 173)))
+			.with(Protocol::Tcp(8888))
+			.with(Protocol::P2p(peer.into()));
+		assert_eq!(manager.add_known_address(peer, std::iter::once(address)), 1);
+
+		peer
+	}
+
+	/// Pass `event` to [`Bitswap`] the way its event loop receives it.
+	async fn deliver(
+		bitswap: &mut Bitswap,
+		tx: &Sender<InnerTransportEvent>,
+		event: InnerTransportEvent,
+	) {
+		tx.send(event).await.unwrap();
+		let event = tokio::time::timeout(Duration::from_secs(10), bitswap.service.next())
+			.await
+			.expect("transport service to forward the event")
+			.unwrap();
+		bitswap.on_transport_event(event).await;
+	}
+
+	async fn connect(
+		bitswap: &mut Bitswap,
+		tx: &Sender<InnerTransportEvent>,
+		peer: PeerId,
+	) -> (ConnectionId, Receiver<ProtocolCommand>) {
+		let (conn_tx, conn_rx) = channel(64);
+		let connection = ConnectionId::new();
+
+		deliver(
+			bitswap,
+			tx,
+			InnerTransportEvent::ConnectionEstablished {
+				peer,
+				connection,
+				endpoint: Endpoint::dialer(Multiaddr::empty(), connection),
+				sender: ConnectionHandle::new(connection, conn_tx),
+			},
+		)
+		.await;
+
+		(connection, conn_rx)
+	}
+
+	/// Take the substream that [`Bitswap`] asked the connection to open.
+	fn requested_substream(conn_rx: &mut Receiver<ProtocolCommand>) -> SubstreamId {
+		match conn_rx.try_recv() {
+			Ok(ProtocolCommand::OpenSubstream { substream_id, .. }) => substream_id,
+			command => panic!("expected a request to open a substream, got {command:?}"),
+		}
+	}
+
+	fn response() -> Vec<ResponseType> {
+		vec![ResponseType::Presence { cid: cid(&[0x01]), presence: BlockPresenceType::DontHave }]
+	}
+
+	#[tokio::test]
+	async fn rejected_dial_drops_actions() {
+		let (mut bitswap, _manager, _tx) = make_bitswap();
+		let peer = PeerId::random();
+
+		bitswap.on_bitswap_response(peer, response()).await;
+
+		assert!(bitswap.pending_dials.is_empty());
+		assert!(bitswap.pending_outbound.is_empty());
+	}
+
+	#[tokio::test]
+	async fn dial_failure_drops_actions() {
+		let (mut bitswap, mut manager, tx) = make_bitswap();
+		let peer = add_dialable_peer(&mut manager);
+
+		bitswap.on_bitswap_response(peer, response()).await;
+		assert!(bitswap.pending_dials.contains(&peer));
+		assert_eq!(bitswap.pending_outbound[&peer].len(), 1);
+
+		deliver(
+			&mut bitswap,
+			&tx,
+			InnerTransportEvent::DialFailure { peer, addresses: Vec::new() },
+		)
+		.await;
+		assert!(bitswap.pending_dials.is_empty());
+		assert!(bitswap.pending_outbound.is_empty());
+
+		// The next action dials again.
+		bitswap.on_bitswap_response(peer, response()).await;
+		assert!(bitswap.pending_dials.contains(&peer));
+		assert_eq!(bitswap.pending_outbound[&peer].len(), 1);
+	}
+
+	#[tokio::test]
+	async fn substream_open_failure_drops_actions() {
+		let (mut bitswap, _manager, tx) = make_bitswap();
+		let peer = PeerId::random();
+		let (_connection, mut conn_rx) = connect(&mut bitswap, &tx, peer).await;
+
+		bitswap.on_bitswap_response(peer, response()).await;
+		let substream = requested_substream(&mut conn_rx);
+		assert_eq!(bitswap.pending_outbound[&peer].len(), 1);
+
+		// The failure of a dial that another protocol started leaves the substream pending.
+		deliver(
+			&mut bitswap,
+			&tx,
+			InnerTransportEvent::DialFailure { peer, addresses: Vec::new() },
+		)
+		.await;
+		assert_eq!(bitswap.pending_outbound[&peer].len(), 1);
+
+		deliver(
+			&mut bitswap,
+			&tx,
+			InnerTransportEvent::SubstreamOpenFailure {
+				substream,
+				error: SubstreamError::ConnectionClosed,
+			},
+		)
+		.await;
+		assert!(bitswap.pending_substreams.is_empty());
+		assert!(bitswap.pending_outbound.is_empty());
+
+		// The next action opens a new substream.
+		bitswap.on_bitswap_response(peer, response()).await;
+		assert_ne!(requested_substream(&mut conn_rx), substream);
+		assert_eq!(bitswap.pending_outbound[&peer].len(), 1);
+	}
+
+	#[tokio::test]
+	async fn connection_closed_drops_peer_state() {
+		let (mut bitswap, _manager, tx) = make_bitswap();
+
+		let opening = PeerId::random();
+		let (opening_connection, mut conn_rx) = connect(&mut bitswap, &tx, opening).await;
+		bitswap.on_bitswap_response(opening, response()).await;
+		requested_substream(&mut conn_rx);
+
+		let open = PeerId::random();
+		let (open_connection, _conn_rx) = connect(&mut bitswap, &tx, open).await;
+		bitswap.outbound.insert(
+			open,
+			Substream::new_mock(open, SubstreamId::new(), Box::new(DummySubstream::new())),
+		);
+
+		for (peer, connection) in [(opening, opening_connection), (open, open_connection)] {
+			deliver(&mut bitswap, &tx, InnerTransportEvent::ConnectionClosed { peer, connection })
+				.await;
+		}
+
+		assert!(bitswap.pending_substreams.is_empty());
+		assert!(bitswap.pending_outbound.is_empty());
+		assert!(bitswap.outbound.is_empty());
+	}
+
+	#[tokio::test]
+	async fn connection_closed_keeps_actions_waiting_for_dial() {
+		let (mut bitswap, mut manager, tx) = make_bitswap();
+		let peer = add_dialable_peer(&mut manager);
+
+		// The connection breaks before `Bitswap` learns that it was closed.
+		let (connection, conn_rx) = connect(&mut bitswap, &tx, peer).await;
+		drop(conn_rx);
+
+		bitswap.on_bitswap_response(peer, response()).await;
+		assert!(bitswap.pending_dials.contains(&peer));
+
+		deliver(&mut bitswap, &tx, InnerTransportEvent::ConnectionClosed { peer, connection })
+			.await;
+		assert_eq!(bitswap.pending_outbound[&peer].len(), 1);
+
+		let (_connection, mut conn_rx) = connect(&mut bitswap, &tx, peer).await;
+		requested_substream(&mut conn_rx);
+		assert!(bitswap.pending_dials.is_empty());
+		assert_eq!(bitswap.pending_outbound[&peer].len(), 1);
+	}
+
+	#[tokio::test]
+	async fn pending_actions_are_bounded() {
+		let (mut bitswap, _manager, tx) = make_bitswap();
+		let peer = PeerId::random();
+		let (_connection, mut conn_rx) = connect(&mut bitswap, &tx, peer).await;
+
+		for _ in 0..MAX_PENDING_ACTIONS + 1 {
+			bitswap.on_bitswap_response(peer, response()).await;
+		}
+
+		assert_eq!(bitswap.pending_outbound[&peer].len(), MAX_PENDING_ACTIONS);
+		requested_substream(&mut conn_rx);
+		assert!(conn_rx.try_recv().is_err());
 	}
 
 	#[test]
@@ -786,5 +1087,50 @@ mod tests {
 		assert_eq!(batch.collect::<Vec<_>>(), chunk2);
 
 		assert!(extract_next_batch(&mut blocks_deque, max_size).is_none());
+	}
+
+	/// A user that does not keep up with the events must not stall the event loop,
+	/// which is the only thing polling the inbound substreams and their
+	/// partial-frame deadlines: events that do not fit in the channel are dropped.
+	#[tokio::test]
+	async fn full_event_channel_drops_events_instead_of_blocking() {
+		let (mut bitswap, _manager, _tx) = make_bitswap();
+		let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(1);
+		bitswap.event_tx = event_tx;
+
+		let peer = PeerId::random();
+		let request = |block: &[u8]| {
+			bytes::BytesMut::from(
+				schema::bitswap::Message {
+					wantlist: Some(schema::bitswap::Wantlist {
+						entries: vec![schema::bitswap::wantlist::Entry {
+							block: cid(block).to_bytes(),
+							priority: 1,
+							cancel: false,
+							want_type: WantType::Block as i32,
+							send_dont_have: false,
+						}],
+						full: false,
+					}),
+					..Default::default()
+				}
+				.encode_to_vec()
+				.as_slice(),
+			)
+		};
+
+		// The first request fills the channel; the second does not fit and would have
+		// blocked the loop until the user read the first one.
+		bitswap.on_message_received(peer, request(&[0x01])).unwrap();
+		bitswap.on_message_received(peer, request(&[0x02])).unwrap();
+
+		match event_rx.try_recv() {
+			Ok(BitswapEvent::Request { peer: from, cids }) => {
+				assert_eq!(from, peer);
+				assert_eq!(cids, vec![(cid(&[0x01]), WantType::Block)]);
+			},
+			event => panic!("unexpected event: {event:?}"),
+		}
+		assert!(event_rx.try_recv().is_err());
 	}
 }

@@ -12,7 +12,7 @@ use futures::StreamExt;
 use quantus_runtime::{self, apis::RuntimeApi, opaque::Block};
 use sc_client_api::Backend;
 use sc_consensus_qpow::MiningHandle;
-use sc_service::{error::Error as ServiceError, Configuration, TaskManager};
+use sc_service::{error::Error as ServiceError, Configuration, DatabaseSource, TaskManager};
 use sc_telemetry::{Telemetry, TelemetryWorker};
 #[cfg(feature = "tx-logging")]
 use sc_transaction_pool_api::InPoolTransaction;
@@ -165,12 +165,7 @@ enum ExternalMiningOutcome {
 async fn handle_external_mining(
 	server: &Arc<MinerServer>,
 	client: &Arc<FullClient>,
-	worker_handle: &MiningHandle<
-		Block,
-		FullClient,
-		Arc<sc_network_sync::SyncingService<Block>>,
-		(),
-	>,
+	worker_handle: &MiningHandle<Block, FullClient, ()>,
 	cancellation_token: &CancellationToken,
 	job_counter: &mut u64,
 	mining_start_time: &mut std::time::Instant,
@@ -280,12 +275,7 @@ async fn handle_external_mining(
 /// With Poseidon2 hashing this takes ~50-100ms, keeping the node responsive.
 async fn handle_local_mining(
 	client: &Arc<FullClient>,
-	worker_handle: &MiningHandle<
-		Block,
-		FullClient,
-		Arc<sc_network_sync::SyncingService<Block>>,
-		(),
-	>,
+	worker_handle: &MiningHandle<Block, FullClient, ()>,
 ) -> Option<Vec<u8>> {
 	// Read the template version BEFORE snapshotting metadata so any concurrent
 	// rebuild between the two reads is caught by the post-search check below.
@@ -328,12 +318,7 @@ async fn handle_local_mining(
 ///
 /// Returns `true` if submission was successful, `false` otherwise.
 async fn submit_mined_block(
-	worker_handle: &MiningHandle<
-		Block,
-		FullClient,
-		Arc<sc_network_sync::SyncingService<Block>>,
-		(),
-	>,
+	worker_handle: &MiningHandle<Block, FullClient, ()>,
 	seal: Vec<u8>,
 	mining_start_time: &mut std::time::Instant,
 	source: &str,
@@ -359,12 +344,7 @@ async fn submit_mined_block(
 /// from being handed stale work. Repeated pauses while already disabled are
 /// no-ops so the 5s retry loop does not log a clear every iteration.
 async fn pause_authoring(
-	worker_handle: &MiningHandle<
-		Block,
-		FullClient,
-		Arc<sc_network_sync::SyncingService<Block>>,
-		(),
-	>,
+	worker_handle: &MiningHandle<Block, FullClient, ()>,
 	miner_server: &Option<Arc<MinerServer>>,
 ) {
 	let was_enabled = worker_handle.is_authoring_enabled();
@@ -385,7 +365,7 @@ async fn pause_authoring(
 /// - Falling back to local mining
 async fn mining_loop(
 	client: Arc<FullClient>,
-	worker_handle: MiningHandle<Block, FullClient, Arc<sc_network_sync::SyncingService<Block>>, ()>,
+	worker_handle: MiningHandle<Block, FullClient, ()>,
 	sync_service: Arc<sc_network_sync::SyncingService<Block>>,
 	miner_server: Option<Arc<MinerServer>>,
 	cancellation_token: CancellationToken,
@@ -629,7 +609,6 @@ fn spawn_authority_tasks(
 		Box::new(pow_block_import),
 		client.clone(),
 		proposer,
-		sync_service.clone(),
 		rewards_preimage,
 		inherent_data_providers,
 		tx_stream_for_worker,
@@ -802,7 +781,6 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
 
 	let import_queue = sc_consensus_qpow::import_queue::<Block, FullClient>(
 		Box::new(pow_block_import.clone()),
-		None,
 		Arc::clone(&client),
 		&task_manager.spawn_essential_handle(),
 		config.prometheus_registry(),
@@ -818,6 +796,25 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
 		transaction_pool,
 		other: (pow_block_import, telemetry),
 	})
+}
+
+/// The runtime's `DbWeight` is priced for ParityDb; a RocksDB node imports DB-heavy
+/// blocks slower than their weight claims. Called after the database has been opened, so
+/// for `Auto` a RocksDB manifest at `rocksdb_path` means RocksDB is what was opened.
+fn warn_if_rocksdb(database: &DatabaseSource) {
+	let path = match database {
+		DatabaseSource::RocksDb { path, .. } => path,
+		DatabaseSource::Auto { rocksdb_path, .. } if rocksdb_path.join("CURRENT").is_file() =>
+			rocksdb_path,
+		_ => return,
+	};
+	log::warn!(
+		"Running on RocksDB at {}. This chain's weights assume ParityDb, which is several \
+		 times faster for state access; block import will be slower than priced. Migrate \
+		 with `export-blocks`, then `import-blocks --database paritydb --state-pruning \
+		 archive-canonical` into a fresh base path (see README, \"Database Backend\").",
+		path.display()
+	);
 }
 
 /// Builds a new service for a full client.
@@ -847,6 +844,8 @@ pub fn new_full<
 		other: (pow_block_import, mut telemetry),
 	} = new_partial(&config)?;
 
+	warn_if_rocksdb(&config.database);
+
 	let tx_stream_for_worker = transaction_pool.clone().import_notification_stream();
 	#[cfg(feature = "tx-logging")]
 	let tx_stream_for_logger = transaction_pool.clone().import_notification_stream();
@@ -871,7 +870,6 @@ pub fn new_full<
 			spawn_handle: task_manager.spawn_handle(),
 			import_queue,
 			block_announce_validator_builder: None,
-			warp_sync_config: None,
 			block_relay: None,
 			metrics,
 		})?;

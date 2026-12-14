@@ -25,6 +25,7 @@ frame-try-runtime = { optional = true, workspace = true }
 lazy_static.workspace = true
 log.workspace = true
 pallet-balances.workspace = true
+pallet-migrations.workspace = true
 pallet-mining-rewards.workspace = true
 pallet-multisig.workspace = true
 pallet-preimage.workspace = true
@@ -70,8 +71,10 @@ substrate-wasm-builder = { optional = true, workspace = true, default-features =
 
 [dev-dependencies]
 env_logger.workspace = true
+hex = { workspace = true, features = ["std"] }
 qp-dilithium-crypto.workspace = true
 qp-poseidon-core.workspace = true
+qp-wormhole-verifier = { workspace = true, features = ["std"] }
 sp-io.workspace = true
 
 [features]
@@ -88,6 +91,7 @@ std = [
 	"frame-try-runtime?/std",
 	"log/std",
 	"pallet-balances/std",
+	"pallet-migrations/std",
 	"pallet-mining-rewards/std",
 	"pallet-multisig/std",
 	"pallet-preimage/std",
@@ -134,6 +138,7 @@ runtime-benchmarks = [
 	"frame-system-benchmarking/runtime-benchmarks",
 	"frame-system/runtime-benchmarks",
 	"pallet-balances/runtime-benchmarks",
+	"pallet-migrations/runtime-benchmarks",
 	"pallet-mining-rewards/runtime-benchmarks",
 	"pallet-multisig/runtime-benchmarks",
 	"pallet-preimage/runtime-benchmarks",
@@ -157,6 +162,7 @@ try-runtime = [
 	"frame-system/try-runtime",
 	"frame-try-runtime/try-runtime",
 	"pallet-balances/try-runtime",
+	"pallet-migrations/try-runtime",
 	"pallet-mining-rewards/try-runtime",
 	"pallet-multisig/try-runtime",
 	"pallet-qpow/try-runtime",

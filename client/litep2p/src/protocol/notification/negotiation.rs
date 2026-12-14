@@ -98,6 +98,9 @@ pub(crate) struct HandshakeService {
 	/// Handshake.
 	handshake: Arc<RwLock<Vec<u8>>>,
 
+	/// Maximum handshake size accepted from the remote peer.
+	max_handshake_size: Option<usize>,
+
 	/// Pending outbound substreams.
 	/// Substreams:
 	substreams: HashMap<(PeerId, Direction), (Substream, Delay, HandshakeState)>,
@@ -108,28 +111,34 @@ pub(crate) struct HandshakeService {
 
 impl HandshakeService {
 	/// Create new [`HandshakeService`].
-	pub fn new(handshake: Arc<RwLock<Vec<u8>>>) -> Self {
-		Self { handshake, ready: VecDeque::new(), substreams: HashMap::new() }
+	pub fn new(handshake: Arc<RwLock<Vec<u8>>>, max_handshake_size: Option<usize>) -> Self {
+		Self { handshake, max_handshake_size, ready: VecDeque::new(), substreams: HashMap::new() }
 	}
 
 	/// Remove outbound substream from [`HandshakeService`].
 	pub fn remove_outbound(&mut self, peer: &PeerId) -> Option<Substream> {
-		self.substreams
-			.remove(&(*peer, Direction::Outbound))
-			.map(|(substream, _, _)| substream)
+		self.take(*peer, Direction::Outbound)
 	}
 
 	/// Remove inbound substream from [`HandshakeService`].
 	pub fn remove_inbound(&mut self, peer: &PeerId) -> Option<Substream> {
-		self.substreams
-			.remove(&(*peer, Direction::Inbound))
-			.map(|(substream, _, _)| substream)
+		self.take(*peer, Direction::Inbound)
+	}
+
+	/// Remove a substream, lifting the handshake read limit so notifications may use
+	/// the protocol's full size.
+	fn take(&mut self, peer: PeerId, direction: Direction) -> Option<Substream> {
+		self.substreams.remove(&(peer, direction)).map(|(mut substream, _, _)| {
+			substream.clear_read_limit();
+			substream
+		})
 	}
 
 	/// Negotiate outbound handshake.
-	pub fn negotiate_outbound(&mut self, peer: PeerId, substream: Substream) {
+	pub fn negotiate_outbound(&mut self, peer: PeerId, mut substream: Substream) {
 		tracing::trace!(target: LOG_TARGET, ?peer, "negotiate outbound");
 
+		substream.limit_reads_to(self.max_handshake_size);
 		self.substreams.insert(
 			(peer, Direction::Outbound),
 			(substream, Delay::new(NEGOTIATION_TIMEOUT), HandshakeState::SendHandshake),
@@ -137,9 +146,10 @@ impl HandshakeService {
 	}
 
 	/// Read handshake from remote peer.
-	pub fn read_handshake(&mut self, peer: PeerId, substream: Substream) {
+	pub fn read_handshake(&mut self, peer: PeerId, mut substream: Substream) {
 		tracing::trace!(target: LOG_TARGET, ?peer, "read handshake");
 
+		substream.limit_reads_to(self.max_handshake_size);
 		self.substreams.insert(
 			(peer, Direction::Inbound),
 			(substream, Delay::new(NEGOTIATION_TIMEOUT), HandshakeState::ReadHandshake),
@@ -167,7 +177,7 @@ impl HandshakeService {
 	/// by `NotificationProtocol` if either one of the substreams failed to negotiate.
 	fn pop_event(&mut self) -> Option<(PeerId, HandshakeEvent)> {
 		while let Some((peer, direction, handshake)) = self.ready.pop_front() {
-			if let Some((substream, _, _)) = self.substreams.remove(&(peer, direction)) {
+			if let Some(substream) = self.take(peer, direction) {
 				return Some((
 					peer,
 					HandshakeEvent::Negotiated { peer, handshake, substream, direction },
@@ -280,8 +290,7 @@ impl Stream for HandshakeService {
 		}
 
 		if let Some((peer, direction, handshake)) = inner.ready.pop_front() {
-			let (substream, _, _) =
-				inner.substreams.remove(&(peer, direction)).expect("peer to exist");
+			let substream = inner.take(peer, direction).expect("peer to exist");
 
 			return Poll::Ready(Some((
 				peer,
@@ -297,14 +306,98 @@ impl Stream for HandshakeService {
 mod tests {
 	use super::*;
 	use crate::{
+		codec::ProtocolCodec,
 		mock::substream::{DummySubstream, MockSubstream},
 		types::SubstreamId,
 	};
 	use futures::StreamExt;
+	use tokio::io::AsyncWriteExt;
+
+	/// Inbound substream over an in-memory duplex whose codec allows 1 KiB frames.
+	fn framed_substream() -> (Substream, tokio::io::DuplexStream) {
+		let (server, client) = tokio::io::duplex(4096);
+		let substream = Substream::new_io(
+			PeerId::random(),
+			SubstreamId::from(0usize),
+			server,
+			ProtocolCodec::UnsignedVarint(Some(1024)),
+		);
+
+		(substream, client)
+	}
+
+	#[tokio::test]
+	async fn handshake_above_the_limit_is_rejected_from_its_length_prefix() {
+		let mut service = HandshakeService::new(Arc::new(RwLock::new(vec![1, 2, 3, 4])), Some(8));
+		let (substream, mut client) = framed_substream();
+		let peer = PeerId::random();
+		service.read_handshake(peer, substream);
+
+		// A 9-byte handshake fits the codec but not the handshake limit; the prefix alone is
+		// enough to reject it, without waiting for the body or for `NEGOTIATION_TIMEOUT`.
+		client.write_all(&[9u8]).await.unwrap();
+
+		let event = tokio::time::timeout(Duration::from_secs(1), service.next())
+			.await
+			.expect("rejection from the length prefix, not the negotiation timeout");
+		match event {
+			Some((
+				event_peer,
+				HandshakeEvent::NegotiationError {
+					peer: error_peer,
+					direction: Direction::Inbound,
+				},
+			)) => {
+				assert_eq!(event_peer, peer);
+				assert_eq!(error_peer, peer);
+			},
+			event => panic!("invalid event received: {event:?}"),
+		}
+	}
+
+	#[tokio::test]
+	async fn handshake_limit_is_lifted_once_negotiated() {
+		let mut service = HandshakeService::new(Arc::new(RwLock::new(vec![1, 2, 3, 4])), Some(8));
+		let (substream, mut client) = framed_substream();
+		let peer = PeerId::random();
+		service.read_handshake(peer, substream);
+
+		client.write_all(&[8u8]).await.unwrap();
+		client.write_all(&[7u8; 8]).await.unwrap();
+
+		let mut substream = match service.next().await {
+			Some((
+				event_peer,
+				HandshakeEvent::Negotiated {
+					handshake,
+					substream,
+					direction: Direction::Inbound,
+					..
+				},
+			)) => {
+				assert_eq!(event_peer, peer);
+				assert_eq!(handshake, vec![7u8; 8]);
+				substream
+			},
+			event => panic!("invalid event received: {event:?}"),
+		};
+		assert!(service.is_empty());
+
+		// Notifications may use the codec's full size once the handshake is done.
+		let mut prefix = unsigned_varint::encode::usize_buffer();
+		client
+			.write_all(unsigned_varint::encode::usize(1024, &mut prefix))
+			.await
+			.unwrap();
+		client.write_all(&[9u8; 1024]).await.unwrap();
+
+		let notification = substream.next().await.unwrap().unwrap();
+		assert_eq!(notification.as_ref(), &[9u8; 1024][..]);
+	}
 
 	#[tokio::test]
 	async fn substream_error_when_sending_handshake() {
-		let mut service = HandshakeService::new(Arc::new(RwLock::new(vec![1, 2, 3, 4])));
+		let mut service = HandshakeService::new(Arc::new(RwLock::new(vec![1, 2, 3, 4])), None);
 
 		futures::future::poll_fn(|cx| match service.poll_next_unpin(cx) {
 			Poll::Pending => Poll::Ready(()),
@@ -338,7 +431,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn substream_error_when_flushing_substream() {
-		let mut service = HandshakeService::new(Arc::new(RwLock::new(vec![1, 2, 3, 4])));
+		let mut service = HandshakeService::new(Arc::new(RwLock::new(vec![1, 2, 3, 4])), None);
 
 		futures::future::poll_fn(|cx| match service.poll_next_unpin(cx) {
 			Poll::Pending => Poll::Ready(()),
@@ -375,7 +468,7 @@ mod tests {
 	// negotiate
 	#[tokio::test]
 	async fn pop_event_but_substream_doesnt_exist() {
-		let mut service = HandshakeService::new(Arc::new(RwLock::new(vec![1, 2, 3, 4])));
+		let mut service = HandshakeService::new(Arc::new(RwLock::new(vec![1, 2, 3, 4])), None);
 		let peer = PeerId::random();
 
 		// inbound substream has finished

@@ -264,6 +264,10 @@ pub mod pallet {
 	#[pallet::config]
 	pub trait Config: frame_system::Config {
 		/// Native balance type for transfer proofs.
+		///
+		/// Leaf amounts, exit outputs, and fee shares are computed in `u128` planck
+		/// (see [`crate::SCALE_DOWN_FACTOR`]), so the balance must convert losslessly
+		/// both ways.
 		type NativeBalance: Parameter
 			+ Member
 			+ Default
@@ -273,7 +277,9 @@ pub mod pallet {
 			+ sp_runtime::traits::CheckedAdd
 			+ sp_runtime::traits::CheckedSub
 			+ sp_runtime::traits::Zero
-			+ sp_runtime::traits::Saturating;
+			+ sp_runtime::traits::Saturating
+			+ From<u128>
+			+ Into<u128>;
 
 		/// Currency type used for native token transfers and minting.
 		type Currency: Mutate<<Self as frame_system::Config>::AccountId, Balance = Self::NativeBalance>
@@ -352,6 +358,22 @@ pub mod pallet {
 	#[pallet::getter(fn used_nullifiers)]
 	pub(super) type UsedNullifiers<T: Config> =
 		StorageMap<_, Blake2_128Concat, [u8; 32], bool, ValueQuery>;
+
+	/// `blake2_256` of the proof bytes that `ValidateUnsigned::pre_dispatch` fully
+	/// ZK-verified for the extrinsic currently being applied.
+	///
+	/// `pre_dispatch` writes it after a successful verify; the settlement dispatchable
+	/// consumes it in the same `apply_extrinsic` and refuses to settle without a
+	/// matching marker ([`Error::ProofNotVerified`]). That makes "no settlement
+	/// without verification" a property of the pallet rather than of which dispatch
+	/// paths happen to exist in the runtime.
+	///
+	/// A marker can outlive its extrinsic only if the dispatch failed after
+	/// `pre_dispatch` succeeded (the transactional rollback restores it). It then
+	/// names a proof that did pass verification and is overwritten by the next
+	/// `pre_dispatch`, so it cannot authorize anything a verified proof could not.
+	#[pallet::storage]
+	pub(super) type VerifiedProofHash<T: Config> = StorageValue<_, [u8; 32], OptionQuery>;
 
 	/// Transfer count per recipient - used to generate unique leaf indices in the ZK trie.
 	///
@@ -444,6 +466,10 @@ pub mod pallet {
 		/// silently ignore). Every proof has exactly one accepted byte encoding.
 		NonCanonicalProofEncoding,
 		ProofVerificationFailed,
+		/// The settlement call ran without `ValidateUnsigned::pre_dispatch` having
+		/// ZK-verified these exact proof bytes in the same extrinsic (see
+		/// `VerifiedProofHash`). Only a bare unsigned extrinsic takes that path.
+		ProofNotVerified,
 		InvalidProofPublicInputs,
 		/// The volume fee rate in the proof doesn't match the configured rate
 		InvalidVolumeFeeRate,
@@ -484,13 +510,15 @@ pub mod pallet {
 					continue;
 				}
 				let to: T::WormholeAccountId = who.into();
-				// Record transfer proof and emit event
-				Self::record_transfer(T::AssetId::default(), &minting_account, &to, amount);
-				recorded = recorded.saturating_add(1);
+				// Record transfer proof and emit event(s); an endowment above the leaf
+				// cap (e.g. the vesting pot) is recorded as several leaves.
+				let leaves =
+					Self::record_transfer(T::AssetId::default(), &minting_account, &to, amount);
+				recorded = recorded.saturating_add(u64::from(leaves));
 			}
 
 			// Weight: 1 read per iterated account + N * (2 reads + 2 writes + 1 event)
-			// per recorded proof
+			// per recorded leaf
 			T::DbWeight::get().reads_writes(
 				accounts_seen.saturating_add(recorded.saturating_mul(2)),
 				recorded.saturating_mul(2),
@@ -521,6 +549,14 @@ pub mod pallet {
 	/// parsed proof, its exit bundle and each segment's validity flag.
 	pub(crate) type PreValidatedProof =
 		(&'static crate::WormholeVerifier, ProofWithPublicInputs<F, C, D>, ExitBundle, Vec<bool>);
+
+	/// A proof that passed the structural (storage-light) pre-validation only: the
+	/// verifier it was parsed against, the deserialized proof, and its exit bundle.
+	/// Distinct from [`PreValidatedProof`] in that the stateful segment-validity pass
+	/// (per-nullifier `UsedNullifiers` reads) has not been run — callers add the bundle
+	/// checks they need (see `validate_unsigned` and `pre_validate_private_batch_proof`).
+	pub(crate) type StructurallyValidatedProof =
+		(&'static crate::WormholeVerifier, ProofWithPublicInputs<F, C, D>, ExitBundle);
 
 	pub struct ExitBundle {
 		pub asset_id: u32,
@@ -582,7 +618,15 @@ pub mod pallet {
 
 	#[pallet::call]
 	impl<T: Config> Pallet<T> {
-		/// Verify a private-batch wormhole proof and process all exits in the batch.
+		/// Settle a private-batch wormhole proof: process all exits in the batch.
+		///
+		/// This body does NOT run the ZK verifier. The verifier runs in
+		/// `ValidateUnsigned::pre_dispatch`, which the executive invokes only for a bare
+		/// unsigned extrinsic and which leaves a `VerifiedProofHash` marker for exactly
+		/// these bytes. The body consumes that marker and fails with
+		/// [`Error::ProofNotVerified`] if it is absent, so no other dispatch path
+		/// (a `dispatch_as`-style wrapper, a scheduled call, a hook) can settle a proof
+		/// that was never verified — even if such a path could supply a `None` origin.
 		///
 		/// Returns `DispatchResultWithPostInfo` to allow weight correction on early failures.
 		/// If validation fails before ZK verification, we return minimal weight.
@@ -594,12 +638,12 @@ pub mod pallet {
 			proof_bytes: Vec<u8>,
 		) -> DispatchResultWithPostInfo {
 			ensure_none(origin)?;
+			Self::consume_verified_marker(&proof_bytes)?;
 
-			// The ZK verification is the block-inclusion gate in `ValidateUnsigned::pre_dispatch`,
-			// which always runs before this dispatch for a bare (unsigned) extrinsic and rejects
-			// any proof that fails to verify. This body therefore only re-runs the cheap
-			// pre-validation to recover the bundle before processing — re-verifying here would
-			// double the ZK-verify cost while the declared weight only accounts for one verify.
+			// `pre_dispatch` already verified the proof (see the marker above), so this body
+			// only re-runs the cheap pre-validation to recover the bundle before processing —
+			// re-verifying here would double the ZK-verify cost while the declared weight only
+			// accounts for one verify.
 			let (_, _, bundle, _) = match Self::pre_validate_private_batch_proof(&proof_bytes) {
 				Ok(result) => result,
 				Err(e) => {
@@ -617,7 +661,11 @@ pub mod pallet {
 			Self::settle_exit_bundle(bundle, ExitSettlementKind::Private)
 		}
 
-		/// Verify a public-batch wormhole proof and process all valid exit segments.
+		/// Settle a public-batch wormhole proof: process all valid exit segments.
+		///
+		/// Like [`Self::verify_private_batch`], this body does NOT run the ZK verifier; it
+		/// consumes the `VerifiedProofHash` marker `ValidateUnsigned::pre_dispatch` left
+		/// for these bytes and fails with [`Error::ProofNotVerified`] without it.
 		///
 		/// Invalid segments (already-spent nullifiers) are denied individually; dummy-padded
 		/// segments (all-zero nullifiers) are skipped silently. A portion of the burn bucket
@@ -631,9 +679,10 @@ pub mod pallet {
 			proof_bytes: Vec<u8>,
 		) -> DispatchResultWithPostInfo {
 			ensure_none(origin)?;
+			Self::consume_verified_marker(&proof_bytes)?;
 
-			// ZK verification is the block-inclusion gate in `pre_dispatch` (see
-			// `verify_private_batch`); this body only re-runs the cheap pre-validation.
+			// `pre_dispatch` already verified the proof (see `verify_private_batch`); this
+			// body only re-runs the cheap pre-validation.
 			let (_, _, bundle, _) = match Self::pre_validate_public_batch_proof(&proof_bytes) {
 				Ok(result) => result,
 				Err(e) => {
@@ -661,6 +710,25 @@ pub mod pallet {
 	}
 
 	impl<T: Config> Pallet<T> {
+		/// Consume the [`VerifiedProofHash`] marker `pre_dispatch` left for exactly
+		/// `proof_bytes`, or refuse to settle.
+		///
+		/// On refusal the dispatch's transactional layer rolls the `take` back, so a
+		/// marker for some other proof is left untouched. Charges only the read.
+		fn consume_verified_marker(proof_bytes: &[u8]) -> Result<(), DispatchErrorWithPostInfo> {
+			let expected = sp_io::hashing::blake2_256(proof_bytes);
+			if VerifiedProofHash::<T>::take() == Some(expected) {
+				return Ok(());
+			}
+			Err(DispatchErrorWithPostInfo {
+				post_info: PostDispatchInfo {
+					actual_weight: Some(T::DbWeight::get().reads(1)),
+					pays_fee: Pays::No,
+				},
+				error: Error::<T>::ProofNotVerified.into(),
+			})
+		}
+
 		/// A dummy-padded segment: the public-batch circuit zeroes all nullifiers (and
 		/// exit slots) for all-dummy inner private batches.
 		fn segment_is_inert(segment: &ExitSegment) -> bool {
@@ -724,6 +792,29 @@ pub mod pallet {
 			Ok(validity)
 		}
 
+		/// Whether any slot of `segment` would mint. Mirrors the mint-loop skip
+		/// condition exactly: a slot mints only if the amount is nonzero AND the exit
+		/// account is nonzero (the circuit zeroes deduplicated exit accounts).
+		fn segment_has_mintable_slot(segment: &ExitSegment) -> bool {
+			segment.account_data.iter().any(|account| {
+				account.summed_output_amount > 0 && account.exit_account.as_ref() != [0u8; 32]
+			})
+		}
+
+		/// Stateless half of [`Self::ensure_any_segment_valid`]: reject a bundle no
+		/// segment of which could mint even if every nullifier were fresh (all-dummy
+		/// padding, or real segments whose slots all exit zero). Reads no storage, so
+		/// pool admission can run it without the per-nullifier pass.
+		fn ensure_any_segment_mintable(bundle: &ExitBundle) -> Result<(), Error<T>> {
+			ensure!(
+				bundle.segments.iter().any(|segment| {
+					!Self::segment_is_inert(segment) && Self::segment_has_mintable_slot(segment)
+				}),
+				Error::<T>::NoValidSegments
+			);
+			Ok(())
+		}
+
 		/// Reject a bundle that cannot settle any value: all-dummy padding, a replay
 		/// of real segments, or valid segments that all exit zero.
 		fn ensure_any_segment_valid(
@@ -731,17 +822,11 @@ pub mod pallet {
 			validity: &[bool],
 		) -> Result<(), Error<T>> {
 			if validity.iter().any(|v| *v) {
-				// Mirrors the mint-loop skip condition exactly: a slot mints only if
-				// the amount is nonzero AND the exit account is nonzero (the circuit
-				// zeroes deduplicated exit accounts).
-				let mintable =
-					bundle.segments.iter().zip(validity.iter()).any(|(segment, valid)| {
-						*valid &&
-							segment.account_data.iter().any(|account| {
-								account.summed_output_amount > 0 &&
-									account.exit_account.as_ref() != [0u8; 32]
-							})
-					});
+				let mintable = bundle
+					.segments
+					.iter()
+					.zip(validity.iter())
+					.any(|(segment, valid)| *valid && Self::segment_has_mintable_slot(segment));
 				if mintable {
 					return Ok(());
 				}
@@ -780,7 +865,7 @@ pub mod pallet {
 			// Get the minting account for recording transfer proofs
 			let mint_account = T::MintingAccount::get();
 			// Every credit in this settlement (exits, aggregator rebate, miner fee)
-			// queues its leaf here; one tree append at the end.
+			// queues its leaves here; one tree append at the end.
 			let mut batch = TransferBatch::<T>::new();
 
 			let mut nullifier_list = Vec::<[u8; 32]>::new();
@@ -833,13 +918,9 @@ pub mod pallet {
 					}
 
 					// Convert output amount to Balance type (scale up from quantized value)
-					let exit_balance_u128 = (account_data.summed_output_amount as u128)
-						.saturating_mul(crate::SCALE_DOWN_FACTOR);
-					let exit_balance: BalanceOf<T> =
-						exit_balance_u128.try_into().map_err(|_| {
-							log::error!("Failed to convert exit_balance at idx {}", idx);
-							Error::<T>::InvalidProofPublicInputs
-						})?;
+					let exit_balance: BalanceOf<T> = (account_data.summed_output_amount as u128)
+						.saturating_mul(crate::SCALE_DOWN_FACTOR)
+						.into();
 
 					// Decode exit account from public inputs
 					let exit_account = <T as frame_system::Config>::AccountId::decode(
@@ -870,7 +951,15 @@ pub mod pallet {
 					&mint_account,
 					&mut batch,
 				) {
-					Ok(_) => {},
+					Ok(leaves) => {
+						// The declared weight prices one leaf per exit. A split exit's
+						// extra leaves are counted here so `settled` is truthful, but the
+						// returned weight is capped at the declaration, so beyond the fee
+						// leaves' headroom they are an accepted, supply-bounded overshoot
+						// (at most `MAX_LEAVES_PER_CREDIT − 1` leaves per batch).
+						extra_leaf_inserts =
+							extra_leaf_inserts.saturating_add(u64::from(leaves.saturating_sub(1)));
+					},
 					Err(e) => {
 						log::warn!(
 							"Exit mint of {:?} to {:?} failed ({:?}); skipping this exit",
@@ -897,19 +986,13 @@ pub mod pallet {
 				nullifiers: nullifier_list,
 			});
 
-			let total_fee_u128 = minted_exit_by_segment.into_iter().try_fold(
-				0u128,
-				|total, segment_balance| -> Result<u128, Error<T>> {
-					let segment_u128: u128 = segment_balance.try_into().map_err(|_| {
-						log::error!("Failed to convert segment minted amount to u128");
-						Error::<T>::InvalidProofPublicInputs
-					})?;
-					Ok(total.saturating_add(Self::volume_fee_for_exit(
-						segment_u128,
+			let total_fee_u128 =
+				minted_exit_by_segment.into_iter().fold(0u128, |total, segment_balance| {
+					total.saturating_add(Self::volume_fee_for_exit(
+						segment_balance.into(),
 						T::VolumeFeeRateBps::get(),
-					)))
-				},
-			)?;
+					))
+				});
 
 			// Fee distribution: configurable portion burned, remainder to miner.
 			//
@@ -950,15 +1033,13 @@ pub mod pallet {
 
 					// A failed rebate mint (e.g. below ED) must not revert the whole
 					// bundle; the share simply stays in the burn bucket.
-					if Self::try_credit_fee_quanta(
+					if let Some((_, leaves)) = Self::try_credit_fee_quanta(
 						&aggregator_account,
 						rebate_quanta,
 						&mint_account,
 						&mut batch,
-					)?
-					.is_some()
-					{
-						extra_leaf_inserts = extra_leaf_inserts.saturating_add(1);
+					) {
+						extra_leaf_inserts = extra_leaf_inserts.saturating_add(leaves);
 						burn_quanta = burn_quanta.saturating_sub(rebate_quanta);
 					}
 				}
@@ -980,9 +1061,9 @@ pub mod pallet {
 							miner_quanta,
 							&mint_account,
 							&mut batch,
-						)?;
-						if let Some(amount) = credited {
-							extra_leaf_inserts = extra_leaf_inserts.saturating_add(1);
+						);
+						if let Some((amount, leaves)) = credited {
+							extra_leaf_inserts = extra_leaf_inserts.saturating_add(leaves);
 							Self::deposit_event(Event::MinerVolumeFeePaid {
 								miner: author,
 								amount,
@@ -1005,10 +1086,7 @@ pub mod pallet {
 
 			// Burn the total burn amount (base burn + any uncredited fee shares)
 			let burn_amount: BalanceOf<T> =
-				burn_quanta.saturating_mul(crate::SCALE_DOWN_FACTOR).try_into().map_err(|_| {
-					log::error!("Failed to convert burn amount to BalanceOf");
-					Error::<T>::InvalidProofPublicInputs
-				})?;
+				burn_quanta.saturating_mul(crate::SCALE_DOWN_FACTOR).into();
 			if !burn_amount.is_zero() {
 				let current = <T::Currency as FungibleInspect<_>>::total_issuance();
 				<T::Currency as Unbalanced<_>>::set_total_issuance(
@@ -1051,18 +1129,28 @@ pub mod pallet {
 
 		fn validate_unsigned(_source: TransactionSource, call: &Self::Call) -> TransactionValidity {
 			// Pool admission runs on every gossiped transaction, so it deliberately performs
-			// only the cheap pre-validation (deserialize, parse, bundle checks) and NOT the
-			// expensive ZK verification. The full verify is the block-inclusion gate in
-			// `pre_dispatch`; deferring it here prevents unsigned, fee-free traffic from
-			// forcing unbounded verification work per gossiped byte-variant of a proof.
+			// only the cheap structural pre-validation (deserialize, canonical framing,
+			// parse, stateless bundle checks, stateless mintability) and NOT the expensive
+			// ZK verification, nor the per-nullifier `UsedNullifiers` reads. The full verify
+			// and the stateful nullifier check are the block-inclusion gate's job in
+			// `pre_dispatch` (and are recomputed at settlement). Deferring both prevents
+			// unsigned, fee-free traffic from forcing unbounded verification and
+			// per-nullifier storage-read work per gossiped byte-variant of a proof — a junk
+			// flood of structurally valid proofs with fresh nullifiers would otherwise cost
+			// every node up to `NUM_PRIVATE_BATCH_PROOFS * NUM_LEAF_PROOFS` DB reads per
+			// blob, on each revalidation, while filtering nothing (fresh nullifiers are
+			// never used yet).
 			match call {
 				Call::verify_private_batch { proof_bytes } => {
-					// `validity` is computed for its side-effect of rejecting
-					// wholly-unspendable / all-dummy bundles via the cheap checks;
-					// priority must not read amounts from it (see UNSIGNED_EXIT_PRIORITY).
-					let (_, _, bundle, _validity) =
-						Self::pre_validate_private_batch_proof(proof_bytes)
-							.map_err(|_| InvalidTransaction::Call)?;
+					let (_, _, bundle) = Self::pre_validate_private_batch_structural(proof_bytes)
+						.map_err(|_| InvalidTransaction::Call)?;
+					// Stateless bundle checks (asset, fee, block binding, any mintable
+					// slot) only — no per-nullifier reads. Cheap to reject
+					// wrong-chain/asset/fee junk and bundles that could never mint.
+					Self::validate_exit_bundle_stateless(&bundle)
+						.map_err(|_| InvalidTransaction::Call)?;
+					Self::ensure_any_segment_mintable(&bundle)
+						.map_err(|_| InvalidTransaction::Call)?;
 
 					ValidTransaction::with_tag_prefix("WormholePrivateBatch")
 						.and_provides(Self::exit_bundle_provides_tag(&bundle))
@@ -1072,10 +1160,13 @@ pub mod pallet {
 						.build()
 				},
 				Call::verify_public_batch { proof_bytes } => {
-					// Same as the private-batch path: cheap checks only, fixed priority.
-					let (_, _, bundle, _validity) =
-						Self::pre_validate_public_batch_proof(proof_bytes)
-							.map_err(|_| InvalidTransaction::Call)?;
+					// Same as the private-batch path: structural + stateless checks only.
+					let (_, _, bundle) = Self::pre_validate_public_batch_structural(proof_bytes)
+						.map_err(|_| InvalidTransaction::Call)?;
+					Self::validate_exit_bundle_stateless(&bundle)
+						.map_err(|_| InvalidTransaction::Call)?;
+					Self::ensure_any_segment_mintable(&bundle)
+						.map_err(|_| InvalidTransaction::Call)?;
 
 					ValidTransaction::with_tag_prefix("WormholePublicBatch")
 						.and_provides(Self::exit_bundle_provides_tag(&bundle))
@@ -1094,17 +1185,26 @@ pub mod pallet {
 			// excludes the transaction from the block being built (and makes a block that
 			// includes an unverifiable proof invalid on import). This is what keeps
 			// unverified/junk proofs out of blocks now that pool admission is verify-free.
-			match call {
-				Call::verify_private_batch { proof_bytes } =>
+			//
+			// On success it leaves a `VerifiedProofHash` marker that the dispatchable
+			// consumes in the same `apply_extrinsic`; without it the dispatchable refuses
+			// to settle. Both run in one storage overlay, so the write is visible to the
+			// dispatch and discarded with the extrinsic if anything fails.
+			let proof_bytes = match call {
+				Call::verify_private_batch { proof_bytes } => {
 					Self::validate_private_batch_proof(proof_bytes)
-						.map(|_| ())
-						.map_err(|_| InvalidTransaction::Call.into()),
-				Call::verify_public_batch { proof_bytes } =>
+						.map_err(|_| TransactionValidityError::from(InvalidTransaction::Call))?;
+					proof_bytes
+				},
+				Call::verify_public_batch { proof_bytes } => {
 					Self::validate_public_batch_proof(proof_bytes)
-						.map(|_| ())
-						.map_err(|_| InvalidTransaction::Call.into()),
-				_ => Err(InvalidTransaction::Call.into()),
-			}
+						.map_err(|_| TransactionValidityError::from(InvalidTransaction::Call))?;
+					proof_bytes
+				},
+				_ => return Err(InvalidTransaction::Call.into()),
+			};
+			VerifiedProofHash::<T>::put(sp_io::hashing::blake2_256(proof_bytes));
+			Ok(())
 		}
 	}
 
@@ -1137,10 +1237,15 @@ pub mod pallet {
 				.saturating_mul(crate::SCALE_DOWN_FACTOR)
 		}
 
-		/// Shared cheap checks for any exit bundle (asset, fee, block, segment validity).
-		pub(crate) fn validate_exit_bundle_common(
-			bundle: &ExitBundle,
-		) -> Result<Vec<bool>, Error<T>> {
+		/// Stateless cheap checks for an exit bundle: asset, fee, and block binding.
+		///
+		/// Reads no per-nullifier state. The only storage touched is a single
+		/// `block_hash` lookup to bind the proof to a real block, whose cost is
+		/// independent of the batch size. Split out from
+		/// [`Self::validate_exit_bundle_common`] so the pool-admission path
+		/// (`validate_unsigned`) can run it without the per-nullifier
+		/// `UsedNullifiers` reads (see [`Self::pre_validate_private_batch_structural`]).
+		pub(crate) fn validate_exit_bundle_stateless(bundle: &ExitBundle) -> Result<(), Error<T>> {
 			ensure!(bundle.asset_id == 0, Error::<T>::NonNativeAssetNotSupported);
 			ensure!(
 				bundle.volume_fee_bps == T::VolumeFeeRateBps::get(),
@@ -1153,24 +1258,44 @@ pub mod pallet {
 				block_hash.as_ref() == bundle.block_data.block_hash.as_ref(),
 				Error::<T>::InvalidPublicInputs
 			);
+			Ok(())
+		}
 
+		/// Shared cheap checks for any exit bundle (asset, fee, block, segment validity).
+		///
+		/// The segment-validity pass reads `UsedNullifiers` once per nullifier (up to
+		/// `NUM_PRIVATE_BATCH_PROOFS * NUM_LEAF_PROOFS` reads for a public batch), so it
+		/// is reserved for the block-inclusion gate (`pre_dispatch`) and settlement, not
+		/// the pool-admission path — see [`Self::validate_exit_bundle_stateless`].
+		pub(crate) fn validate_exit_bundle_common(
+			bundle: &ExitBundle,
+		) -> Result<Vec<bool>, Error<T>> {
+			Self::validate_exit_bundle_stateless(bundle)?;
 			let validity = Self::segment_validity(bundle)?;
 			Self::ensure_any_segment_valid(bundle, &validity)?;
 			Ok(validity)
 		}
 
-		/// Cheap pre-validation of a private-batch proof: deserialize, parse public
-		/// inputs, and run the cheap bundle checks — but **not** the expensive ZK
-		/// verification. Returns the verifier and deserialized proof (so a caller can
-		/// optionally run the ZK verify), plus the parsed bundle and per-segment validity.
+		/// Structural subset of [`Self::pre_validate_private_batch_proof`] that does
+		/// **not** touch chain state: length gate, deserialization, canonical
+		/// re-encoding check, and public-input parse. Returns the parsed bundle for the
+		/// caller to validate further.
 		///
-		/// This is the work performed on the transaction-pool admission path
-		/// (`validate_unsigned`), where running the full ZK verify would let unsigned,
-		/// fee-free traffic force unbounded verification work per gossiped proof. The
-		/// full verification is deferred to the block-inclusion gate (`pre_dispatch`).
-		pub(crate) fn pre_validate_private_batch_proof(
+		/// This is the storage-free core the pool-admission path (`validate_unsigned`)
+		/// runs for every gossiped proof, before adding only the stateless bundle checks
+		/// ([`Self::validate_exit_bundle_stateless`]). The stateful segment-validity pass
+		/// — one `UsedNullifiers` read per nullifier — is deliberately kept off that path:
+		/// it scales with batch size and, on the unsigned fee-free admission path, would
+		/// let a junk flood of structurally valid proofs with fresh nullifiers force that
+		/// many storage reads on every node, repeated on each revalidation, while
+		/// filtering nothing (fresh nullifiers are never in `UsedNullifiers`). The
+		/// nullifier check is instead the block-inclusion gate's responsibility
+		/// (`pre_dispatch` -> [`Self::validate_private_batch_proof`]) and is recomputed
+		/// again at settlement, so deferring it off the admission path costs no soundness:
+		/// a replayed or unspendable proof is still rejected before it enters a block.
+		fn pre_validate_private_batch_structural(
 			proof_bytes: &[u8],
-		) -> Result<PreValidatedProof, Error<T>> {
+		) -> Result<StructurallyValidatedProof, Error<T>> {
 			// Length gate FIRST: `proof_bytes` is attacker-controlled, unsigned and
 			// fee-free, and everything below copies (`to_vec`) and parses the whole
 			// blob. Without this bound the only limit is the block-length cap,
@@ -1197,6 +1322,26 @@ pub mod pallet {
 				.map_err(|_| Error::<T>::InvalidProofPublicInputs)?;
 			let bundle: ExitBundle = inputs.into();
 
+			Ok((verifier, proof, bundle))
+		}
+
+		/// Full cheap pre-validation of a private-batch proof (everything except the ZK
+		/// verify): the structural checks of [`Self::pre_validate_private_batch_structural`]
+		/// plus the full bundle checks of [`Self::validate_exit_bundle_common`] (including
+		/// the stateful per-nullifier segment-validity pass). Returns the verifier and
+		/// deserialized proof (so a caller can optionally run the ZK verify), plus the
+		/// parsed bundle and per-segment validity.
+		///
+		/// Used by the block-inclusion gate (`pre_dispatch` ->
+		/// [`Self::validate_private_batch_proof`]) and to recover the bundle in the
+		/// dispatch body; the pool-admission path uses the cheaper structural variant
+		/// instead.
+		pub(crate) fn pre_validate_private_batch_proof(
+			proof_bytes: &[u8],
+		) -> Result<PreValidatedProof, Error<T>> {
+			let (verifier, proof, bundle) =
+				Self::pre_validate_private_batch_structural(proof_bytes)?;
+
 			let validity = Self::validate_exit_bundle_common(&bundle)?;
 
 			Ok((verifier, proof, bundle, validity))
@@ -1217,12 +1362,15 @@ pub mod pallet {
 			Ok((bundle, validity))
 		}
 
-		/// Cheap pre-validation of a public-batch proof (no ZK verify). See
-		/// [`Self::pre_validate_private_batch_proof`].
-		pub(crate) fn pre_validate_public_batch_proof(
+		/// Structural subset of [`Self::pre_validate_public_batch_proof`] that does not
+		/// touch chain state. See [`Self::pre_validate_private_batch_structural`] for why
+		/// the segment-validity pass is kept off the pool-admission path; a public batch
+		/// carries up to `NUM_PRIVATE_BATCH_PROOFS * NUM_LEAF_PROOFS` nullifiers, so it is
+		/// the larger of the two admission-read costs.
+		fn pre_validate_public_batch_structural(
 			proof_bytes: &[u8],
-		) -> Result<PreValidatedProof, Error<T>> {
-			// Same gates as `pre_validate_private_batch_proof`: length bound before
+		) -> Result<StructurallyValidatedProof, Error<T>> {
+			// Same gates as `pre_validate_private_batch_structural`: length bound before
 			// any copy/parse, then exact canonical framing after deserialization.
 			ensure!(proof_bytes.len() <= crate::MAX_PROOF_BYTES, Error::<T>::ProofTooLarge);
 			let verifier =
@@ -1247,6 +1395,17 @@ pub mod pallet {
 				crate::circuit_config::NUM_LEAF_PROOFS,
 				crate::circuit_config::NUM_PRIVATE_BATCH_PROOFS,
 			);
+
+			Ok((verifier, proof, bundle))
+		}
+
+		/// Cheap pre-validation of a public-batch proof (no ZK verify). See
+		/// [`Self::pre_validate_private_batch_proof`].
+		pub(crate) fn pre_validate_public_batch_proof(
+			proof_bytes: &[u8],
+		) -> Result<PreValidatedProof, Error<T>> {
+			let (verifier, proof, bundle) =
+				Self::pre_validate_public_batch_structural(proof_bytes)?;
 
 			let validity = Self::validate_exit_bundle_common(&bundle)?;
 
@@ -1307,23 +1466,20 @@ pub mod pallet {
 		/// Credit a fee share of `quanta` whole quanta to `to`, or leave it for
 		/// the burn bucket.
 		///
-		/// Returns the credited balance, or `None` when the mint failed (e.g. the
-		/// account doesn't exist and the share is below the existential deposit).
-		/// A failed fee credit must not revert the bundle — users' exits would be
-		/// dragged down with it — so the caller burns the share instead.
+		/// Returns the credited balance and the leaves it was recorded as, or `None`
+		/// when the mint failed (e.g. the account doesn't exist and the share is below
+		/// the existential deposit). A failed fee credit must not revert the bundle —
+		/// users' exits would be dragged down with it — so the caller burns the share
+		/// instead.
 		fn try_credit_fee_quanta(
 			to: &<T as frame_system::Config>::AccountId,
 			quanta: u128,
 			mint_account: &<T as frame_system::Config>::AccountId,
 			batch: &mut TransferBatch<T>,
-		) -> Result<Option<BalanceOf<T>>, Error<T>> {
-			let amount: BalanceOf<T> =
-				quanta.saturating_mul(crate::SCALE_DOWN_FACTOR).try_into().map_err(|_| {
-					log::error!("Failed to convert fee credit to BalanceOf");
-					Error::<T>::InvalidProofPublicInputs
-				})?;
+		) -> Option<(BalanceOf<T>, u64)> {
+			let amount: BalanceOf<T> = quanta.saturating_mul(crate::SCALE_DOWN_FACTOR).into();
 			match Self::credit_and_record(to, amount, mint_account, batch) {
-				Ok(_) => Ok(Some(amount)),
+				Ok(leaves) => Some((amount, u64::from(leaves))),
 				Err(e) => {
 					log::warn!(
 						"Fee credit of {:?} to {:?} failed ({:?}); burning it instead",
@@ -1331,13 +1487,13 @@ pub mod pallet {
 						to,
 						e
 					);
-					Ok(None)
+					None
 				},
 			}
 		}
 
-		/// Credit `amount` to `to` via event-free `increase_balance` and queue a
-		/// zk-tree leaf in `batch` so the credit is exitable once the batch is
+		/// Credit `amount` to `to` via event-free `increase_balance` and queue its
+		/// zk-tree leaves in `batch` so the credit is exitable once the batch is
 		/// flushed.
 		///
 		/// Must stay paired: wormhole-derived accounts have no signing key, so a
@@ -1352,44 +1508,64 @@ pub mod pallet {
 		/// zero-commitment leaf and freeze the balance. All callers satisfy this by
 		/// construction (exit balances are quantized circuit outputs; fee shares are
 		/// split in quanta); the check is a backstop for future call sites.
-		fn credit_and_record(
+		///
+		/// Returns the number of leaves recorded: an exit above the leaf cap (a
+		/// 32-bit output at today's 10^10 scale can reach ~42.9M QTC) is split like
+		/// any other credit. The surplus leaves are not priced into the batch weight.
+		pub(crate) fn credit_and_record(
 			to: &<T as frame_system::Config>::AccountId,
 			amount: BalanceOf<T>,
 			mint_account: &<T as frame_system::Config>::AccountId,
 			batch: &mut TransferBatch<T>,
-		) -> Result<BalanceOf<T>, DispatchError> {
-			let amount_u128: u128 = amount.try_into().map_err(|_| TokenError::BelowMinimum)?;
+		) -> Result<u32, DispatchError> {
+			let amount_u128: u128 = amount.into();
 			ensure!(
 				amount_u128 > 0 && amount_u128.is_multiple_of(crate::SCALE_DOWN_FACTOR),
 				TokenError::BelowMinimum
 			);
-			let credited = <T::Currency as Unbalanced<_>>::increase_balance(
+			<T::Currency as Unbalanced<_>>::increase_balance(
 				to,
 				amount,
 				frame_support::traits::tokens::Precision::Exact,
 			)?;
 			let from_account: <T as Config>::WormholeAccountId = mint_account.clone().into();
 			let to_account: <T as Config>::WormholeAccountId = to.clone().into();
-			batch.record(T::AssetId::default(), &from_account, &to_account, amount);
-			Ok(credited)
+			Ok(batch.record(T::AssetId::default(), &from_account, &to_account, amount))
 		}
 
-		/// Record a transfer in the ZK tree and emit events.
+		/// Record a transfer in the ZK tree and emit events. Returns the number of
+		/// leaves inserted.
 		///
 		/// This inserts the transfer data into the 4-ary Poseidon Merkle tree
 		/// managed by pallet-zk-tree, which provides Merkle proofs for ZK circuits.
 		///
-		/// The emitted event includes `leaf_index` which clients can use to fetch
+		/// A credit above [`pallet_zk_tree::tree::LEAF_AMOUNT_CAP`] is recorded as
+		/// several consecutive leaves for the same recipient (see
+		/// [`pallet_zk_tree::tree::credit_chunks`]), each with its own transfer count
+		/// and event, so that no leaf ever exceeds the circuit's 32-bit amount range.
+		/// Native credits are bounded by the maximum supply and therefore by
+		/// [`pallet_zk_tree::tree::MAX_LEAVES_PER_CREDIT`] leaves.
+		///
+		/// The event shape is unchanged; only its cardinality is: one credit above
+		/// the cap is several `NativeTransferred` events whose amounts sum to the
+		/// credit. Clients that locate a funding event by exact amount, or assume
+		/// one event per credit (CLI `dissolve` / `multiround`, the indexers, the
+		/// SDK's wormhole history), see this only for credits above ~429k QTC and
+		/// have not yet been updated. Accepted for now: funds in that case are
+		/// recorded and exitable, just not found by those code paths.
+		///
+		/// The emitted events include `leaf_index` which clients can use to fetch
 		/// Merkle proofs via `zkTree_getMerkleProof(leaf_index)` RPC.
 		pub fn record_transfer(
 			asset_id: T::AssetId,
 			from: &<T as Config>::WormholeAccountId,
 			to: &<T as Config>::WormholeAccountId,
 			amount: BalanceOf<T>,
-		) {
+		) -> u32 {
 			let mut batch = TransferBatch::<T>::new();
-			batch.record(asset_id, from, to, amount);
+			let leaves = batch.record(asset_id, from, to, amount);
 			batch.flush();
+			leaves
 		}
 	}
 
@@ -1423,14 +1599,15 @@ pub mod pallet {
 			Self { leaves: Vec::new(), events: Vec::new() }
 		}
 
-		/// Advance `to`'s transfer count and queue the leaf and event.
+		/// Split `amount` into capped chunks, advance `to`'s transfer count, and
+		/// queue one leaf and event per chunk. Returns how many leaves were queued.
 		pub(crate) fn record(
 			&mut self,
 			asset_id: T::AssetId,
 			from: &<T as Config>::WormholeAccountId,
 			to: &<T as Config>::WormholeAccountId,
 			amount: BalanceOf<T>,
-		) {
+		) -> u32 {
 			// The ZK leaf commits to the recipient through a lossy encoding that reduces
 			// each 8-byte limb mod the Goldilocks prime, so a recipient and its
 			// non-canonical byte aliases encode identically. Key the transfer count and
@@ -1440,21 +1617,28 @@ pub mod pallet {
 			// `H(secret, transfer_count)` nullifier) as a canonical deposit, leaving one
 			// of the two permanently unexitable.
 			let leaf_to = Pallet::<T>::canonical_leaf_recipient(to);
-			let current_count = TransferCount::<T>::get(&leaf_to);
-			TransferCount::<T>::insert(
-				&leaf_to,
-				current_count.saturating_add(T::TransferCount::one()),
-			);
-
-			self.leaves
-				.push((leaf_to.into(), current_count.into(), asset_id.clone(), amount));
-			self.events.push(PendingTransfer {
-				asset_id,
-				from: from.clone(),
-				to: to.clone(),
-				amount,
-				transfer_count: current_count,
-			});
+			let mut count = TransferCount::<T>::get(&leaf_to);
+			let mut leaves = 0u32;
+			for chunk in pallet_zk_tree::tree::credit_chunks(amount.into()) {
+				let chunk_amount: BalanceOf<T> = chunk.into();
+				self.leaves.push((
+					leaf_to.clone().into(),
+					count.into(),
+					asset_id.clone(),
+					chunk_amount,
+				));
+				self.events.push(PendingTransfer {
+					asset_id: asset_id.clone(),
+					from: from.clone(),
+					to: to.clone(),
+					amount: chunk_amount,
+					transfer_count: count,
+				});
+				count = count.saturating_add(T::TransferCount::one());
+				leaves = leaves.saturating_add(1);
+			}
+			TransferCount::<T>::insert(&leaf_to, count);
+			leaves
 		}
 
 		/// Append every queued leaf to the ZK tree and emit the transfer events,
@@ -1481,7 +1665,7 @@ pub mod pallet {
 						from: from.into(),
 						to: to.into(),
 						asset_id,
-						amount: amount.into(),
+						amount: AssetBalanceOf::<T>::from(amount),
 						transfer_count,
 						leaf_index,
 					});
@@ -1489,8 +1673,6 @@ pub mod pallet {
 			}
 		}
 	}
-
-	impl<T: Config> Pallet<T> {}
 
 	// Implement the TransferProofRecorder trait for other pallets to use
 	impl<T: Config>
@@ -1505,7 +1687,7 @@ pub mod pallet {
 			from: <T as Config>::WormholeAccountId,
 			to: <T as Config>::WormholeAccountId,
 			amount: BalanceOf<T>,
-		) -> bool {
+		) -> u32 {
 			// A zero-amount credit moves no value, so a leaf for it is pure state growth:
 			// it would advance the recipient's transfer count, enlarge the ZK tree, and
 			// emit a transfer event for nothing. Zero-value `Balances::Transfer` events
@@ -1514,7 +1696,7 @@ pub mod pallet {
 			// chokepoint every event-scan / call-site recorder goes through — and report
 			// it as not recorded so weight reconciliation does not count a leaf insert.
 			if amount.is_zero() {
-				return false;
+				return 0;
 			}
 			// A self-directed credit moves no value either: nothing is debited from one
 			// account and credited to another. Recording it would still advance the
@@ -1523,7 +1705,7 @@ pub mod pallet {
 			// self-short-circuit on the hold path) and from hook-context recorders that
 			// key off dispatch `Ok` rather than a moved amount.
 			if from == to {
-				return false;
+				return 0;
 			}
 			// The wormhole tags native leaves with `asset_id == 0`, but `pallet_assets` uses
 			// id 0 for an unrelated, independently-mintable token. Genuine native reaches us as
@@ -1534,10 +1716,7 @@ pub mod pallet {
 			// asset-0 issuer mint unbacked native out of the wormhole.
 			match asset_id {
 				// Native token.
-				None => {
-					Self::record_transfer(T::AssetId::default(), &from, &to, amount);
-					true
-				},
+				None => Self::record_transfer(T::AssetId::default(), &from, &to, amount),
 				// A `pallet_assets` asset whose id collides with the reserved native id. The
 				// wormhole only supports native exits, and this is not a native deposit, so it
 				// must not touch native accounting — drop it.
@@ -1549,14 +1728,11 @@ pub mod pallet {
 						to,
 						amount,
 					);
-					false
+					0
 				},
 				// A genuine non-native asset: recorded as an inert (non-native, never-exitable)
 				// leaf, preserving the existing behaviour for future asset-wormhole support.
-				Some(id) => {
-					Self::record_transfer(id, &from, &to, amount);
-					true
-				},
+				Some(id) => Self::record_transfer(id, &from, &to, amount),
 			}
 		}
 	}

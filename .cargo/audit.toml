@@ -1,0 +1,20 @@
+# Advisories `cargo audit` reports against Cargo.lock that cannot be acted on from this
+# repository. Each entry names the only path to the affected crate; drop the entry once
+# that path changes.
+[advisories]
+ignore = [
+	# crypto-bigint 0.5, reached only through k256 0.13 <- sp-core. The fix is on the 0.7
+	# line, which the stable RustCrypto 0.13 crates do not use.
+	"RUSTSEC-2026-0387",
+	# ringbuf 0.3, a dev-dependency of litep2p's tests through futures_ringbuf, whose latest
+	# release requires it. Never built into the node.
+	"RUSTSEC-2026-0293",
+	# ruzstd 0.8, an optional dependency of `object` that no feature of this workspace turns
+	# on. Present in the lockfile only.
+	"RUSTSEC-2026-0344",
+	# zstd-safe 6. The node decompresses runtime blobs through the vendored
+	# sp-maybe-compressed-blob on zstd-safe 8. zstd-safe 6 is still locked for
+	# polkadot-node-primitives, built only with `runtime-benchmarks` through
+	# frame-benchmarking-cli, for PoV compression the node never calls.
+	"RUSTSEC-2026-0403",
+]

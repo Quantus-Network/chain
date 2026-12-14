@@ -368,6 +368,10 @@ pub struct Peerset {
 	peerstore_handle: Arc<dyn PeerStoreProvider>,
 
 	/// Peers.
+	///
+	/// Only reserved peers are tracked while [`PeerState::Disconnected`]. Other peers have an
+	/// entry only for as long as they have a substream or a backoff pending, so that remotes
+	/// cannot grow the map without bound by connecting with fresh peer IDs.
 	peers: HashMap<PeerId, PeerState>,
 
 	/// Counter connected peers.
@@ -375,6 +379,9 @@ pub struct Peerset {
 
 	/// Pending backoffs for peers who recently disconnected.
 	pending_backoffs: FuturesUnordered<BoxFuture<'static, (PeerId, Reputation)>>,
+
+	/// Peers that have a timer in `pending_backoffs`.
+	backoff_timers: HashSet<PeerId>,
 
 	/// Next time when [`Peerset`] should perform slot allocation.
 	next_slot_allocation: Delay,
@@ -456,6 +463,7 @@ impl Peerset {
 				peers,
 				connected_peers,
 				pending_backoffs: FuturesUnordered::new(),
+				backoff_timers: HashSet::new(),
 				next_slot_allocation: Delay::new(SLOT_ALLOCATION_FREQUENCY),
 			},
 			cmd_tx,
@@ -609,9 +617,23 @@ impl Peerset {
 		}
 
 		*state = PeerState::Backoff;
+		self.start_backoff(peer, DEFAULT_BACKOFF, DISCONNECT_ADJUSTMENT);
+	}
+
+	/// Start the timer that ends the backoff of `peer` and reports `adjustment` to `Peerstore`.
+	///
+	/// A peer has at most one timer: a remote can open and close substreams at will, and each
+	/// time would otherwise queue another one. If the peer already has a timer, that one ends the
+	/// backoff and `adjustment` is reported right away.
+	fn start_backoff(&mut self, peer: PeerId, backoff: Duration, adjustment: Reputation) {
+		if !self.backoff_timers.insert(peer) {
+			self.peerstore_handle.report_peer(peer, adjustment);
+			return
+		}
+
 		self.pending_backoffs.push(Box::pin(async move {
-			Delay::new(DEFAULT_BACKOFF).await;
-			(peer, DISCONNECT_ADJUSTMENT)
+			Delay::new(backoff).await;
+			(peer, adjustment)
 		}));
 	}
 
@@ -644,6 +666,7 @@ impl Peerset {
 					self.protocol,
 				);
 
+				self.peers.remove(&peer);
 				return ValidationResult::Reject
 			},
 			// disconnected peers proceed directly to inbound slot allocation
@@ -753,7 +776,7 @@ impl Peerset {
 			self.protocol,
 		);
 
-		*state = PeerState::Disconnected;
+		self.peers.remove(&peer);
 		return ValidationResult::Reject
 	}
 
@@ -822,10 +845,7 @@ impl Peerset {
 		}
 
 		self.peers.insert(peer, PeerState::Backoff);
-		self.pending_backoffs.push(Box::pin(async move {
-			Delay::new(OPEN_FAILURE_BACKOFF).await;
-			(peer, OPEN_FAILURE_ADJUSTMENT)
-		}));
+		self.start_backoff(peer, OPEN_FAILURE_BACKOFF, OPEN_FAILURE_ADJUSTMENT);
 	}
 
 	/// [`Peerset`] had accepted a peer but it was then rejected by the protocol.
@@ -849,7 +869,6 @@ impl Peerset {
 						self.protocol,
 						Direction::Inbound(Reserved::No)
 					);
-					self.peers.insert(peer, PeerState::Disconnected);
 				},
 				Direction::Outbound(Reserved::No) => {
 					decrement_or_warn!(
@@ -858,7 +877,6 @@ impl Peerset {
 						self.protocol,
 						Direction::Outbound(Reserved::No)
 					);
-					self.peers.insert(peer, PeerState::Disconnected);
 				},
 			},
 			Some(state @ PeerState::Canceled { .. }) => {
@@ -965,6 +983,12 @@ impl Peerset {
 		&mut self.peers
 	}
 
+	/// Get the number of pending backoffs.
+	#[cfg(test)]
+	pub fn num_pending_backoffs(&self) -> usize {
+		self.pending_backoffs.len()
+	}
+
 	/// Get reference to reserved peers.
 	#[cfg(test)]
 	pub fn reserved_peers(&self) -> &HashSet<PeerId> {
@@ -979,15 +1003,23 @@ impl Stream for Peerset {
 		while let Poll::Ready(Some((peer, reputation))) = self.pending_backoffs.poll_next_unpin(cx)
 		{
 			log::trace!(target: LOG_TARGET, "{}: backoff expired for {peer:?}", self.protocol);
+			self.backoff_timers.remove(&peer);
 
 			if std::matches!(self.peers.get(&peer), None | Some(PeerState::Backoff)) {
-				self.peers.insert(peer, PeerState::Disconnected);
+				// a reserved peer stays tracked so that slot allocation reconnects to it
+				if self.reserved_peers.contains(&peer) {
+					self.peers.insert(peer, PeerState::Disconnected);
+				} else {
+					self.peers.remove(&peer);
+				}
 			}
 
 			self.peerstore_handle.report_peer(peer, reputation);
 		}
 
-		if let Poll::Ready(Some(action)) = Pin::new(&mut self.cmd_rx).poll_next(cx) {
+		// Commands that emit nothing must not end the poll: the channel wakes `Peerset` only when
+		// it is polled while empty, so commands left in it would wait for an unrelated wake-up.
+		while let Poll::Ready(Some(action)) = Pin::new(&mut self.cmd_rx).poll_next(cx) {
 			log::trace!(target: LOG_TARGET, "{}: received command {action:?}", self.protocol);
 
 			match action {
@@ -1045,9 +1077,7 @@ impl Stream for Peerset {
 						// connectivity state. Peer isn't necessarily connected to all protocols at
 						// all times so this is a harmless state to be in if a disconnection request
 						// is received.
-						Some(state @ PeerState::Disconnected) => {
-							self.peers.insert(peer, state);
-						},
+						Some(PeerState::Disconnected) => {},
 						// peer had an opening substream earlier which was canceled and then,
 						// e.g., the peer was banned which caused it to be disconnected again
 						Some(state @ PeerState::Canceled { .. }) => {
@@ -1156,6 +1186,8 @@ impl Stream for Peerset {
 									self.peers.insert(*peer, PeerState::Canceled { direction });
 									false
 								},
+								// the peer is no longer reserved, so its entry is dropped
+								Some(PeerState::Disconnected) => false,
 								Some(state) => {
 									self.peers.insert(*peer, state);
 									false
@@ -1282,6 +1314,8 @@ impl Stream for Peerset {
 								// the back-off might've expired by the time the peer was
 								// disconnected at which point the peer is already disconnected
 								// when the protocol asked the peer to be disconnected
+								//
+								// the peer is no longer reserved, so its entry is dropped
 								PeerState::Disconnected => {
 									log::trace!(
 										target: LOG_TARGET,
@@ -1289,7 +1323,6 @@ impl Stream for Peerset {
 										self.protocol,
 									);
 
-									self.peers.insert(*peer, PeerState::Disconnected);
 									None
 								},
 
