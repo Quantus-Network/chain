@@ -26,6 +26,8 @@ parking_lot = { workspace = true, default-features = true }
 pin-project = { workspace = true }
 prometheus-endpoint.default-features = true
 prometheus-endpoint.workspace = true
+qp-wormhole.default-features = true
+qp-wormhole.workspace = true
 rand = { workspace = true, default-features = true }
 sc-chain-spec.default-features = true
 sc-chain-spec.workspace = true

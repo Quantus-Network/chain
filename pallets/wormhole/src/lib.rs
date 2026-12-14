@@ -1130,7 +1130,7 @@ pub mod pallet {
 			match call {
 				Call::verify_private_batch { proof_bytes } => {
 					let bundle = Self::admission_validate_private_batch(proof_bytes)
-						.map_err(|_| InvalidTransaction::Call)?;
+						.map_err(Self::admission_invalidity)?;
 
 					ValidTransaction::with_tag_prefix("WormholePrivateBatch")
 						.and_provides(Self::exit_bundle_provides_tag(&bundle))
@@ -1141,7 +1141,7 @@ pub mod pallet {
 				},
 				Call::verify_public_batch { proof_bytes } => {
 					let bundle = Self::admission_validate_public_batch(proof_bytes)
-						.map_err(|_| InvalidTransaction::Call)?;
+						.map_err(Self::admission_invalidity)?;
 
 					ValidTransaction::with_tag_prefix("WormholePublicBatch")
 						.and_provides(Self::exit_bundle_provides_tag(&bundle))
@@ -1336,6 +1336,21 @@ pub mod pallet {
 			})?;
 
 			Ok((bundle, validity))
+		}
+
+		/// `InvalidTransaction` code for a pool-admission failure.
+		///
+		/// A failed ZK verify gets its own code so the node can tell it from the cheap
+		/// rejections and ban the peer that relayed it after a few failures: at ~15 ms each
+		/// it is the one admission failure worth flooding, and no honest node relays a proof
+		/// it could not verify. Everything else stays `Call`; some of those depend on chain
+		/// state (the block binding), so an honest peer on another fork can trigger them.
+		fn admission_invalidity(error: Error<T>) -> InvalidTransaction {
+			match error {
+				Error::<T>::ProofVerificationFailed =>
+					InvalidTransaction::Custom(qp_wormhole::EXIT_PROOF_VERIFICATION_FAILED),
+				_ => InvalidTransaction::Call,
+			}
 		}
 
 		/// Pool-admission validation of a private-batch proof: the structural and stateless

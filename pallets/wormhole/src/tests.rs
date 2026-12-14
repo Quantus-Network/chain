@@ -1310,7 +1310,10 @@ mod private_batch_proof_tests {
 	/// author still cannot include a proof that was never admitted.
 	#[test]
 	fn validate_unsigned_runs_verify_and_rejects_unverifiable_proof() {
-		use sp_runtime::{traits::ValidateUnsigned, transaction_validity::TransactionSource};
+		use sp_runtime::{
+			traits::ValidateUnsigned,
+			transaction_validity::{InvalidTransaction, TransactionSource},
+		};
 
 		new_test_ext().execute_with(|| {
 			setup_valid_block_state_for_test_proof();
@@ -1323,17 +1326,42 @@ mod private_batch_proof_tests {
 			}
 			let call = crate::Call::<Test>::verify_private_batch { proof_bytes: tampered.clone() };
 
-			assert!(
+			// The dedicated code is what lets the node ban a peer relaying such proofs.
+			assert_eq!(
 				<Wormhole as ValidateUnsigned>::validate_unsigned(
 					TransactionSource::External,
 					&call,
-				)
-				.is_err(),
+				),
+				Err(InvalidTransaction::Custom(qp_wormhole::EXIT_PROOF_VERIFICATION_FAILED).into()),
 				"admission must run the ZK verify and reject an unverifiable proof"
 			);
 			assert!(
 				<Wormhole as ValidateUnsigned>::pre_dispatch(&call).is_err(),
 				"pre_dispatch must reject a proof that fails ZK verification"
+			);
+		});
+	}
+
+	/// A genuine proof bound to a block this node does not have is rejected by the cheap
+	/// checks, before the verify. An honest peer on another fork can relay one, so it must
+	/// stay an ordinary invalid call and never earn the code peers are banned for.
+	#[test]
+	fn validate_unsigned_keeps_unknown_block_rejection_an_ordinary_invalid_call() {
+		use sp_runtime::{
+			traits::ValidateUnsigned,
+			transaction_validity::{InvalidTransaction, TransactionSource},
+		};
+
+		new_test_ext().execute_with(|| {
+			let call =
+				crate::Call::<Test>::verify_private_batch { proof_bytes: get_test_proof_bytes() };
+
+			assert_eq!(
+				<Wormhole as ValidateUnsigned>::validate_unsigned(
+					TransactionSource::External,
+					&call,
+				),
+				Err(InvalidTransaction::Call.into()),
 			);
 		});
 	}
