@@ -505,7 +505,8 @@ where
 		// Reject subscription if with_runtime is false.
 		if !block_guard.has_runtime() {
 			return ResponsePayload::error(ChainHeadRpcError::InvalidRuntimeCall(
-				"The runtime updates flag must be set".to_string(),
+				"The `chainHead_follow` subscription was started with `withRuntime` set to `false`"
+					.to_string(),
 			));
 		}
 
