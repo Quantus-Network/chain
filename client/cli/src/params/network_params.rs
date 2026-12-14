@@ -282,7 +282,6 @@ impl NetworkParams {
 			},
 			max_parallel_downloads: self.max_parallel_downloads,
 			max_blocks_per_request: self.max_blocks_per_request,
-			min_peers_to_start_warp_sync: None,
 			enable_dht_random_walk: !self.reserved_only,
 			allow_non_globals_in_dht,
 			kademlia_disjoint_query_paths: self.kademlia_disjoint_query_paths,
@@ -342,8 +341,8 @@ mod tests {
 
 	#[test]
 	fn sync_ignores_case() {
-		let params = Cli::try_parse_from(["", "--sync", "wArP"]).expect("Parses network params");
+		let params = Cli::try_parse_from(["", "--sync", "fAsT"]).expect("Parses network params");
 
-		assert_eq!(SyncMode::Warp, params.network_params.sync);
+		assert_eq!(SyncMode::Fast, params.network_params.sync);
 	}
 }

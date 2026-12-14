@@ -26,7 +26,7 @@ use crate::{
 };
 
 use qp_rusty_crystals_dilithium::{ml_dsa_87, SensitiveBytes32};
-use std::fmt;
+use std::{fmt, sync::Arc};
 use zeroize::Zeroize;
 
 /// Size of the Dilithium public key in bytes.
@@ -52,12 +52,15 @@ impl std::error::Error for SignError {}
 
 /// A Dilithium ML-DSA-87 keypair.
 ///
-/// Internally stores only the 32-byte seed.
-/// The public key and secret key are derived on-demand.
+/// Only the 32-byte seed is persisted. The keypair it determines is expanded
+/// once, when the `Keypair` is created: expansion costs a full ML-DSA-87 key
+/// generation, and the node key signs and identifies itself on every handshake.
 #[derive(Clone)]
 pub struct Keypair {
 	/// The seed used to generate the keypair (32 bytes).
 	seed: [u8; SEED_BYTES],
+	/// The keypair expanded from `seed`, shared by all clones.
+	expanded: Arc<ml_dsa_87::Keypair>,
 }
 
 impl Keypair {
@@ -66,11 +69,11 @@ impl Keypair {
 		Keypair::from(SecretKey::generate())
 	}
 
-	/// Derive the internal keypair from the seed.
-	fn derive_internal(&self) -> ml_dsa_87::Keypair {
-		let mut seed_copy = self.seed;
+	fn expand(seed: [u8; SEED_BYTES]) -> Keypair {
+		let mut seed_copy = seed;
 		let mut sensitive_seed = SensitiveBytes32::from(&mut seed_copy);
-		ml_dsa_87::Keypair::generate(&mut sensitive_seed)
+		let expanded = Arc::new(ml_dsa_87::Keypair::generate(&mut sensitive_seed));
+		Keypair { seed, expanded }
 	}
 
 	/// Convert the keypair into a byte array.
@@ -83,7 +86,7 @@ impl Keypair {
 
 	/// Create a keypair from a 32-byte seed, zeroing the input.
 	pub fn from_seed(mut seed: [u8; SEED_BYTES]) -> Keypair {
-		let kp = Keypair { seed };
+		let kp = Keypair::expand(seed);
 		seed.zeroize();
 		kp
 	}
@@ -100,15 +103,13 @@ impl Keypair {
 			))
 		})?;
 		kp.zeroize();
-		Ok(Keypair { seed })
+		Ok(Keypair::expand(seed))
 	}
 
 	/// Sign a message using the private key of this keypair.
 	///
 	/// Returns `Err` if signing fails (should not happen with a valid keypair).
 	pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, SignError> {
-		let internal_kp = self.derive_internal();
-
 		// Empty FIPS 204 context: node keys are not account keys, and a
 		// non-empty context would break Noise handshakes with older nodes.
 		// Extrinsics use `QUANTUS_EXTRINSIC`, so these signatures still
@@ -118,7 +119,7 @@ impl Keypair {
 		rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut hedge);
 		let hedge = SensitiveBytes32::from(&mut hedge);
 
-		internal_kp
+		self.expanded
 			.sign(msg, None, Some(&hedge))
 			.map(|sig| sig.to_vec())
 			.map_err(|e| SignError(format!("{:?}", e)))
@@ -126,7 +127,7 @@ impl Keypair {
 
 	/// Get the public key of this keypair.
 	pub fn public(&self) -> PublicKey {
-		PublicKey(self.derive_internal().public().clone())
+		PublicKey(self.expanded.public().clone())
 	}
 
 	/// Get the secret key (seed) of this keypair.
@@ -153,7 +154,7 @@ impl From<Keypair> for SecretKey {
 /// Promote a Dilithium secret key (seed) into a keypair.
 impl From<SecretKey> for Keypair {
 	fn from(sk: SecretKey) -> Keypair {
-		Keypair { seed: sk.0 }
+		Keypair::expand(sk.0)
 	}
 }
 
@@ -314,12 +315,22 @@ mod tests {
 		let pk = kp.public();
 		let msg = b"hello world";
 
-		let internal_kp = kp.derive_internal();
-		let extrinsic_sig = internal_kp
+		let extrinsic_sig = kp
+			.expanded
 			.sign(msg, Some(b"QUANTUS_EXTRINSIC"), None)
 			.expect("signing should succeed");
 
 		assert!(!pk.verify(msg, extrinsic_sig.as_ref()));
+	}
+
+	/// The transports clone the node key once per connection; none of those
+	/// clones may run key generation again.
+	#[test]
+	fn clones_share_the_expanded_keypair() {
+		let kp = Keypair::generate();
+		let clone = kp.clone();
+		assert!(Arc::ptr_eq(&kp.expanded, &clone.expanded));
+		assert_eq!(kp.public(), Keypair::from(kp.secret()).public());
 	}
 
 	#[test]

@@ -121,6 +121,18 @@ where
 	Ok(lookup_key)
 }
 
+/// The hash a lookup key built by [`number_and_hash_to_lookup_key`] ends in.
+pub fn lookup_key_to_hash<Block: BlockT>(key: &[u8]) -> sp_blockchain::Result<Block::Hash> {
+	let mut hash = Block::Hash::default();
+	match key.get(size_of::<NumberIndexKey>()..) {
+		Some(bytes) if bytes.len() == hash.as_ref().len() => {
+			hash.as_mut().copy_from_slice(bytes);
+			Ok(hash)
+		},
+		_ => Err(sp_blockchain::Error::Backend("Malformed block lookup key".into())),
+	}
+}
+
 /// Delete number to hash mapping in DB transaction.
 pub fn remove_number_to_key_mapping<N: TryInto<u32>>(
 	transaction: &mut Transaction<DbHash>,

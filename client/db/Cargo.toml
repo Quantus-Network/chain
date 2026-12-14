@@ -77,7 +77,7 @@ default-features = true
 version = "0.4.22"
 
 [dependencies.parity-db]
-version = "0.4.12"
+version = "0.5.7"
 
 [dependencies.parking_lot]
 default-features = true

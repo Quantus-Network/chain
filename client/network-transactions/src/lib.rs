@@ -66,6 +66,26 @@ pub mod config;
 /// A set of transactions.
 pub type Transactions<E> = Vec<E>;
 
+/// Decode a transaction notification that carries exactly one transaction.
+///
+/// RFC 56 fixes the wire format at a SCALE-encoded `Vec` of length one (encoded
+/// identically to `(Compact(1), Transaction)`). The compact length is read and
+/// required to be one *before* any element is decoded, so a peer cannot make us
+/// allocate and iterate an arbitrarily long collection from a single
+/// notification. Exactly one transaction is then decoded and trailing bytes are
+/// rejected, pinning one canonical encoding per notification.
+fn decode_single_transaction<E: Decode>(mut input: &[u8]) -> Result<E, codec::Error> {
+	let count = codec::Compact::<u32>::decode(&mut input)?.0;
+	if count != 1 {
+		return Err("transaction notification must contain exactly one transaction".into());
+	}
+	let transaction = E::decode(&mut input)?;
+	if !input.is_empty() {
+		return Err("trailing bytes after the transaction".into());
+	}
+	Ok(transaction)
+}
+
 /// Logging target for the file.
 const LOG_TARGET: &str = "sync";
 
@@ -369,16 +389,17 @@ where
 				let _peer = self.peers.remove(&peer);
 				debug_assert!(_peer.is_some());
 			},
-			NotificationEvent::NotificationReceived { peer, notification } => {
-				if let Ok(m) =
-					<Transactions<B::Extrinsic> as Decode>::decode(&mut notification.as_ref())
-				{
-					self.on_transactions(peer, m);
-				} else {
-					warn!(target: "sub-libp2p", "Failed to decode transactions list from peer {peer}");
-					self.network.report_peer(peer, rep::BAD_TRANSACTION);
-				}
-			},
+			NotificationEvent::NotificationReceived { peer, notification } =>
+				match decode_single_transaction::<B::Extrinsic>(notification.as_ref()) {
+					Ok(transaction) => self.on_transactions(peer, vec![transaction]),
+					Err(e) => {
+						warn!(
+							target: "sub-libp2p",
+							"Failed to decode transaction from peer {peer}: {e}"
+						);
+						self.network.report_peer(peer, rep::BAD_TRANSACTION);
+					},
+				},
 		}
 	}
 
@@ -443,6 +464,9 @@ where
 						entry.insert(vec![who]);
 					},
 					Entry::Occupied(mut entry) => {
+						// One entry per announcing peer. The import result is replayed to
+						// every stored peer, so a repeat of the same hash must not grow the
+						// vector or be reported again.
 						let peers = entry.get_mut();
 						if peers.contains(&who) {
 							continue
@@ -808,12 +832,18 @@ mod tests {
 			self.0.clone()
 		}
 
-		fn hash_of(&self, _transaction: &Extrinsic) -> u64 {
-			unimplemented!();
+		fn hash_of(&self, transaction: &Extrinsic) -> u64 {
+			// Any deterministic function of the transaction works here; identical
+			// transactions must hash identically so duplicates collide.
+			transaction
+				.encode()
+				.iter()
+				.fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(*b as u64))
 		}
 
 		fn import(&self, _transaction: Extrinsic) -> TransactionImportFuture {
-			unimplemented!();
+			// Never resolves, so imported transactions stay pending for inspection.
+			Box::pin(futures::future::pending::<TransactionImport>())
 		}
 
 		fn on_broadcasted(&self, _propagations: HashMap<u64, Vec<String>>) {}
@@ -932,6 +962,50 @@ mod tests {
 		let state = harness.sink_state.lock().unwrap();
 		assert_eq!(state.clogged_sends, 0);
 		assert_eq!(state.total_sent as u64, pool_size);
+	}
+
+	#[test]
+	fn single_transaction_notification_decodes() {
+		let encoded = vec![7u32].encode();
+		assert_eq!(decode_single_transaction::<u32>(&encoded).unwrap(), 7);
+	}
+
+	#[test]
+	fn notification_with_other_than_one_transaction_is_rejected() {
+		for count in [0u32, 2, 3, 1000] {
+			let txs: Vec<u32> = (0..count).collect();
+			assert!(decode_single_transaction::<u32>(&txs.encode()).is_err(), "count {count}");
+		}
+	}
+
+	#[test]
+	fn trailing_bytes_after_the_transaction_are_rejected() {
+		let mut encoded = vec![7u32].encode();
+		encoded.push(0xff);
+		assert!(decode_single_transaction::<u32>(&encoded).is_err());
+	}
+
+	#[test]
+	fn an_oversized_count_is_rejected_without_decoding_elements() {
+		// Only a huge compact length, no payload: rejected on the count alone rather
+		// than by attempting to decode that many elements.
+		let encoded = codec::Compact(1_000_000u32).encode();
+		assert!(decode_single_transaction::<u32>(&encoded).is_err());
+	}
+
+	#[test]
+	fn duplicate_transactions_from_one_peer_store_the_peer_once() {
+		let mut harness = test_harness(8);
+		let who = *harness.handler.peers.keys().next().unwrap();
+		let tx = Extrinsic::new_bare(MockCallU64(42));
+
+		for _ in 0..5 {
+			harness.handler.on_transactions(who, vec![tx.clone()]);
+		}
+
+		let hash = harness.handler.transaction_pool.hash_of(&tx);
+		let peers = harness.handler.pending_transactions_peers.get(&hash).unwrap();
+		assert_eq!(peers, &vec![who], "a peer must be stored at most once per pending hash");
 	}
 
 	fn scan(cache: &mut LruHashSet<u32>, transactions: &[(u32, u32)], max_send: usize) -> Vec<u32> {

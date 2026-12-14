@@ -62,6 +62,32 @@ const INVERSE_DECREMENT: i32 = 200;
 /// remove it, once the reputation value reaches 0.
 const FORGET_AFTER: Duration = Duration::from_secs(3600);
 
+/// Number of peers that are known only by their peer ID at which [`evict_discovered_peers`]
+/// starts forgetting them.
+///
+/// Such peers are reported by remote nodes, e.g. in responses to Kademlia queries, so without a
+/// limit a remote could grow the [`PeerStore`] for as long as the entries are remembered. The
+/// limit matches the number of idle peers `litep2p` remembers addresses for: a peer it has
+/// forgotten cannot be dialed.
+const MAX_DISCOVERED_PEERS: usize = 4096;
+
+/// Number of such peers left after an eviction. Evicting in batches amortizes the scan in
+/// [`evict_discovered_peers`].
+const DISCOVERED_PEERS_LOW_WATER: usize = MAX_DISCOVERED_PEERS - MAX_DISCOVERED_PEERS / 8;
+
+/// Number of peers with a reputation or a role at which [`evict_encountered_peers`] starts
+/// forgetting them.
+///
+/// A peer gets these by connecting to the local node, e.g. a role when its notification
+/// substream opens and a reputation when it closes, so without a limit a remote that keeps
+/// connecting with fresh peer IDs could grow the [`PeerStore`] for as long as the entries are
+/// remembered.
+const MAX_ENCOUNTERED_PEERS: usize = 4096;
+
+/// Number of such peers left after an eviction. Evicting in batches amortizes the scan in
+/// [`evict_encountered_peers`].
+const ENCOUNTERED_PEERS_LOW_WATER: usize = MAX_ENCOUNTERED_PEERS - MAX_ENCOUNTERED_PEERS / 8;
+
 /// Peer information.
 #[derive(Debug, Clone, Copy)]
 struct PeerInfo {
@@ -84,6 +110,12 @@ impl Default for PeerInfo {
 impl PeerInfo {
 	fn is_banned(&self) -> bool {
 		self.reputation < BANNED_THRESHOLD
+	}
+
+	/// Whether nothing is known about the peer other than that it exists, in which case
+	/// forgetting it only removes it from the candidates for outgoing connections.
+	fn is_only_discovered(&self) -> bool {
+		self.reputation == 0 && self.role.is_none()
 	}
 
 	fn add_reputation(&mut self, increment: i32) {
@@ -115,11 +147,82 @@ impl PeerInfo {
 	}
 }
 
+/// Forget `excess` of the peers that `evictable` selects, or all of them if there are fewer.
+/// Which ones are forgotten is arbitrary.
+fn evict_peers(
+	peers: &mut HashMap<PeerId, PeerInfo>,
+	excess: &mut usize,
+	evictable: impl Fn(&PeerInfo) -> bool,
+) {
+	peers.retain(|_, info| {
+		if *excess > 0 && evictable(info) {
+			*excess -= 1;
+			false
+		} else {
+			true
+		}
+	});
+}
+
+/// Make room for one more discovered peer by evicting peers that are only discovered, once
+/// [`MAX_DISCOVERED_PEERS`] of them are known.
+///
+/// Which peers are evicted is arbitrary. Peers with a reputation or a role have a limit of their
+/// own, see [`evict_encountered_peers`], and are not evicted here.
+fn evict_discovered_peers(peers: &mut HashMap<PeerId, PeerInfo>) {
+	// Discovered peers are a subset of the map, so the scan is only needed once the map is this
+	// big.
+	if peers.len() < MAX_DISCOVERED_PEERS {
+		return
+	}
+
+	let discovered = peers.values().filter(|info| info.is_only_discovered()).count();
+	if discovered < MAX_DISCOVERED_PEERS {
+		return
+	}
+
+	let mut excess = discovered - DISCOVERED_PEERS_LOW_WATER;
+	evict_peers(peers, &mut excess, PeerInfo::is_only_discovered);
+}
+
+/// Make room for one more peer with a reputation or a role by evicting such peers, once
+/// [`MAX_ENCOUNTERED_PEERS`] of them are known.
+///
+/// Banned peers are evicted last, otherwise which peers are evicted is arbitrary. An evicted peer
+/// starts over without a reputation. Peers that are only discovered are the candidates for
+/// outgoing connections and are not evicted here.
+fn evict_encountered_peers(peers: &mut HashMap<PeerId, PeerInfo>) {
+	if peers.len() < MAX_ENCOUNTERED_PEERS {
+		return
+	}
+
+	let encountered = peers.values().filter(|info| !info.is_only_discovered()).count();
+	if encountered < MAX_ENCOUNTERED_PEERS {
+		return
+	}
+
+	let mut excess = encountered - ENCOUNTERED_PEERS_LOW_WATER;
+	evict_peers(peers, &mut excess, |info| !info.is_only_discovered() && !info.is_banned());
+	evict_peers(peers, &mut excess, PeerInfo::is_banned);
+}
+
 #[derive(Debug, Default)]
 pub struct PeerstoreHandleInner {
 	peers: HashMap<PeerId, PeerInfo>,
 	protocols: Vec<Arc<dyn ProtocolHandle>>,
 	metrics: Option<PeerStoreMetrics>,
+}
+
+impl PeerstoreHandleInner {
+	/// Entry of a peer that is about to get a reputation or a role. Room is made for the peer
+	/// if it has neither so far.
+	fn encountered_peer(&mut self, peer: PeerId) -> &mut PeerInfo {
+		if self.peers.get(&peer).map_or(true, PeerInfo::is_only_discovered) {
+			evict_encountered_peers(&mut self.peers);
+		}
+
+		self.peers.entry(peer).or_default()
+	}
 }
 
 #[derive(Debug, Clone, Default)]
@@ -137,9 +240,12 @@ impl PeerstoreHandle {
 
 	/// Add known peer to [`Peerstore`].
 	pub fn add_known_peer(&self, peer: PeerId) {
-		self.0
-			.lock()
-			.peers
+		let mut lock = self.0.lock();
+
+		if !lock.peers.contains_key(&peer) {
+			evict_discovered_peers(&mut lock.peers);
+		}
+		lock.peers
 			.insert(peer, PeerInfo { reputation: 0i32, last_updated: Instant::now(), role: None });
 	}
 
@@ -169,6 +275,9 @@ impl PeerstoreHandle {
 			info.reputation != 0 || info.last_updated + FORGET_AFTER > now
 		});
 
+		// A peer whose reputation decayed to zero may be only discovered from now on.
+		evict_discovered_peers(&mut lock.peers);
+
 		if let Some(metrics) = &lock.metrics {
 			metrics.num_discovered.set(lock.peers.len() as u64);
 			metrics.num_banned_peers.set(num_banned_peers);
@@ -194,7 +303,7 @@ impl PeerStoreProvider for PeerstoreHandle {
 	/// Adjust peer reputation.
 	fn report_peer(&self, peer_id: PeerId, change: ReputationChange) {
 		let mut lock = self.0.lock();
-		let peer_info = lock.peers.entry(peer_id).or_default();
+		let peer_info = lock.encountered_peer(peer_id);
 		let was_banned = peer_info.is_banned();
 		peer_info.add_reputation(change.value);
 		let peer_reputation = peer_info.reputation;
@@ -254,7 +363,7 @@ impl PeerStoreProvider for PeerstoreHandle {
 
 	/// Set peer role.
 	fn set_peer_role(&self, peer: &PeerId, role: ObservedRole) {
-		self.0.lock().peers.entry(*peer).or_default().role = Some(role);
+		self.0.lock().encountered_peer(*peer).role = Some(role);
 	}
 
 	/// Get peer reputation.
@@ -288,7 +397,12 @@ impl PeerStoreProvider for PeerstoreHandle {
 
 	/// Add known peer.
 	fn add_known_peer(&self, peer: PeerId) {
-		self.0.lock().peers.entry(peer).or_default().last_updated = Instant::now();
+		let mut lock = self.0.lock();
+
+		if !lock.peers.contains_key(&peer) {
+			evict_discovered_peers(&mut lock.peers);
+		}
+		lock.peers.entry(peer).or_default().last_updated = Instant::now();
 	}
 }
 
@@ -376,7 +490,185 @@ impl PeerStore for Peerstore {
 
 #[cfg(test)]
 mod tests {
-	use super::{PeerInfo, PeerStoreProvider, Peerstore};
+	use super::{
+		peerstore_handle_test, PeerInfo, PeerStoreProvider, Peerstore, PeerstoreHandle,
+		BANNED_THRESHOLD, DISCOVERED_PEERS_LOW_WATER, ENCOUNTERED_PEERS_LOW_WATER,
+		MAX_DISCOVERED_PEERS, MAX_ENCOUNTERED_PEERS,
+	};
+	use crate::ObservedRole;
+	use sc_network_common::types::ReputationChange;
+	use sc_network_types::PeerId;
+
+	// Peers are discovered through remote nodes, e.g. in responses to Kademlia queries, which
+	// can name any number of peer IDs.
+	#[test]
+	fn discovered_peers_are_bounded() {
+		let handle = peerstore_handle_test();
+
+		for _ in 0..2 * MAX_DISCOVERED_PEERS {
+			let peer = PeerId::random();
+			PeerStoreProvider::add_known_peer(&handle, peer);
+
+			// the peer that was just discovered is a candidate for an outgoing connection
+			assert!(handle.0.lock().peers.contains_key(&peer));
+			assert!(handle.peer_count() <= MAX_DISCOVERED_PEERS);
+		}
+
+		let handle = peerstore_handle_test();
+
+		for _ in 0..2 * MAX_DISCOVERED_PEERS {
+			handle.add_known_peer(PeerId::random());
+			assert!(handle.peer_count() <= MAX_DISCOVERED_PEERS);
+		}
+	}
+
+	#[test]
+	fn discovering_known_peer_evicts_nothing() {
+		let handle = peerstore_handle_test();
+		let peers = (0..MAX_DISCOVERED_PEERS).map(|_| PeerId::random()).collect::<Vec<_>>();
+
+		for _ in 0..2 {
+			for peer in &peers {
+				PeerStoreProvider::add_known_peer(&handle, *peer);
+			}
+			assert_eq!(handle.peer_count(), MAX_DISCOVERED_PEERS);
+		}
+
+		PeerStoreProvider::add_known_peer(&handle, PeerId::random());
+		assert_eq!(handle.peer_count(), DISCOVERED_PEERS_LOW_WATER + 1);
+	}
+
+	#[test]
+	fn peers_with_reputation_or_role_are_not_evicted() {
+		let handle = peerstore_handle_test();
+
+		// which peers are evicted is arbitrary, so use enough peers to rule out luck
+		let peers = (0..64)
+			.map(|_| (PeerId::random(), PeerId::random(), PeerId::random()))
+			.collect::<Vec<_>>();
+		for (banned, reputable, synced) in &peers {
+			handle.report_peer(*banned, ReputationChange::new(BANNED_THRESHOLD - 1, "test"));
+			handle.report_peer(*reputable, ReputationChange::new(1, "test"));
+			handle.set_peer_role(synced, ObservedRole::Full);
+		}
+
+		for _ in 0..2 * MAX_DISCOVERED_PEERS {
+			PeerStoreProvider::add_known_peer(&handle, PeerId::random());
+		}
+
+		for (banned, reputable, synced) in &peers {
+			assert!(handle.is_banned(banned));
+			assert_eq!(handle.peer_reputation(reputable), 1);
+			assert_eq!(handle.peer_role(synced), Some(ObservedRole::Full));
+		}
+		assert!(handle.peer_count() <= MAX_DISCOVERED_PEERS + 3 * peers.len());
+	}
+
+	fn encountered_peers(handle: &PeerstoreHandle) -> usize {
+		handle.0.lock().peers.values().filter(|info| !info.is_only_discovered()).count()
+	}
+
+	// A peer gets a reputation or a role by connecting to the local node, which a remote can do
+	// with any number of peer IDs.
+	#[test]
+	fn encountered_peers_are_bounded() {
+		let encounters: [fn(&PeerstoreHandle, PeerId); 3] = [
+			|handle, peer| handle.report_peer(peer, ReputationChange::new(-1, "test")),
+			|handle, peer| handle.set_peer_role(&peer, ObservedRole::Full),
+			|handle, peer| {
+				PeerStoreProvider::add_known_peer(handle, peer);
+				handle.report_peer(peer, ReputationChange::new(-1, "test"));
+			},
+		];
+
+		for encounter in encounters {
+			let handle = peerstore_handle_test();
+
+			for _ in 0..2 * MAX_ENCOUNTERED_PEERS {
+				let peer = PeerId::random();
+				encounter(&handle, peer);
+
+				// the peer that was just encountered is remembered
+				assert!(!handle.0.lock().peers.get(&peer).unwrap().is_only_discovered());
+				assert!(encountered_peers(&handle) <= MAX_ENCOUNTERED_PEERS);
+			}
+		}
+	}
+
+	#[test]
+	fn reporting_encountered_peer_evicts_nothing() {
+		let handle = peerstore_handle_test();
+		let peers = (0..MAX_ENCOUNTERED_PEERS).map(|_| PeerId::random()).collect::<Vec<_>>();
+
+		for _ in 0..2 {
+			for peer in &peers {
+				handle.report_peer(*peer, ReputationChange::new(-1, "test"));
+				handle.set_peer_role(peer, ObservedRole::Full);
+			}
+			assert_eq!(handle.peer_count(), MAX_ENCOUNTERED_PEERS);
+		}
+
+		handle.report_peer(PeerId::random(), ReputationChange::new(-1, "test"));
+		assert_eq!(handle.peer_count(), ENCOUNTERED_PEERS_LOW_WATER + 1);
+	}
+
+	#[test]
+	fn banned_peers_are_evicted_last() {
+		let handle = peerstore_handle_test();
+		let ban =
+			|peer| handle.report_peer(peer, ReputationChange::new(BANNED_THRESHOLD - 1, "test"));
+
+		// which peers are evicted is arbitrary, so use enough peers to rule out luck
+		let banned = (0..64).map(|_| PeerId::random()).collect::<Vec<_>>();
+		banned.iter().for_each(|peer| ban(*peer));
+
+		for _ in 0..2 * MAX_ENCOUNTERED_PEERS {
+			handle.report_peer(PeerId::random(), ReputationChange::new(-1, "test"));
+		}
+		assert!(banned.iter().all(|peer| handle.is_banned(peer)));
+
+		// banned peers are bounded as well
+		for _ in 0..2 * MAX_ENCOUNTERED_PEERS {
+			ban(PeerId::random());
+			assert!(handle.peer_count() <= MAX_ENCOUNTERED_PEERS);
+		}
+	}
+
+	// Discovered peers are the candidates for outgoing connections. A remote must not be able to
+	// replace them with peers of its choice by connecting with many peer IDs.
+	#[test]
+	fn encountered_peers_do_not_evict_discovered_peers() {
+		let handle = peerstore_handle_test();
+
+		let discovered = (0..64).map(|_| PeerId::random()).collect::<Vec<_>>();
+		for peer in &discovered {
+			PeerStoreProvider::add_known_peer(&handle, *peer);
+		}
+
+		for _ in 0..2 * MAX_ENCOUNTERED_PEERS {
+			handle.report_peer(PeerId::random(), ReputationChange::new(-1, "test"));
+		}
+
+		let peers = &handle.0.lock().peers;
+		assert!(discovered.iter().all(|peer| peers.contains_key(peer)));
+	}
+
+	#[test]
+	fn peers_whose_reputation_decayed_are_bounded_as_discovered_peers() {
+		let handle = peerstore_handle_test();
+
+		for _ in 0..MAX_DISCOVERED_PEERS {
+			PeerStoreProvider::add_known_peer(&handle, PeerId::random());
+		}
+		for _ in 0..MAX_ENCOUNTERED_PEERS {
+			handle.report_peer(PeerId::random(), ReputationChange::new(-1, "test"));
+		}
+		assert_eq!(handle.peer_count(), MAX_DISCOVERED_PEERS + MAX_ENCOUNTERED_PEERS);
+
+		handle.progress_time(1);
+		assert_eq!(encountered_peers(&handle), 0);
+		assert!(handle.peer_count() <= MAX_DISCOVERED_PEERS);
+	}
 
 	#[test]
 	fn decaying_zero_reputation_yields_zero() {
