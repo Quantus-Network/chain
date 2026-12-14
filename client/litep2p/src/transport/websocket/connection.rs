@@ -20,16 +20,17 @@
 
 use crate::{
 	config::Role,
-	crypto::{
-		dilithium::Keypair,
-		noise::{self, NoiseSocket},
-	},
+	crypto::noise::{self, AuthenticKeypair, NoiseSocket},
 	error::{Error, NegotiationError, SubstreamError},
 	multistream_select::{dialer_select_proto, listener_select_proto, Negotiated, Version},
 	protocol::{Direction, Permit, ProtocolCommand, ProtocolSet, SubstreamKeepAlive},
 	substream,
 	transport::{
-		websocket::{stream::BufferedStream, substream::Substream},
+		opening_timeout,
+		websocket::{
+			stream::{websocket_config, BufferedStream},
+			substream::Substream,
+		},
 		Endpoint,
 	},
 	types::{protocol::ProtocolName, ConnectionId, SubstreamId},
@@ -43,7 +44,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use url::Url;
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 mod schema {
 	pub(super) mod noise {
@@ -227,7 +228,7 @@ impl WebSocketConnection {
 	/// Open WebSocket connection.
 	pub(super) async fn open_connection(
 		connection_id: ConnectionId,
-		keypair: Keypair,
+		authentic_keypair: Arc<AuthenticKeypair>,
 		stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
 		address: Multiaddr,
 		dialed_peer: PeerId,
@@ -251,7 +252,7 @@ impl WebSocketConnection {
 			Role::Dialer,
 			address,
 			connection_id,
-			keypair,
+			authentic_keypair,
 			yamux_config,
 			max_read_ahead_factor,
 			max_write_buffer_size,
@@ -264,7 +265,7 @@ impl WebSocketConnection {
 	pub(super) async fn accept_connection(
 		stream: TcpStream,
 		connection_id: ConnectionId,
-		keypair: Keypair,
+		authentic_keypair: Arc<AuthenticKeypair>,
 		address: Multiaddr,
 		yamux_config: crate::yamux::Config,
 		max_read_ahead_factor: usize,
@@ -273,15 +274,21 @@ impl WebSocketConnection {
 	) -> Result<NegotiatedConnection, NegotiationError> {
 		let stream = MaybeTlsStream::Plain(stream);
 
+		let stream = tokio::time::timeout(
+			opening_timeout(Role::Listener, substream_open_timeout),
+			tokio_tungstenite::accept_async_with_config(stream, Some(websocket_config())),
+		)
+		.await
+		.map_err(|_| NegotiationError::Timeout)?
+		.map_err(NegotiationError::WebSocket)?;
+
 		Self::negotiate_connection(
-			tokio_tungstenite::accept_async(stream)
-				.await
-				.map_err(NegotiationError::WebSocket)?,
+			stream,
 			None,
 			Role::Listener,
 			address,
 			connection_id,
-			keypair,
+			authentic_keypair,
 			yamux_config,
 			max_read_ahead_factor,
 			max_write_buffer_size,
@@ -297,7 +304,7 @@ impl WebSocketConnection {
 		role: Role,
 		address: Multiaddr,
 		connection_id: ConnectionId,
-		keypair: Keypair,
+		authentic_keypair: Arc<AuthenticKeypair>,
 		yamux_config: crate::yamux::Config,
 		max_read_ahead_factor: usize,
 		max_write_buffer_size: usize,
@@ -313,13 +320,12 @@ impl WebSocketConnection {
 		);
 		let stream = BufferedStream::new(stream);
 
-		// negotiate `noise`. Listeners bound the wait for the peer's first
-		// bytes; the handshake itself still uses `substream_open_timeout`.
+		// negotiate `noise`
 		let (stream, _) = Self::negotiate_protocol(
 			stream,
 			&role,
 			vec!["/noise"],
-			noise::inbound_preamble_timeout(role, substream_open_timeout),
+			opening_timeout(role, substream_open_timeout),
 		)
 		.await?;
 
@@ -331,7 +337,7 @@ impl WebSocketConnection {
 		// perform noise handshake
 		let (stream, peer) = noise::handshake(
 			stream.inner(),
-			&keypair,
+			authentic_keypair,
 			role,
 			max_read_ahead_factor,
 			max_write_buffer_size,
@@ -635,9 +641,9 @@ mod tests {
 	use crate::transport::websocket::WebSocketTransport;
 
 	use super::*;
+	use crate::crypto::dilithium::Keypair;
 	use futures::AsyncWriteExt;
 	use hickory_resolver::TokioResolver;
-	use std::sync::Arc;
 	use tokio::net::TcpListener;
 
 	#[tokio::test]
@@ -678,7 +684,7 @@ mod tests {
 
 		match WebSocketConnection::open_connection(
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			stream,
 			address.clone(),
 			peer,
@@ -732,7 +738,7 @@ mod tests {
 		match WebSocketConnection::accept_connection(
 			stream,
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			dialer_address,
 			Default::default(),
 			5,
@@ -794,7 +800,7 @@ mod tests {
 
 		match WebSocketConnection::open_connection(
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			stream,
 			address.clone(),
 			peer,
@@ -857,7 +863,7 @@ mod tests {
 		match WebSocketConnection::accept_connection(
 			stream,
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			dialer_address,
 			Default::default(),
 			5,
@@ -872,6 +878,40 @@ mod tests {
 			)) => {},
 			Err(error) => panic!("invalid error: {error:?}"),
 		}
+	}
+
+	/// A peer that opens the WebSocket port and never sends the HTTP upgrade is
+	/// dropped at the opening timeout, not at the end of the connection budget.
+	#[tokio::test(start_paused = true)]
+	async fn silent_inbound_peer_is_dropped_before_the_upgrade() {
+		let listener = TcpListener::bind("[::1]:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+
+		let (Ok(_silent_dialer), Ok((stream, dialer_address))) =
+			tokio::join!(TcpStream::connect(address), listener.accept(),)
+		else {
+			panic!("failed to establish connection");
+		};
+		let dialer_address = Multiaddr::empty()
+			.with(Protocol::from(dialer_address.ip()))
+			.with(Protocol::Tcp(dialer_address.port()))
+			.with(Protocol::Ws(std::borrow::Cow::Borrowed("/")));
+
+		let started = tokio::time::Instant::now();
+		let result = WebSocketConnection::accept_connection(
+			stream,
+			ConnectionId::from(0usize),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
+			dialer_address,
+			Default::default(),
+			5,
+			2,
+			Duration::from_secs(60),
+		)
+		.await;
+
+		assert!(matches!(result, Err(NegotiationError::Timeout)), "{result:?}");
+		assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
 	}
 
 	#[tokio::test]
@@ -917,7 +957,7 @@ mod tests {
 
 			let (_stream, _peer) = noise::handshake(
 				stream.inner(),
-				&keypair,
+				Arc::new(AuthenticKeypair::new(&keypair).unwrap()),
 				Role::Dialer,
 				5,
 				2,
@@ -933,7 +973,7 @@ mod tests {
 		match WebSocketConnection::accept_connection(
 			stream,
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			dialer_address,
 			Default::default(),
 			5,
@@ -1005,7 +1045,7 @@ mod tests {
 		match WebSocketConnection::accept_connection(
 			stream,
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			dialer_address,
 			Default::default(),
 			5,
@@ -1066,7 +1106,7 @@ mod tests {
 
 		match WebSocketConnection::open_connection(
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			stream,
 			address.clone(),
 			peer,
@@ -1126,7 +1166,7 @@ mod tests {
 			let keypair = Keypair::generate();
 			let (stream, _peer) = noise::handshake(
 				stream.inner(),
-				&keypair,
+				Arc::new(AuthenticKeypair::new(&keypair).unwrap()),
 				Role::Dialer,
 				5,
 				2,
@@ -1149,7 +1189,7 @@ mod tests {
 		match WebSocketConnection::accept_connection(
 			stream,
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			dialer_address,
 			Default::default(),
 			5,
@@ -1195,7 +1235,7 @@ mod tests {
 			// do a noise handshake
 			let (stream, _peer) = noise::handshake(
 				stream.inner(),
-				&keypair,
+				Arc::new(AuthenticKeypair::new(&keypair).unwrap()),
 				Role::Listener,
 				5,
 				2,
@@ -1234,7 +1274,7 @@ mod tests {
 
 		match WebSocketConnection::open_connection(
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			stream,
 			address.clone(),
 			peer,
@@ -1296,7 +1336,7 @@ mod tests {
 			let keypair = Keypair::generate();
 			let (_stream, _peer) = noise::handshake(
 				stream.inner(),
-				&keypair,
+				Arc::new(AuthenticKeypair::new(&keypair).unwrap()),
 				Role::Dialer,
 				5,
 				2,
@@ -1312,7 +1352,7 @@ mod tests {
 		match WebSocketConnection::accept_connection(
 			stream,
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			dialer_address,
 			Default::default(),
 			5,
@@ -1356,7 +1396,7 @@ mod tests {
 			// do a noise handshake
 			let (_stream, _peer) = noise::handshake(
 				stream.inner(),
-				&keypair,
+				Arc::new(AuthenticKeypair::new(&keypair).unwrap()),
 				Role::Listener,
 				5,
 				2,
@@ -1388,7 +1428,7 @@ mod tests {
 
 		match WebSocketConnection::open_connection(
 			ConnectionId::from(0usize),
-			Keypair::generate(),
+			Arc::new(AuthenticKeypair::new(&Keypair::generate()).unwrap()),
 			stream,
 			address.clone(),
 			peer,

@@ -1,0 +1,33 @@
+# Vendored from https://github.com/libp2p/rust-yamux at yamux-v0.13.10 (crates.io
+# yamux 0.13.10) and applied through `[patch.crates-io]` in the workspace manifest.
+# `src/` is byte-identical to the published crate except where noted below.
+#
+# Local changes on top of upstream:
+# - src/frame/io.rs: the frame body buffer grows as bytes arrive instead of being
+#   allocated from the 12-byte header, so a remote cannot pin a 1 MiB allocation
+#   per connection without sending the data.
+[package]
+authors = ["Parity Technologies <admin@parity.io>"]
+categories = ["network-programming"]
+description = "Multiplexer over reliable, ordered connections"
+edition = "2021"
+keywords = ["network", "protocol"]
+license = "Apache-2.0 OR MIT"
+name = "yamux"
+publish = false
+repository = "https://github.com/paritytech/yamux"
+version = "0.13.10"
+
+[dependencies]
+futures = { version = "0.3.12", default-features = false, features = ["executor", "std"] }
+log = "0.4.8"
+nohash-hasher = "0.2"
+parking_lot = "0.12"
+pin-project = "1.1.0"
+rand = "0.9.0"
+static_assertions = "1"
+web-time = "1.1.0"
+
+[dev-dependencies]
+futures = { version = "0.3.12", default-features = false, features = ["executor"] }
+quickcheck = { package = "quickcheck-ext", path = "../quickcheck-ext" }

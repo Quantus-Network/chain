@@ -58,6 +58,9 @@ members = [
 	"pallets/vesting",
 	"pallets/wormhole",
 	"pallets/zk-tree",
+	"patches/quickcheck-ext",
+	"patches/sp-maybe-compressed-blob",
+	"patches/yamux",
 	"primitives/api-proc-macro",
 	"primitives/consensus/qpow",
 	"primitives/dilithium-crypto",
@@ -389,8 +392,10 @@ sc-service = { path = "client/service" }
 sc-telemetry = { path = "client/telemetry" }
 sc-transaction-pool = { path = "client/transaction-pool" }
 sp-api-proc-macro = { path = "./primitives/api-proc-macro" }
+sp-maybe-compressed-blob = { path = "./patches/sp-maybe-compressed-blob" }
 sp-state-machine = { path = "./primitives/state-machine" }
 sp-wasm-interface = { path = "./client/wasm-interface" }
+yamux = { path = "./patches/yamux" }
 
 [profile.release]
 opt-level = 3

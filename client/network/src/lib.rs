@@ -307,20 +307,18 @@ pub const MAX_CONNECTIONS_ESTABLISHED_INCOMING: u32 = 10_000;
 /// This must stay well below a typical process `nofile` limit (often 1024).
 pub const MAX_CONNECTIONS_PENDING_INCOMING: u32 = 128;
 
-/// Maximum number of not-yet-established incoming connections from one source IP.
-///
-/// Separate from [`MAX_CONNECTIONS_INCOMING_PER_IP`], which also counts
-/// established connections. A connection that sends nothing holds a pending
-/// slot until the first-message timeout, so this share stays small enough
-/// that one handful of addresses cannot fill [`MAX_CONNECTIONS_PENDING_INCOMING`].
-/// IPv6 sources are grouped by `/64`.
-pub const MAX_CONNECTIONS_PENDING_INCOMING_PER_IP: u32 = 4;
-
 /// Maximum number of incoming connections (pending + established) from one source IP.
 ///
 /// IPv6 sources are grouped by `/64`. This prevents a single host from filling
 /// the established-incoming pool with unique peer IDs.
 pub const MAX_CONNECTIONS_INCOMING_PER_IP: u32 = 16;
+
+/// Maximum number of incoming connections in handshake from one source IP.
+///
+/// IPv6 sources are grouped by `/48`. A handshake takes a fraction of a second,
+/// so an honest host rarely has more than one in flight, while without this cap
+/// eight addresses holding silent sockets could fill the whole pending pool.
+pub const MAX_CONNECTIONS_PENDING_INCOMING_PER_IP: u32 = 4;
 
 /// Maximum response size limit.
 pub const MAX_RESPONSE_SIZE: u64 = 16 * 1024 * 1024;

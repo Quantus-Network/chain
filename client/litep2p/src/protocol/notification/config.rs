@@ -48,6 +48,10 @@ pub struct Config {
 	/// Maximum notification size.
 	_max_notification_size: usize,
 
+	/// Maximum handshake size accepted from the remote peer, if tighter than the
+	/// notification size.
+	pub(crate) max_handshake_size: Option<usize>,
+
 	/// Handshake bytes.
 	pub(crate) handshake: Arc<RwLock<Vec<u8>>>,
 
@@ -101,6 +105,7 @@ impl Config {
 				protocol_name,
 				codec: ProtocolCodec::UnsignedVarint(Some(max_notification_size)),
 				_max_notification_size: max_notification_size,
+				max_handshake_size: None,
 				auto_accept,
 				handshake,
 				fallback_names,
@@ -138,6 +143,9 @@ pub struct ConfigBuilder {
 	/// Maximum notification size.
 	max_notification_size: Option<usize>,
 
+	/// Maximum handshake size accepted from the remote peer.
+	max_handshake_size: Option<usize>,
+
 	/// Handshake bytes.
 	handshake: Option<Vec<u8>>,
 
@@ -164,6 +172,7 @@ impl ConfigBuilder {
 		Self {
 			protocol_name,
 			max_notification_size: None,
+			max_handshake_size: None,
 			handshake: None,
 			fallback_names: Vec::new(),
 			auto_accept_inbound_for_initiated: false,
@@ -182,6 +191,15 @@ impl ConfigBuilder {
 	/// Set handshake.
 	pub fn with_handshake(mut self, handshake: Vec<u8>) -> Self {
 		self.handshake = Some(handshake);
+		self
+	}
+
+	/// Reject remote handshakes above `max_handshake_size`, read from their length prefix.
+	///
+	/// Without this, a handshake may be as large as a notification, which lets a peer
+	/// that has not been accepted yet push `max_notification_size` bytes per substream.
+	pub fn with_max_handshake_size(mut self, max_handshake_size: usize) -> Self {
+		self.max_handshake_size = Some(max_handshake_size);
 		self
 	}
 
@@ -243,7 +261,7 @@ impl ConfigBuilder {
 
 	/// Build notification configuration.
 	pub fn build(mut self) -> (Config, NotificationHandle) {
-		Config::new(
+		let (mut config, handle) = Config::new(
 			self.protocol_name,
 			self.max_notification_size.take().expect("notification size to be specified"),
 			self.handshake.take().expect("handshake to be specified"),
@@ -252,6 +270,9 @@ impl ConfigBuilder {
 			self.sync_channel_size,
 			self.async_channel_size,
 			self.should_dial,
-		)
+		);
+		config.max_handshake_size = self.max_handshake_size;
+
+		(config, handle)
 	}
 }
