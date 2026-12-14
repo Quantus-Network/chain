@@ -69,12 +69,13 @@ impl<T: pallet_reversible_transfers::Config + Send + Sync + alloc::fmt::Debug>
 	const IDENTIFIER: &'static str = "ReversibleTransactionExtension";
 
 	fn weight(&self, call: &RuntimeCall) -> Weight {
-		// Worst case — a high-security signer scheduling a transfer, seven reads
+		// Worst case — a high-security signer scheduling a transfer, eight reads
 		// and one write:
 		//   1r `HighSecurityAccounts` classification        (validate)
 		//   1r `NextFeeMultiplier` for the fee ceiling      (validate)
 		//   1r `HighSecurityTxQuota` ring, admission check  (validate)
-		//   1r `System::Number`, 1r `Timestamp::Now`, 1r `Scheduler::Agenda`
+		//   1r `System::InherentsApplied`, 1r `System::Number`,
+		//      1r `Timestamp::Now`, 1r `Scheduler::Agenda`
 		//      for the agenda-room check                    (validate)
 		//   1r+1w `HighSecurityTxQuota` ring, recording     (prepare)
 		// plus, for a batch that schedules a transfer after a `cancel` or
@@ -89,7 +90,7 @@ impl<T: pallet_reversible_transfers::Config + Send + Sync + alloc::fmt::Debug>
 		// modeled: this is a solo PoW chain (no PoV), matching `DbWeight`
 		// usage across the runtime.
 		T::DbWeight::get()
-			.reads_writes(7, 1)
+			.reads_writes(8, 1)
 			.saturating_add(T::DbWeight::get().reads(Self::agenda_fits_reads(call)))
 	}
 
@@ -193,7 +194,15 @@ impl<T: pallet_reversible_transfers::Config + Send + Sync + alloc::fmt::Debug>
 		// fee is paid. `cancel` and `recover_funds` take no agenda slot; walked
 		// in dispatch order, each pending transfer they remove from that same
 		// agenda is a slot a later `schedule_transfer` in the batch may take.
-		if let Some(data) = high_security {
+		//
+		// A timestamp delay is checked at inclusion only. The pool validates on
+		// the parent's state, before the next block's timestamp inherent, and
+		// that block may stamp any time from `Now + MinimumPeriod` on: its upper
+		// limit is the importer's clock, not chain state. The transfer may then
+		// land in this agenda or any later one, so a full agenda does not show
+		// it unschedulable. A block delay resolves against the block number,
+		// which the pool already sees as the next block's.
+		if let Some(data) = high_security.filter(|data| Self::target_agenda_is_known(&data.delay)) {
 			let when = pallet_scheduler::Pallet::<Runtime>::agenda_for(
 				pallet_reversible_transfers::Pallet::<Runtime>::dispatch_time_for(&data.delay),
 			);
@@ -242,13 +251,24 @@ impl<T: pallet_reversible_transfers::Config + Send + Sync> ReversibleTransaction
 		crate::configs::HighSecurityConfig::agenda_fits_reads(call)
 	}
 
+	/// Whether the state `validate` runs on already fixes the agenda a transfer
+	/// scheduled with `delay` lands in: always for a block delay, and for a
+	/// timestamp delay once the block's inherents, the timestamp among them, have
+	/// been applied. One `System::InherentsApplied` read.
+	fn target_agenda_is_known(
+		delay: &pallet_reversible_transfers::BlockNumberOrTimestampOf<Runtime>,
+	) -> bool {
+		matches!(delay, qp_scheduler::BlockNumberOrTimestamp::BlockNumber(_)) ||
+			frame_system::Pallet::<Runtime>::inherents_applied()
+	}
+
 	/// What a non-high-security signer gets back from `weight()`: the fee
 	/// ceiling's multiplier read, the agenda-room reads, the quota ring
 	/// reads/write and any agenda-credit reads, all of which only a high-security
 	/// signer performs.
 	pub fn non_high_security_refund(call: &RuntimeCall) -> Weight {
 		T::DbWeight::get()
-			.reads_writes(6, 1)
+			.reads_writes(7, 1)
 			.saturating_add(T::DbWeight::get().reads(Self::agenda_fits_reads(call)))
 	}
 }
@@ -1360,21 +1380,22 @@ mod tests {
 		let call = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
 
 		// High-security worst case: classification + `NextFeeMultiplier` +
-		// quota-ring admission read + the three agenda-room reads
-		// (`System::Number`, `Timestamp::Now`, `Scheduler::Agenda`) in
-		// `validate`, ring read/write in `prepare`. The quota helpers do not
-		// re-read `HighSecurityAccounts`, so it is read exactly once.
+		// quota-ring admission read + the four agenda-room reads
+		// (`System::InherentsApplied`, `System::Number`, `Timestamp::Now`,
+		// `Scheduler::Agenda`) in `validate`, ring read/write in `prepare`. The
+		// quota helpers do not re-read `HighSecurityAccounts`, so it is read
+		// exactly once.
 		assert_eq!(
 			<ReversibleTransactionExtension<Runtime> as TransactionExtension<RuntimeCall>>::weight(
 				&ext, &call
 			),
-			db.reads_writes(7, 1)
+			db.reads_writes(8, 1)
 		);
 
 		// Non-high-security traffic executes only the classification read;
 		// everything else is refunded.
 		let refund = ReversibleTransactionExtension::<Runtime>::non_high_security_refund(&call);
-		assert_eq!(refund, db.reads_writes(6, 1));
+		assert_eq!(refund, db.reads_writes(7, 1));
 		assert_eq!(
 			<ReversibleTransactionExtension<Runtime> as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				refund, &Default::default(), &Default::default(), 0, &Ok(())
@@ -1411,16 +1432,16 @@ mod tests {
 		let per_recover = 2 + u64::from(
 			<Runtime as pallet_reversible_transfers::Config>::MaxPendingPerAccount::get(),
 		);
-		assert_eq!(weight_of(&schedule), db.reads_writes(7, 1));
-		assert_eq!(weight_of(&batch(vec![cancel.clone(), recover.clone()])), db.reads_writes(7, 1));
+		assert_eq!(weight_of(&schedule), db.reads_writes(8, 1));
+		assert_eq!(weight_of(&batch(vec![cancel.clone(), recover.clone()])), db.reads_writes(8, 1));
 		let mixed = batch(vec![cancel.clone(), recover.clone(), schedule.clone(), cancel.clone()]);
 		assert_eq!(
 			weight_of(&mixed),
-			db.reads_writes(7, 1).saturating_add(db.reads(4 + per_recover))
+			db.reads_writes(8, 1).saturating_add(db.reads(4 + per_recover))
 		);
 		assert_eq!(
 			ReversibleTransactionExtension::<Runtime>::non_high_security_refund(&mixed),
-			db.reads_writes(6, 1).saturating_add(db.reads(4 + per_recover))
+			db.reads_writes(7, 1).saturating_add(db.reads(4 + per_recover))
 		);
 
 		// A tipped transaction additionally reads `HighSecurityAccounts` in
