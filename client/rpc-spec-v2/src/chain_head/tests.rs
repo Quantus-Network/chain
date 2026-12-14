@@ -21,7 +21,7 @@ use crate::{
 	chain_head::{api::ChainHeadApiClient, event::MethodResponse, test_utils::ChainHeadMockClient},
 	common::events::{StorageQuery, StorageQueryType, StorageResultType},
 	hex_string,
-	runtime_call_policy::MAX_PUBLIC_FEE_QUERY_INPUT_LEN,
+	runtime_call_policy::{MAX_PUBLIC_FEE_QUERY_INPUT_LEN, PUBLIC_EXTRINSIC_INPUT_CALLS},
 };
 use assert_matches::assert_matches;
 use codec::{Decode, Encode};
@@ -34,8 +34,7 @@ use jsonrpsee::{
 };
 use sc_block_builder::BlockBuilderBuilder;
 use sc_client_api::ChildInfo;
-use sc_rpc::testing::TokioTestExecutor;
-use sc_rpc_api::DenyUnsafe;
+use sc_rpc::{testing::TokioTestExecutor, DenyUnsafe};
 use sc_service::client::new_with_backend;
 use sp_blockchain::HeaderBackend;
 use sp_consensus::BlockOrigin;
@@ -563,7 +562,7 @@ async fn get_body() {
 
 #[tokio::test]
 async fn call_runtime() {
-	let (_client, api, mut block_sub, sub_id, block) = setup_api().await;
+	let (_client, mut api, mut block_sub, sub_id, block) = setup_api().await;
 	let block_hash = format!("{:?}", block.header.hash());
 	let invalid_hash = hex_string(&INVALID_HASH);
 
@@ -621,8 +620,10 @@ async fn call_runtime() {
 			FollowEvent::OperationCallDone(done) if done.operation_id == operation_id && done.output == "0x0000000000000000"
 	);
 
-	// The `current_epoch` takes no parameters and not draining the input buffer
-	// will cause the execution to fail.
+	// `BabeApi_current_epoch` is not on the public allowlist. Upstream ran this
+	// with no gate; the trusted-caller path is what the rest of the assertion
+	// covers. Not draining the input buffer makes execution fail.
+	api.extensions_mut().insert(DenyUnsafe::No);
 	let response: MethodResponse = api
 		.call("chainHead_v1_call", [&sub_id, &block_hash, "BabeApi_current_epoch", "0x00"])
 		.await
@@ -662,7 +663,7 @@ async fn call_runtime_denied_for_untrusted_callers() {
 			.await
 			.unwrap_err();
 		assert_matches!(err,
-			Error::JsonRpc(ref err) if err.code() == super::error::rpc_spec_v2::INVALID_RUNTIME_CALL && err.message().contains("untrusted callers")
+			Error::JsonRpc(ref err) if err.code() == super::error::json_rpc_spec::INVALID_PARAM_ERROR && err.message().contains("untrusted callers")
 		);
 	}
 
@@ -702,6 +703,21 @@ async fn call_runtime_denied_for_untrusted_callers() {
 }
 
 #[tokio::test]
+async fn call_runtime_allows_merkle_proof_for_untrusted_callers() {
+	let (_client, mut api, _block_sub, sub_id, block) = setup_api().await;
+	let block_hash = format!("{:?}", block.header.hash());
+
+	// Pinned blocks are recent, so chainHead serves the proof that state_call
+	// windows. The gate must start the operation rather than refuse it.
+	api.extensions_mut().insert(DenyUnsafe::Yes);
+	let response: MethodResponse = api
+		.call("chainHead_v1_call", [&sub_id, &block_hash, "ZkTreeApi_get_merkle_proof", "0x00"])
+		.await
+		.unwrap();
+	assert_matches!(response, MethodResponse::Started(_));
+}
+
+#[tokio::test]
 async fn call_runtime_fee_query_input_capped_for_untrusted_callers() {
 	let (_client, mut api, _block_sub, sub_id, block) = setup_api().await;
 	let block_hash = format!("{:?}", block.header.hash());
@@ -710,12 +726,7 @@ async fn call_runtime_fee_query_input_capped_for_untrusted_callers() {
 	// Untrusted (public) connection: a fee query above the payment RPC's
 	// pre-decode cap is refused synchronously, before the executor is spawned.
 	api.extensions_mut().insert(DenyUnsafe::Yes);
-	for method in [
-		"TransactionPaymentApi_query_info",
-		"TransactionPaymentApi_query_fee_details",
-		"TransactionPaymentCallApi_query_call_info",
-		"TransactionPaymentCallApi_query_call_fee_details",
-	] {
+	for &method in PUBLIC_EXTRINSIC_INPUT_CALLS {
 		let err = api
 			.call::<_, serde_json::Value>(
 				"chainHead_v1_call",

@@ -1,20 +1,4 @@
-// This file is part of Substrate.
-
-// Copyright (C) Parity Technologies (UK) Ltd.
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
-
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-// GNU General Public License for more details.
-
-// You should have received a copy of the GNU General Public License
-// along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 //! Policy for which runtime APIs an untrusted (public) caller may invoke
 //! through an offchain `executor().call(.., CallContext::Offchain)` RPC
@@ -31,21 +15,23 @@
 //! kept off the fee-free pool-admission path) — a fee-free remote DoS.
 //!
 //! This module is the single source of truth for the allowlist that every one
-//! of those surfaces applies to untrusted callers: only cheap, read-only
-//! runtime APIs that legitimate tooling (subxt, wallets, explorers) relies on.
-//! Trusted callers (local connection / `--rpc-methods unsafe`) are not gated by
-//! this and keep full runtime-API access.
+//! of those surfaces applies to untrusted callers. Trust follows the
+//! per-connection [`DenyUnsafe`] flag, which the RPC server sets from the
+//! listener address and `--rpc-methods` (`unsafe` trusts every connection,
+//! `auto` trusts only loopback, `safe` trusts none). The allowlist is a
+//! compile-time constant.
 
 use jsonrpsee::Extensions;
-use sc_rpc_api::DenyUnsafe;
+use sc_rpc::DenyUnsafe;
 
-/// Cheap, read-only runtime APIs an untrusted (public) caller may invoke
-/// through an offchain runtime-call RPC surface.
+/// Cheap runtime APIs an untrusted (public) caller may invoke through an
+/// offchain runtime-call RPC surface.
 ///
-/// Everything not on this list (block building, execution, transaction
-/// validation, genesis construction, offchain worker, …) is refused for
-/// untrusted callers. Operators who need a wider public surface can extend this
-/// list.
+/// Everything not on this list (block building, execution, genesis
+/// construction, offchain worker, …) is refused for untrusted callers.
+/// `TaggedTransactionQueue_validate_transaction` is included because public
+/// submission (`transaction_v1_broadcast`) already runs that admission work,
+/// and RPC-v2 clients call it before they broadcast.
 pub const PUBLIC_RUNTIME_CALL_ALLOWLIST: &[&str] = &[
 	"Core_version",
 	"Metadata_metadata",
@@ -60,10 +46,17 @@ pub const PUBLIC_RUNTIME_CALL_ALLOWLIST: &[&str] = &[
 	"TransactionPaymentCallApi_query_call_fee_details",
 	"TransactionPaymentCallApi_query_weight_to_fee",
 	"TransactionPaymentCallApi_query_length_to_fee",
+	"TaggedTransactionQueue_validate_transaction",
 ];
 
-/// Maximum input length an untrusted (public) caller may pass to a fee query
-/// that decodes a caller-supplied extrinsic or `RuntimeCall`.
+/// `chainHead_v1_call` also serves this. The follow subscription only pins
+/// recent blocks, so the deep-history proof window that `state_call` and
+/// `archive_v1_call` enforce does not apply. Those surfaces must not treat
+/// this method as generally allowlisted.
+pub const CHAIN_HEAD_MERKLE_PROOF_CALL: &str = "ZkTreeApi_get_merkle_proof";
+
+/// Maximum input length an untrusted (public) caller may pass to a call that
+/// decodes a caller-supplied extrinsic or `RuntimeCall`.
 ///
 /// Same value as `MAX_ENCODED_EXTRINSIC_LEN` in `pallet-transaction-payment-rpc`
 /// (5 MiB, this chain's maximum block length), which `payment_queryInfo` /
@@ -71,18 +64,20 @@ pub const PUBLIC_RUNTIME_CALL_ALLOWLIST: &[&str] = &[
 /// request-body limit is larger (15 MB by default), so without this cap the
 /// generic runtime-call surfaces would decode and weigh an extrinsic that no
 /// block can include. The cap covers the whole input: the encoded extrinsic or
-/// call plus its `len: u32` argument.
+/// call plus its other arguments. Kept here so this crate does not depend on
+/// the payment RPC; the node asserts the two constants are equal.
 pub const MAX_PUBLIC_FEE_QUERY_INPUT_LEN: usize = 5 * 1024 * 1024;
 
-/// Allowlisted fee queries whose input carries a caller-supplied extrinsic or
+/// Allowlisted calls whose input carries a caller-supplied extrinsic or
 /// `RuntimeCall`, capped at [`MAX_PUBLIC_FEE_QUERY_INPUT_LEN`] for untrusted
 /// callers. `query_weight_to_fee` / `query_length_to_fee` take a fixed-size
 /// argument and are not capped.
-const PUBLIC_FEE_QUERIES_WITH_INPUT_CAP: &[&str] = &[
+pub const PUBLIC_EXTRINSIC_INPUT_CALLS: &[&str] = &[
 	"TransactionPaymentApi_query_info",
 	"TransactionPaymentApi_query_fee_details",
 	"TransactionPaymentCallApi_query_call_info",
 	"TransactionPaymentCallApi_query_call_fee_details",
+	"TaggedTransactionQueue_validate_transaction",
 ];
 
 /// Whether an untrusted (public) caller may invoke `method` as an offchain
@@ -91,11 +86,23 @@ pub fn is_public_runtime_call_allowed(method: &str) -> bool {
 	PUBLIC_RUNTIME_CALL_ALLOWLIST.contains(&method)
 }
 
+/// Whether an untrusted caller may invoke `method` through `chainHead_v1_call`.
+///
+/// The shared allowlist, plus [`CHAIN_HEAD_MERKLE_PROOF_CALL`].
+pub fn is_public_chain_head_runtime_call_allowed(method: &str) -> bool {
+	is_public_runtime_call_allowed(method) || method == CHAIN_HEAD_MERKLE_PROOF_CALL
+}
+
 /// Whether an untrusted (public) caller may pass `input_len` bytes of call data
-/// to `method`. See [`MAX_PUBLIC_FEE_QUERY_INPUT_LEN`].
+/// to `method`.
+///
+/// Returns true for every method that is not in [`PUBLIC_EXTRINSIC_INPUT_CALLS`],
+/// including methods the allowlist rejects. It is only a size check. Callers
+/// must also apply [`is_public_runtime_call_allowed`] (or
+/// [`is_runtime_call_allowed`]). [`is_runtime_call_input_allowed`] pairs the
+/// two for one connection.
 pub fn is_public_runtime_call_input_allowed(method: &str, input_len: usize) -> bool {
-	input_len <= MAX_PUBLIC_FEE_QUERY_INPUT_LEN ||
-		!PUBLIC_FEE_QUERIES_WITH_INPUT_CAP.contains(&method)
+	input_len <= MAX_PUBLIC_FEE_QUERY_INPUT_LEN || !PUBLIC_EXTRINSIC_INPUT_CALLS.contains(&method)
 }
 
 /// Whether the connection behind `ext` is trusted, following the per-connection
@@ -104,14 +111,39 @@ pub fn is_public_runtime_call_input_allowed(method: &str, input_len: usize) -> b
 /// A missing extension is treated as untrusted: the server always sets it, so
 /// its absence is a wiring error and must fail closed rather than widen access.
 pub fn is_trusted_caller(ext: &Extensions) -> bool {
-	matches!(ext.get::<DenyUnsafe>(), Some(DenyUnsafe::No))
+	match ext.get::<DenyUnsafe>() {
+		Some(DenyUnsafe::No) => true,
+		Some(DenyUnsafe::Yes) => false,
+		None => {
+			warn_missing_deny_unsafe();
+			false
+		},
+	}
+}
+
+fn warn_missing_deny_unsafe() {
+	static ONCE: std::sync::Once = std::sync::Once::new();
+	ONCE.call_once(|| {
+		log::warn!(
+			"DenyUnsafe extension missing on a runtime-call RPC; treating the caller as untrusted"
+		);
+	});
 }
 
 /// Whether the caller behind `ext` may invoke `method` as an offchain runtime
 /// call: trusted callers may invoke anything, untrusted callers only the
 /// [`PUBLIC_RUNTIME_CALL_ALLOWLIST`].
+///
+/// This does not allow [`CHAIN_HEAD_MERKLE_PROOF_CALL`]. `state_call` and
+/// `archive_v1_call` window that method themselves; `chainHead_v1_call` uses
+/// [`is_chain_head_runtime_call_allowed`].
 pub fn is_runtime_call_allowed(ext: &Extensions, method: &str) -> bool {
 	is_trusted_caller(ext) || is_public_runtime_call_allowed(method)
+}
+
+/// Whether the caller behind `ext` may invoke `method` through `chainHead_v1_call`.
+pub fn is_chain_head_runtime_call_allowed(ext: &Extensions, method: &str) -> bool {
+	is_trusted_caller(ext) || is_public_chain_head_runtime_call_allowed(method)
 }
 
 /// Whether the caller behind `ext` may pass `input_len` bytes of call data to
@@ -119,6 +151,24 @@ pub fn is_runtime_call_allowed(ext: &Extensions, method: &str) -> bool {
 /// [`is_public_runtime_call_input_allowed`].
 pub fn is_runtime_call_input_allowed(ext: &Extensions, method: &str, input_len: usize) -> bool {
 	is_trusted_caller(ext) || is_public_runtime_call_input_allowed(method, input_len)
+}
+
+/// Client-visible refusal when an untrusted caller names a runtime API that is
+/// not on the public allowlist.
+pub fn untrusted_runtime_call_denied_message(method: &str) -> String {
+	format!(
+		"runtime API `{method}` is not available to untrusted callers; \
+		 this connection's DenyUnsafe flag is set from the listener address and `--rpc-methods`"
+	)
+}
+
+/// Client-visible refusal when an untrusted caller's input exceeds
+/// [`MAX_PUBLIC_FEE_QUERY_INPUT_LEN`].
+pub fn untrusted_runtime_call_input_too_long_message(method: &str, input_len: usize) -> String {
+	format!(
+		"input length ({input_len}) of runtime API `{method}` exceeds the maximum allowed \
+		 for untrusted callers ({MAX_PUBLIC_FEE_QUERY_INPUT_LEN})"
+	)
 }
 
 #[cfg(test)]
@@ -130,15 +180,7 @@ mod tests {
 		"BlockBuilder_apply_extrinsic",
 		"Core_execute_block",
 		"BlockBuilder_check_inherents",
-		"TaggedTransactionQueue_validate_transaction",
 		"OffchainWorkerApi_offchain_worker",
-	];
-
-	const EXTRINSIC_FEE_QUERIES: &[&str] = &[
-		"TransactionPaymentApi_query_info",
-		"TransactionPaymentApi_query_fee_details",
-		"TransactionPaymentCallApi_query_call_info",
-		"TransactionPaymentCallApi_query_call_fee_details",
 	];
 
 	fn ext_with(deny_unsafe: Option<DenyUnsafe>) -> Extensions {
@@ -161,6 +203,25 @@ mod tests {
 		for method in HEAVY_METHODS {
 			assert!(!is_public_runtime_call_allowed(method), "{method} should be denied");
 		}
+	}
+
+	#[test]
+	fn validate_transaction_is_public_and_input_capped() {
+		let method = "TaggedTransactionQueue_validate_transaction";
+		assert!(is_public_runtime_call_allowed(method));
+		assert!(PUBLIC_EXTRINSIC_INPUT_CALLS.contains(&method));
+		assert!(is_public_runtime_call_input_allowed(method, MAX_PUBLIC_FEE_QUERY_INPUT_LEN));
+		assert!(!is_public_runtime_call_input_allowed(method, MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1));
+	}
+
+	#[test]
+	fn chain_head_allows_the_merkle_proof_that_state_call_windows() {
+		let method = CHAIN_HEAD_MERKLE_PROOF_CALL;
+		let untrusted = ext_with(Some(DenyUnsafe::Yes));
+		assert!(!is_public_runtime_call_allowed(method));
+		assert!(!is_runtime_call_allowed(&untrusted, method));
+		assert!(is_public_chain_head_runtime_call_allowed(method));
+		assert!(is_chain_head_runtime_call_allowed(&untrusted, method));
 	}
 
 	#[test]
@@ -191,8 +252,8 @@ mod tests {
 	}
 
 	#[test]
-	fn extrinsic_fee_queries_stay_public_up_to_the_input_cap() {
-		for method in EXTRINSIC_FEE_QUERIES {
+	fn extrinsic_input_calls_stay_public_up_to_the_input_cap() {
+		for method in PUBLIC_EXTRINSIC_INPUT_CALLS {
 			assert!(is_public_runtime_call_allowed(method), "{method} should be allowed");
 			assert!(is_public_runtime_call_input_allowed(method, 0));
 			assert!(is_public_runtime_call_input_allowed(method, MAX_PUBLIC_FEE_QUERY_INPUT_LEN));
@@ -204,22 +265,27 @@ mod tests {
 	}
 
 	#[test]
-	fn only_extrinsic_fee_queries_are_input_capped() {
+	fn only_extrinsic_input_calls_are_input_capped() {
 		let uncapped = PUBLIC_RUNTIME_CALL_ALLOWLIST
 			.iter()
-			.filter(|m| !EXTRINSIC_FEE_QUERIES.contains(m));
+			.filter(|m| !PUBLIC_EXTRINSIC_INPUT_CALLS.contains(m));
 		for method in uncapped {
 			assert!(
 				is_public_runtime_call_input_allowed(method, MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1),
 				"{method} should not be capped"
 			);
 		}
+		// A denied method is not size-capped here. The allowlist check refuses it.
+		assert!(is_public_runtime_call_input_allowed(
+			"GenesisBuilder_build_state",
+			MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1
+		));
 	}
 
 	#[test]
 	fn input_cap_applies_to_untrusted_callers_only() {
 		let oversized = MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1;
-		for method in EXTRINSIC_FEE_QUERIES {
+		for method in PUBLIC_EXTRINSIC_INPUT_CALLS {
 			for ext in [ext_with(Some(DenyUnsafe::Yes)), ext_with(None)] {
 				assert!(is_runtime_call_input_allowed(
 					&ext,

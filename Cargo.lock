@@ -9166,7 +9166,6 @@ dependencies = [
  "sc-chain-spec",
  "sc-client-api",
  "sc-rpc",
- "sc-rpc-api",
  "sc-transaction-pool-api",
  "schnellru",
  "serde",

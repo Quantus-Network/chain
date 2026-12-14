@@ -34,7 +34,8 @@ use crate::{
 	common::{events::StorageQuery, storage::QueryResult},
 	hex_string,
 	runtime_call_policy::{
-		is_runtime_call_allowed, is_runtime_call_input_allowed, MAX_PUBLIC_FEE_QUERY_INPUT_LEN,
+		is_chain_head_runtime_call_allowed, is_runtime_call_input_allowed,
+		untrusted_runtime_call_denied_message, untrusted_runtime_call_input_too_long_message,
 	},
 	SubscriptionTaskExecutor,
 };
@@ -515,24 +516,23 @@ where
 		// method and no `check_if_safe`, so without this gate an untrusted
 		// (public) caller could run heavy, unmetered runtime APIs fee-free
 		// (e.g. `GenesisBuilder_build_state`, `BlockBuilder_apply_extrinsic`).
-		// Trust follows the per-connection `DenyUnsafe` extension; a trusted
-		// caller (local / `--rpc-methods unsafe`) keeps full access.
-		if !is_runtime_call_allowed(ext, &function) {
-			return ResponsePayload::error(ChainHeadRpcError::InvalidRuntimeCall(format!(
-				"runtime API `{function}` is not available to untrusted callers; \
-				 use a trusted connection (local, or --rpc-methods unsafe)"
-			)));
+		// Trust follows the per-connection `DenyUnsafe` extension. chainHead
+		// also allows `ZkTreeApi_get_merkle_proof`: it only runs at pinned,
+		// recent blocks, so the deep-history proof window does not apply.
+		// -32602, not -32802: the spec reserves -32802 for `withRuntime: false`.
+		if !is_chain_head_runtime_call_allowed(ext, &function) {
+			return ResponsePayload::error(ChainHeadRpcError::InvalidParam(
+				untrusted_runtime_call_denied_message(&function),
+			));
 		}
 
-		// Allowlisted fee queries decode a caller-supplied extrinsic or call;
-		// hold them to the payment RPC's pre-decode cap rather than the larger
+		// Allowlisted calls that decode a caller-supplied extrinsic or call
+		// are held to the payment RPC's pre-decode cap rather than the larger
 		// JSON-RPC request-body limit.
 		if !is_runtime_call_input_allowed(ext, &function, call_parameters.len()) {
-			return ResponsePayload::error(ChainHeadRpcError::InvalidParam(format!(
-				"input length ({}) of runtime API `{function}` exceeds the maximum allowed \
-				 for untrusted callers ({MAX_PUBLIC_FEE_QUERY_INPUT_LEN})",
-				call_parameters.len()
-			)));
+			return ResponsePayload::error(ChainHeadRpcError::InvalidParam(
+				untrusted_runtime_call_input_too_long_message(&function, call_parameters.len()),
+			));
 		}
 
 		let operation_id = block_guard.operation().operation_id();

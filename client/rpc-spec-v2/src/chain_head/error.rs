@@ -31,9 +31,10 @@ pub enum Error {
 	InvalidBlock,
 	/// A `chainHead_v1_call` was refused. The string is the client-visible reason.
 	///
-	/// Code `-32802` is also the spec error for a follow subscription started with
-	/// `withRuntime` set to `false`. That path supplies that sentence; other
-	/// refusals, such as the untrusted-caller allowlist, supply their own.
+	/// Code `-32802` is the spec error for a follow subscription started with
+	/// `withRuntime` set to `false`. That path supplies that sentence. The
+	/// public allowlist uses [`Error::InvalidParam`] (`-32602`) so a client does
+	/// not read an allowlist refusal as "re-follow with withRuntime".
 	#[error("{0}")]
 	InvalidRuntimeCall(String),
 	/// Wait-for-continue event not generated.

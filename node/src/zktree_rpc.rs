@@ -11,8 +11,9 @@ use sc_client_api::{CallExecutor, ExecutorProvider};
 use sc_rpc_spec_v2::{
 	archive::{error::Error as ArchiveRpcError, MethodResult},
 	runtime_call_policy::{
-		is_public_runtime_call_allowed, is_public_runtime_call_input_allowed, is_trusted_caller,
-		MAX_PUBLIC_FEE_QUERY_INPUT_LEN,
+		is_runtime_call_allowed, is_runtime_call_input_allowed, is_trusted_caller,
+		untrusted_runtime_call_denied_message, untrusted_runtime_call_input_too_long_message,
+		MAX_PUBLIC_FEE_QUERY_INPUT_LEN, PUBLIC_EXTRINSIC_INPUT_CALLS,
 	},
 };
 use serde::{Deserialize, Serialize};
@@ -183,12 +184,12 @@ pub const ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL: &str = "ZkTreeApi_get_merkle_pro
 /// (execution block is the third argument) and the RPC-v2 `archive_v1_call`
 /// (first argument).
 ///
-/// `is_trusted` follows the per-connection `DenyUnsafe` policy. A trusted
-/// caller (local connection, or `--rpc-methods unsafe`) keeps the node's full
-/// functionality: any runtime API at any historical block. Every node here is
-/// forced to `ArchiveCanonical`, so history-reading operators (indexers,
-/// explorers) that run their own node still get the deep reads they run an
-/// archive node for.
+/// Trust follows the per-connection `DenyUnsafe` policy, which the RPC server
+/// sets from the listener address and `--rpc-methods`. A trusted caller keeps
+/// the node's full functionality: any runtime API at any historical block.
+/// Every node here is forced to `ArchiveCanonical`, so history-reading
+/// operators (indexers, explorers) that run their own node still get the deep
+/// reads they run an archive node for.
 ///
 /// An untrusted (public) caller is fail-closed:
 /// * [`ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL`] is bounded to the proof window (see
@@ -198,59 +199,51 @@ pub const ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL: &str = "ZkTreeApi_get_merkle_pro
 ///   data), and historical state cannot see the live tip, so a `frame_system::BlockHash` read there
 ///   cannot enforce it. Neither vendored handler receives `Extensions` (sc-rpc 50's `state_call`,
 ///   sc-rpc-spec-v2's `archive_v1_call`), so `check_if_safe` cannot close this; the check has to
-///   happen here, before the executor loads state.
-/// * Other cheap read-only APIs on the shared [`is_public_runtime_call_allowed`] allowlist run at
-///   the caller's chosen block. Fee queries that decode a caller-supplied extrinsic or call are
+///   happen here, before the executor loads state. This exception is why the gate does not call
+///   [`is_runtime_call_allowed`] first: that helper does not allow the proof.
+/// * Other APIs on the shared allowlist, including `TaggedTransactionQueue_validate_transaction`,
+///   run at the caller's chosen block. Calls that decode a caller-supplied extrinsic or call are
 ///   refused above [`MAX_PUBLIC_FEE_QUERY_INPUT_LEN`] (error 9010), the payment RPC's pre-decode
 ///   cap: the JSON-RPC request-body limit alone admits inputs larger than any block can include.
 /// * Every other runtime API is rejected, which closes the unauthenticated griefing/DoS vector:
 ///   heavy unmetered APIs such as `GenesisBuilder_build_state` and `BlockBuilder_apply_extrinsic`
 ///   are no longer reachable by the public.
 ///
-/// The RPC-v2 `chainHead_v1_call` reaches the same executor surface and applies
-/// the same [`is_public_runtime_call_allowed`] allowlist inline (see
-/// `sc_rpc_spec_v2::chain_head`); it pins recent blocks, so it does not need the
-/// deep-history window.
+/// The RPC-v2 `chainHead_v1_call` reaches the same executor only at blocks the
+/// follow subscription has pinned. It applies the same allowlist and also
+/// serves [`ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL`], because those blocks are
+/// recent and the proof window is unnecessary there.
 fn resolve_runtime_call_block<C>(
 	client: &C,
 	method: &str,
 	input_len: usize,
 	at_block: Option<H256>,
-	is_trusted: bool,
+	ext: &jsonrpsee::Extensions,
 ) -> Result<H256, jsonrpsee::types::error::ErrorObject<'static>>
 where
 	C: HeaderBackend<Block>,
 {
-	if is_trusted {
-		return Ok(at_block.unwrap_or_else(|| client.info().best_hash));
-	}
-
-	if method == ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL {
+	if !is_trusted_caller(ext) && method == ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL {
 		return resolve_proof_block(client, at_block);
 	}
 
-	if is_public_runtime_call_allowed(method) {
-		if !is_public_runtime_call_input_allowed(method, input_len) {
-			return Err(jsonrpsee::types::error::ErrorObject::owned(
-				9010,
-				format!(
-					"input length ({input_len}) of runtime API `{method}` exceeds the maximum \
-					 allowed for untrusted callers ({MAX_PUBLIC_FEE_QUERY_INPUT_LEN})"
-				),
-				None::<()>,
-			));
-		}
-		return Ok(at_block.unwrap_or_else(|| client.info().best_hash));
+	if !is_runtime_call_allowed(ext, method) {
+		return Err(jsonrpsee::types::error::ErrorObject::owned(
+			9009,
+			untrusted_runtime_call_denied_message(method),
+			None::<()>,
+		));
 	}
 
-	Err(jsonrpsee::types::error::ErrorObject::owned(
-		9009,
-		format!(
-			"runtime API `{method}` is not available to untrusted callers; \
-			 use a trusted connection (local, or --rpc-methods unsafe)"
-		),
-		None::<()>,
-	))
+	if !is_runtime_call_input_allowed(ext, method, input_len) {
+		return Err(jsonrpsee::types::error::ErrorObject::owned(
+			9010,
+			untrusted_runtime_call_input_too_long_message(method, input_len),
+			None::<()>,
+		));
+	}
+
+	Ok(at_block.unwrap_or_else(|| client.info().best_hash))
 }
 
 /// ZK Tree RPC handler.
@@ -324,8 +317,9 @@ where
 	}
 }
 
-/// `state_call` / `state_callAt` replacement that windows deep-history merkle
-/// proofs for untrusted callers before the executor loads historical state.
+/// `state_call` / `state_callAt` replacement that applies the public runtime-API
+/// allowlist, and windows deep-history merkle proofs, before the executor
+/// loads historical state.
 ///
 /// sc-rpc 50's `StateApiServer::call` has no `Extensions` parameter, so it
 /// cannot read `DenyUnsafe` and cannot apply `check_if_safe`. The service crate
@@ -361,13 +355,7 @@ where
 		bytes: Bytes,
 		hash: Option<H256>,
 	) -> RpcResult<Bytes> {
-		let at = resolve_runtime_call_block(
-			&*self.client,
-			&name,
-			bytes.len(),
-			hash,
-			is_trusted_caller(ext),
-		)?;
+		let at = resolve_runtime_call_block(&*self.client, &name, bytes.len(), hash, ext)?;
 		self.client
 			.executor()
 			.call(at, &name, bytes.as_ref(), CallContext::Offchain)
@@ -382,8 +370,8 @@ where
 	}
 }
 
-/// `archive_v1_call` replacement that applies the same trust/window gate as
-/// [`GatedStateCall`] before the executor loads historical state.
+/// `archive_v1_call` replacement that applies the same allowlist and proof
+/// window as [`GatedStateCall`] before the executor loads historical state.
 ///
 /// The service crate merges the RPC-v2 archive module on archive nodes — and
 /// this node forces `ArchiveCanonical` + `KeepFinalized`, so that is every
@@ -444,7 +432,7 @@ where
 			&function,
 			call_parameters.len(),
 			Some(hash),
-			is_trusted_caller(ext),
+			ext,
 		)?;
 
 		// Same result shape as the vendored handler: execution failures are
@@ -477,14 +465,11 @@ mod tests {
 		H256::from_low_u64_be(u64::from(number) + 1)
 	}
 
-	/// Allowlisted fee queries whose input is a caller-supplied extrinsic or
-	/// `RuntimeCall`.
-	const EXTRINSIC_FEE_QUERIES: [&str; 4] = [
-		"TransactionPaymentApi_query_info",
-		"TransactionPaymentApi_query_fee_details",
-		"TransactionPaymentCallApi_query_call_info",
-		"TransactionPaymentCallApi_query_call_fee_details",
-	];
+	fn caller(trusted: bool) -> jsonrpsee::Extensions {
+		let mut ext = jsonrpsee::Extensions::new();
+		ext.insert(if trusted { DenyUnsafe::No } else { DenyUnsafe::Yes });
+		ext
+	}
 
 	/// Minimal chain view: a best block, the known (hash -> number) blocks the
 	/// backend has imported (canonical *and* side-fork), and the canonical
@@ -679,7 +664,7 @@ mod tests {
 			ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL,
 			0,
 			Some(hash_for(too_old)),
-			false,
+			&caller(false),
 		)
 		.expect_err("untrusted state_call must not build a merkle proof outside the window");
 		assert_eq!(err.code(), 9005);
@@ -697,7 +682,7 @@ mod tests {
 			ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL,
 			0,
 			Some(fork_hash),
-			false,
+			&caller(false),
 		)
 		.expect_err("untrusted state_call must not build a merkle proof against fork state");
 		assert_eq!(err.code(), 9008);
@@ -715,7 +700,7 @@ mod tests {
 				ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL,
 				0,
 				Some(hash_for(recent)),
-				false,
+				&caller(false),
 			)
 			.unwrap(),
 			hash_for(recent)
@@ -726,18 +711,18 @@ mod tests {
 				ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL,
 				0,
 				None,
-				false
+				&caller(false)
 			)
 			.unwrap(),
 			hash_for(best)
 		);
 	}
 
-	/// A trusted caller (local / `--rpc-methods unsafe`) keeps the node's full
-	/// archive functionality: deep-history and fork-state proofs are allowed,
+	/// A trusted caller keeps the node's full archive functionality:
+	/// deep-history and fork-state proofs are allowed,
 	/// because such callers are the indexers/operators that run an archive node
-	/// precisely to read history. The public griefing vector is closed by the
-	/// `is_trusted = false` path, not by refusing everyone.
+	/// precisely to read history. The public griefing vector is closed by
+	/// treating the caller as untrusted, not by refusing everyone.
 	#[test]
 	fn state_call_get_merkle_proof_allows_deep_history_for_trusted_callers() {
 		let best = 10 * window();
@@ -752,7 +737,7 @@ mod tests {
 				ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL,
 				0,
 				Some(hash_for(too_old)),
-				true,
+				&caller(true),
 			)
 			.unwrap(),
 			hash_for(too_old)
@@ -763,7 +748,7 @@ mod tests {
 				ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL,
 				0,
 				Some(fork_hash),
-				true,
+				&caller(true),
 			)
 			.unwrap(),
 			fork_hash
@@ -782,8 +767,14 @@ mod tests {
 
 		for method in sc_rpc_spec_v2::runtime_call_policy::PUBLIC_RUNTIME_CALL_ALLOWLIST {
 			assert_eq!(
-				resolve_runtime_call_block(&chain, method, 0, Some(hash_for(ancient)), false)
-					.unwrap(),
+				resolve_runtime_call_block(
+					&chain,
+					method,
+					0,
+					Some(hash_for(ancient)),
+					&caller(false)
+				)
+				.unwrap(),
 				hash_for(ancient),
 				"allowlisted method {method} must run at the caller's chosen block"
 			);
@@ -793,8 +784,8 @@ mod tests {
 	/// The core of the fail-closed policy: an untrusted caller may not invoke a
 	/// runtime API that is neither the windowed merkle proof nor on the
 	/// allowlist. These are the heavy, unmetered APIs (genesis build, block
-	/// apply/execute, transaction validation) that make `state_call` a remote
-	/// DoS when forwarded to an unauthenticated caller.
+	/// apply/execute, offchain worker) that make `state_call` a remote DoS
+	/// when forwarded to an unauthenticated caller.
 	#[test]
 	fn state_call_rejects_non_allowlisted_methods_for_untrusted_callers() {
 		let best = 10 * window();
@@ -805,17 +796,16 @@ mod tests {
 			"BlockBuilder_apply_extrinsic",
 			"Core_execute_block",
 			"BlockBuilder_check_inherents",
-			"TaggedTransactionQueue_validate_transaction",
 			"OffchainWorkerApi_offchain_worker",
 		] {
-			let err = resolve_runtime_call_block(&chain, method, 0, None, false)
+			let err = resolve_runtime_call_block(&chain, method, 0, None, &caller(false))
 				.expect_err("untrusted caller must not reach a non-allowlisted runtime API");
 			assert_eq!(err.code(), 9009, "method {method} must be refused with 9009");
 		}
 	}
 
-	/// A trusted caller (local / `--rpc-methods unsafe`) keeps full access to
-	/// every runtime API, including the heavy ones denied to the public.
+	/// A trusted caller keeps full access to every runtime API, including the
+	/// heavy ones denied to the public.
 	#[test]
 	fn state_call_allows_any_method_for_trusted_callers() {
 		let best = 10 * window();
@@ -823,8 +813,14 @@ mod tests {
 		let chain = MockChain::with_blocks(best, &[best, ancient]);
 
 		assert_eq!(
-			resolve_runtime_call_block(&chain, "GenesisBuilder_build_state", 0, None, true)
-				.unwrap(),
+			resolve_runtime_call_block(
+				&chain,
+				"GenesisBuilder_build_state",
+				0,
+				None,
+				&caller(true)
+			)
+			.unwrap(),
 			hash_for(best)
 		);
 		assert_eq!(
@@ -833,7 +829,7 @@ mod tests {
 				"BlockBuilder_apply_extrinsic",
 				0,
 				Some(hash_for(ancient)),
-				true,
+				&caller(true),
 			)
 			.unwrap(),
 			hash_for(ancient)
@@ -850,26 +846,26 @@ mod tests {
 		);
 	}
 
-	/// Fee queries stay public, but the ones that decode a caller-supplied
-	/// extrinsic or call are held to the payment RPC's pre-decode cap: the
-	/// JSON-RPC request-body limit alone admits inputs no block can include.
+	/// Calls that decode a caller-supplied extrinsic or call stay public, held
+	/// to the payment RPC's pre-decode cap: the JSON-RPC request-body limit
+	/// alone admits inputs no block can include.
 	#[test]
 	fn state_call_caps_extrinsic_fee_query_input_for_untrusted_callers() {
 		let best = 10 * window();
 		let chain = MockChain::with_blocks(best, &[best]);
 
-		for method in EXTRINSIC_FEE_QUERIES {
+		for method in PUBLIC_EXTRINSIC_INPUT_CALLS {
 			assert_eq!(
 				resolve_runtime_call_block(
 					&chain,
 					method,
 					MAX_PUBLIC_FEE_QUERY_INPUT_LEN,
 					None,
-					false
+					&caller(false)
 				)
 				.unwrap(),
 				hash_for(best),
-				"fee query {method} must stay public up to the cap"
+				"call {method} must stay public up to the cap"
 			);
 
 			let err = resolve_runtime_call_block(
@@ -877,16 +873,17 @@ mod tests {
 				method,
 				MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1,
 				None,
-				false,
+				&caller(false),
 			)
-			.expect_err("untrusted fee query above the payment RPC cap must be refused");
+			.expect_err("untrusted call above the payment RPC cap must be refused");
 			assert_eq!(err.code(), 9010, "method {method} must be refused with 9010");
 		}
 	}
 
-	/// The cap is specific to the extrinsic-carrying fee queries; the rest of
-	/// the allowlist (including `query_weight_to_fee` / `query_length_to_fee`,
-	/// which take a fixed-size argument) is not length-gated here.
+	/// The cap is specific to calls that carry an extrinsic or `RuntimeCall`.
+	/// The rest of the allowlist (including `query_weight_to_fee` /
+	/// `query_length_to_fee`, which take a fixed-size argument) is not
+	/// length-gated here.
 	#[test]
 	fn state_call_does_not_cap_other_allowlisted_methods() {
 		let best = 10 * window();
@@ -894,7 +891,7 @@ mod tests {
 
 		for method in sc_rpc_spec_v2::runtime_call_policy::PUBLIC_RUNTIME_CALL_ALLOWLIST
 			.iter()
-			.filter(|method| !EXTRINSIC_FEE_QUERIES.contains(method))
+			.filter(|method| !PUBLIC_EXTRINSIC_INPUT_CALLS.contains(method))
 		{
 			assert_eq!(
 				resolve_runtime_call_block(
@@ -902,7 +899,7 @@ mod tests {
 					method,
 					MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1,
 					None,
-					false
+					&caller(false)
 				)
 				.unwrap(),
 				hash_for(best),
@@ -916,18 +913,18 @@ mod tests {
 		let best = 10 * window();
 		let chain = MockChain::with_blocks(best, &[best]);
 
-		for method in EXTRINSIC_FEE_QUERIES {
+		for method in PUBLIC_EXTRINSIC_INPUT_CALLS {
 			assert_eq!(
 				resolve_runtime_call_block(
 					&chain,
 					method,
 					MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1,
 					None,
-					true
+					&caller(true)
 				)
 				.unwrap(),
 				hash_for(best),
-				"trusted fee query {method} must not be length-capped"
+				"trusted call {method} must not be length-capped"
 			);
 		}
 	}
