@@ -324,6 +324,69 @@ pub mod pallet {
 			let root: Hash256 = Root::<T>::get();
 			<frame_system::Pallet<T>>::set_zk_tree_root(root.into());
 		}
+
+		#[cfg(feature = "try-runtime")]
+		fn try_state(_n: BlockNumberFor<T>) -> Result<(), sp_runtime::TryRuntimeError> {
+			Self::do_try_state()
+		}
+	}
+
+	#[cfg(any(feature = "try-runtime", test))]
+	impl<T: Config> Pallet<T> {
+		/// The tree bookkeeping must be settled and self-consistent at the end of a block:
+		///
+		/// - no leaf is left unprocessed, so `Root` covers every leaf;
+		/// - `Depth` is the smallest depth that fits `LeafCount` leaves;
+		/// - leaves are stored exactly for the indices below `LeafCount`;
+		/// - the first and last leaves prove against `Root`, which ties `Leaves`, `Nodes` and
+		///   `Root` together along both edges of the tree.
+		///
+		/// Walks every leaf key but deliberately does not rehash the whole tree.
+		pub fn do_try_state() -> Result<(), sp_runtime::TryRuntimeError> {
+			use sp_runtime::DispatchError::Other;
+
+			ensure!(
+				UnprocessedLeaves::<T>::get() == 0,
+				Other("leaves left unprocessed after on_finalize")
+			);
+
+			let leaf_count = LeafCount::<T>::get();
+			let depth = Depth::<T>::get();
+			ensure!(depth <= MAX_TREE_DEPTH, Other("tree depth exceeds MAX_TREE_DEPTH"));
+			ensure!(
+				tree::capacity_at_depth(depth) >= leaf_count,
+				Other("tree depth does not fit the leaf count")
+			);
+			ensure!(
+				depth == 0 || tree::capacity_at_depth(depth - 1) < leaf_count,
+				Other("tree is deeper than the leaf count requires")
+			);
+
+			let mut stored_leaves = 0u64;
+			for leaf_index in Leaves::<T>::iter_keys() {
+				ensure!(leaf_index < leaf_count, Other("leaf stored at or beyond LeafCount"));
+				stored_leaves += 1;
+			}
+			ensure!(stored_leaves == leaf_count, Other("leaf missing below LeafCount"));
+
+			if leaf_count == 0 {
+				ensure!(Root::<T>::get() == tree::empty_hash(), Other("empty tree has a root"));
+				return Ok(());
+			}
+
+			for leaf_index in [0, leaf_count - 1] {
+				let leaf =
+					Leaves::<T>::get(leaf_index).ok_or(Other("stored leaf does not decode"))?;
+				let proof = Self::get_merkle_proof(leaf_index)
+					.map_err(|_| Other("no merkle proof for a settled leaf"))?;
+				ensure!(
+					Self::verify_proof(&leaf, &proof),
+					Other("settled leaf does not prove against the root")
+				);
+			}
+
+			Ok(())
+		}
 	}
 
 	impl<T: Config> Pallet<T> {

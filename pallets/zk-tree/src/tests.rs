@@ -8,7 +8,7 @@ use frame_support::{
 use sp_core::{crypto::AccountId32, H256};
 use sp_runtime::{
 	traits::{BlakeTwo256, IdentityLookup},
-	BuildStorage,
+	BuildStorage, DispatchError,
 };
 
 construct_runtime!(
@@ -827,4 +827,38 @@ fn growth_boundary_settlements_are_consistent() {
 
 	assert_eq!(at_boundary, reference);
 	assert_eq!(spanning, reference);
+}
+
+// ============================================================================
+// try_state
+// ============================================================================
+
+/// Corrupt a settled tree of `leaf_count` leaves with `corrupt` and require `do_try_state`
+/// to report `expected`.
+fn assert_try_state_detects(leaf_count: u64, expected: &'static str, corrupt: impl FnOnce()) {
+	new_test_ext().execute_with(|| {
+		for i in 0..leaf_count {
+			insert_equivalence_leaf(i);
+		}
+		settle();
+		assert_eq!(ZkTree::do_try_state(), Ok(()));
+
+		corrupt();
+		assert_eq!(ZkTree::do_try_state(), Err(DispatchError::Other(expected)));
+	});
+}
+
+#[test]
+fn try_state_detects_a_missing_interior_leaf() {
+	assert_try_state_detects(12, "leaf missing below LeafCount", || Leaves::<Test>::remove(4));
+}
+
+/// Covers the empty tree, and an index past the first out-of-range one.
+#[test]
+fn try_state_detects_a_leaf_beyond_the_leaf_count() {
+	for leaf_count in [0, 12] {
+		assert_try_state_detects(leaf_count, "leaf stored at or beyond LeafCount", || {
+			Leaves::<Test>::insert(leaf_count + 1, equivalence_leaf(0));
+		});
+	}
 }
