@@ -315,6 +315,9 @@ struct ForkTarget<B: BlockT> {
 	/// hashes put in front. Once we have it, the blocks above it are requested lowest first,
 	/// each leaving the route as it is queued for import, so no block ever waits for its
 	/// parent.
+	///
+	/// `MAX_FORK_ROUTE_BLOCKS` counts hashes, so the route gives back the memory of the
+	/// hashes that leave it.
 	route: Vec<B::Hash>,
 }
 
@@ -334,6 +337,18 @@ impl<B: BlockT> ForkTarget<B> {
 	fn base(&self) -> (B::Hash, NumberFor<B>) {
 		let above_base: NumberFor<B> = (self.route.len() as u32 - 1).into();
 		(self.route[0], self.number.saturating_sub(above_base))
+	}
+
+	/// Puts `hashes`, lowest first, in place of the block the route starts at.
+	fn extend_route_down(&mut self, hashes: impl IntoIterator<Item = B::Hash>) {
+		self.route.splice(..1, hashes);
+		self.route.shrink_to_fit();
+	}
+
+	/// Makes the route start `blocks` higher.
+	fn raise_route_start(&mut self, blocks: usize) {
+		self.route.drain(..blocks);
+		self.route.shrink_to_fit();
 	}
 }
 
@@ -1480,8 +1495,7 @@ where
 								if let Some(lowest) =
 									blocks.get(missing).and_then(|b| b.header.as_ref())
 								{
-									target.route.splice(
-										..1,
+									target.extend_route_down(
 										std::iter::once(*lowest.parent_hash())
 											.chain(blocks[missing..].iter().map(|b| b.hash)),
 									);
@@ -1510,7 +1524,7 @@ where
 						if let Some(target) = target {
 							let queued =
 								target.route.iter().position(|hash| Some(*hash) == highest);
-							target.route.drain(..queued.unwrap_or(0));
+							target.raise_route_start(queued.unwrap_or(0));
 						}
 						blocks
 							.into_iter()
@@ -1872,7 +1886,12 @@ where
 	///
 	/// Returns the fork target the block completed, if it was one.
 	fn on_block_queued(&mut self, hash: &B::Hash, number: NumberFor<B>) -> Option<ForkTarget<B>> {
-		let fork_target = self.fork_targets.remove(hash);
+		// Only the peers and the number of a queued target are used again, so it does not
+		// keep the route.
+		let fork_target = self
+			.fork_targets
+			.remove(hash)
+			.map(|target| ForkTarget { route: vec![*hash], ..target });
 		if fork_target.is_some() {
 			if let Some(metrics) = &self.metrics {
 				metrics.fork_targets.dec();
@@ -2622,7 +2641,7 @@ fn prune_fork_targets<B: BlockT>(
 	fork_targets.retain(|hash, target| {
 		// Finality may have passed the start of the route, which then starts at its height.
 		let below_finality: usize = finalized.saturating_sub(target.base().1).saturated_into();
-		target.route.drain(..below_finality.min(target.route.len() - 1));
+		target.raise_route_start(below_finality.min(target.route.len() - 1));
 		let (base, number) = target.base();
 		if number < finalized || number == finalized && check_block(&base) == BlockStatus::Unknown {
 			trace!(
@@ -4025,6 +4044,54 @@ pub(crate) mod security_tests {
 		sync.limit_fork_routes();
 		assert_eq!(sync.fork_route_blocks(), 60_000);
 		assert_eq!(sync.fork_targets[&shared].peers, HashSet::from([peer_of_one]));
+	}
+
+	fn route_capacity(sync: &ChainSync<TestBlock, GenesisClient>) -> usize {
+		sync.fork_targets.values().map(|target| target.route.capacity()).sum()
+	}
+
+	/// Two peers serve forks of 200 and 300 blocks on our genesis. Their routes grow with
+	/// the headers, shrink as the blocks are queued, and one is cut where finality passes
+	/// its start. `MAX_FORK_ROUTE_BLOCKS` counts the hashes of the routes, so at no point
+	/// do they keep memory for more.
+	#[test]
+	fn routes_keep_no_memory_for_the_hashes_that_left_them() {
+		let mut sync = sync_at(300);
+		let chain = chained_blocks(sync.client.genesis.hash(), 300, 300);
+		for tip in [200, 300] {
+			let peer = PeerId::random();
+			sync.add_peer(peer, sync.client.genesis.hash(), 0);
+			announce_fork(&mut sync, peer, &chain[tip - 1]);
+		}
+
+		// Five responses carry the headers, and three the blocks up to #128.
+		let mut requests = VecDeque::new();
+		for _ in 0..8 {
+			requests.extend(sync.block_requests());
+			let (peer, request) = requests.pop_front().unwrap();
+			let response = capped_response(&chain, &request, MAX_BLOCKS_IN_RESPONSE);
+			sync.on_block_data(&peer, Some(request), response).unwrap();
+			assert_eq!(route_capacity(&sync), sync.fork_route_blocks());
+		}
+		assert_eq!(sync.fork_targets[&chain[199].hash].base(), (chain[127].hash, 128));
+		assert!(sync.fork_targets[&chain[299].hash].base().1 < 120);
+
+		Arc::get_mut(&mut sync.client).unwrap().finalized_number = 120;
+		sync.block_requests();
+		assert_eq!(sync.fork_targets[&chain[299].hash].base(), (chain[119].hash, 120));
+		assert_eq!(route_capacity(&sync), sync.fork_route_blocks());
+	}
+
+	/// A fork target whose block is queued by a range download still has a long route. The
+	/// queued block keeps the target, to put it back if the block is from the future, but
+	/// not the route.
+	#[test]
+	fn queued_fork_target_does_not_keep_its_route() {
+		let mut sync = sync_at(100_000);
+		let hash = fork_with_route(&mut sync, &[PeerId::random()], 10_000);
+
+		let queued = sync.on_block_queued(&hash, 100_000).unwrap();
+		assert_eq!(queued.route.capacity(), 1);
 	}
 
 	/// The headers of a fork are requested from its tip down, and before they reach a block
