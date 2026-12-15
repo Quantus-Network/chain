@@ -42,6 +42,11 @@ impl Custody {
 		&self.pool
 	}
 
+	/// Whether the proof whose bytes hash to `proof_hash` is in custody.
+	pub fn holds(&self, proof_hash: &H256) -> bool {
+		self.claims.contains_key(proof_hash)
+	}
+
 	/// Take custody of `proof`, whose bytes hash to `proof_hash` and which
 	/// spends `nullifiers`, unless `settled` finds one of them spent. A proof
 	/// already in custody stays claimed.
@@ -52,7 +57,7 @@ impl Custody {
 		nullifiers: Vec<BytesDigest>,
 		settled: impl FnOnce(&[BytesDigest]) -> Result<bool, String>,
 	) -> Result<(), String> {
-		if self.claims.contains_key(&proof_hash) {
+		if self.holds(&proof_hash) {
 			return Ok(());
 		}
 		let bucket = self.pool.push(proof).map_err(|e| format!("{e:#}"))?;
@@ -139,9 +144,11 @@ mod tests {
 		let (mut custody, proof, nullifiers) = custody_and_proof();
 		let proof_hash = H256::repeat_byte(1);
 
+		assert!(!custody.holds(&proof_hash));
 		custody
 			.claim(proof_hash, proof.clone(), nullifiers.clone(), unspent)
 			.expect("first submission");
+		assert!(custody.holds(&proof_hash));
 		custody.claim(proof_hash, proof, nullifiers, never_asked).expect("resubmission");
 		assert_eq!(custody.pool().len(), 1);
 	}
@@ -198,6 +205,7 @@ mod tests {
 		assert_eq!(custody.evict(|_| false), 0);
 		assert_eq!(custody.evict(|claim| claim.nullifiers.contains(&spent)), 1);
 		assert!(custody.pool().is_empty());
+		assert!(!custody.holds(&proof_hash));
 
 		// A claim that outlived its proof would answer this without pooling anything.
 		custody.claim(proof_hash, proof, nullifiers, unspent).expect("claimed again");

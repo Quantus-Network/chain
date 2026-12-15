@@ -20,11 +20,13 @@
 
 #![warn(missing_docs)]
 
+mod caller;
 pub mod middleware;
 pub mod utils;
 
 use std::{error::Error as StdError, net::SocketAddr, time::Duration};
 
+use caller::CallerMiddleware;
 use jsonrpsee::{
 	core::BoxError,
 	server::{
@@ -37,6 +39,7 @@ use utils::{
 	build_rpc_api, deny_unsafe, format_listen_addrs, get_proxy_ip, ListenAddrError, RpcSettings,
 };
 
+pub use caller::{caller, with_caller};
 pub use ip_network::IpNetwork;
 pub use jsonrpsee::{
 	core::id_providers::{RandomIntegerIdProvider, RandomStringIdProvider},
@@ -227,9 +230,11 @@ where
 						let proxy_ip =
 							if rate_limit_trust_proxy_headers { get_proxy_ip(&req) } else { None };
 
+						let caller = proxy_ip.unwrap_or(ip);
+
 						let rate_limit_cfg = if rate_limit_whitelisted_ips2
 							.iter()
-							.any(|ips| ips.contains(proxy_ip.unwrap_or(ip)))
+							.any(|ips| ips.contains(caller))
 						{
 							log::debug!(target: "rpc", "ip={ip}, proxy_ip={:?} is trusted, disabling rate-limit", proxy_ip);
 							None
@@ -260,7 +265,8 @@ where
 
 						let rpc_middleware = RpcServiceBuilder::new()
 							.rpc_logger(request_logger_limit)
-							.option_layer(middleware_layer.clone());
+							.option_layer(middleware_layer.clone())
+							.layer_fn(move |service| CallerMiddleware { service, caller });
 						let mut svc = service_builder
 							.set_rpc_middleware(rpc_middleware)
 							.build(methods, stop_handle);

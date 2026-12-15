@@ -955,6 +955,12 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn admitted_submissions_are_validated_within_their_budget() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::admitted_submissions_are_validated_within_their_budget(&pool, &api).await;
+	}
+
+	#[tokio::test]
 	async fn replaced_transaction_ends_invalid() {
 		let (pool, api) = test_pool(Default::default());
 		pool_scenarios::replaced_transaction_ends_invalid(&pool, &api).await;

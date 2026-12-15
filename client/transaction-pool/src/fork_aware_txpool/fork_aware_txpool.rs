@@ -2296,9 +2296,12 @@ mod reduce_multiview_result_tests {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::common::{
-		mock_api::{xt, MockChainApi, TestBlock, INVALID_CALL_THRESHOLD},
-		pool_scenarios,
+	use crate::{
+		common::{
+			mock_api::{xt, MockChainApi, TestBlock, INVALID_CALL_THRESHOLD},
+			pool_scenarios,
+		},
+		ValidationBudget,
 	};
 	use sp_core::H256;
 
@@ -2348,6 +2351,97 @@ mod tests {
 			.await;
 		assert!(result.is_err());
 		assert_eq!(pool.events_metrics_collector.tracked_txs_count().await, 0);
+	}
+
+	/// Every active view validates a submission. The validations of a budgeted submission take
+	/// turns, and each one that fails is spent.
+	#[tokio::test]
+	async fn budgeted_submission_is_validated_in_one_view_at_a_time() {
+		let api = Arc::new(MockChainApi::with_validation_delay(Duration::from_millis(10)));
+		let genesis = H256::zero();
+		let (pool, [combined_task, _mempool_task]) =
+			ForkAwareTxPool::new_test(api.clone(), genesis, genesis, None);
+		tokio::spawn(combined_task);
+		let forks = [1, 2].map(H256::from_low_u64_be);
+		for fork in forks {
+			api.add_block(fork, genesis, vec![]);
+			pool.maintain(ChainEvent::NewBestBlock { hash: fork, tree_route: None }).await;
+		}
+		assert_eq!(pool.active_views_count(), 2);
+		let submit = |value| pool.submit_one(genesis, TransactionSource::External, xt(value));
+
+		let budget = Arc::new(ValidationBudget::new(2, Duration::from_secs(3600)));
+		let budgeted = budget
+			.admit(None, submit(1))
+			.expect("the burst covers a validation")
+			.await
+			.expect("the transaction is valid");
+		assert_eq!(api.validation_count(), 2);
+		assert_eq!(api.most_validations_at_once(), 1);
+		for fork in forks {
+			assert!(pool.ready_at(fork).await.any(|ready| ready.hash == budgeted));
+		}
+		budget
+			.admit(None, submit(INVALID_CALL_THRESHOLD))
+			.expect("the valid transaction spent nothing")
+			.await
+			.expect_err("the transaction is invalid");
+		assert!(
+			budget.admit(None, submit(2)).is_none(),
+			"the failed validation in each view is spent"
+		);
+
+		submit(2).await.expect("the transaction is valid");
+		assert_eq!(api.most_validations_at_once(), 2, "the views validate at the same time");
+	}
+
+	/// Two views validate a submission. One that they both reject so spends its caller's
+	/// allowance of two validations, and one that they verify spends nothing. Another caller
+	/// still has its own allowance.
+	#[tokio::test]
+	async fn caller_spends_the_failed_validation_in_every_view() {
+		let api = Arc::new(MockChainApi::default());
+		let genesis = H256::zero();
+		let (pool, [combined_task, _mempool_task]) =
+			ForkAwareTxPool::new_test(api.clone(), genesis, genesis, None);
+		tokio::spawn(combined_task);
+		for fork in [1, 2].map(H256::from_low_u64_be) {
+			api.add_block(fork, genesis, vec![]);
+			pool.maintain(ChainEvent::NewBestBlock { hash: fork, tree_route: None }).await;
+		}
+		assert_eq!(pool.active_views_count(), 2);
+		let submit = |value| pool.submit_one(genesis, TransactionSource::External, xt(value));
+
+		let hour = Duration::from_secs(3600);
+		let budget = Arc::new(ValidationBudget::new(8, hour).with_caller_allowance(2, hour));
+		let [spender, other] = ["10.0.0.1", "10.0.0.2"].map(|caller| caller.parse().ok());
+
+		for valid in [1, 2, 3] {
+			budget
+				.admit(spender, submit(valid))
+				.expect("the allowance covers a validation")
+				.await
+				.expect("the transaction is valid");
+		}
+		budget
+			.admit(spender, submit(INVALID_CALL_THRESHOLD))
+			.expect("the allowance covers a validation")
+			.await
+			.expect_err("the transaction is invalid");
+		assert!(budget.admit(spender, submit(4)).is_none());
+
+		budget
+			.admit(other, submit(4))
+			.expect("the allowance covers a validation")
+			.await
+			.expect("the transaction is valid");
+		assert_eq!(api.budgeted_validation_count(), 10);
+	}
+
+	#[tokio::test]
+	async fn admitted_submissions_are_validated_within_their_budget() {
+		let (pool, api) = test_pool();
+		pool_scenarios::admitted_submissions_are_validated_within_their_budget(&pool, &api).await;
 	}
 
 	#[tokio::test]

@@ -30,7 +30,8 @@
 //! Anything that fails falls through to the normal transaction pool, so an
 //! honest proof the aggregator cannot batch still settles as a private batch.
 //! A proof that is already in custody stays claimed however often it is
-//! resubmitted (see [`custody`]).
+//! resubmitted (see [`custody`]). A resubmission is not verified again, and
+//! its submitter is told that the extrinsic is already imported.
 //!
 //! Watched submissions (`author_submitAndWatchExtrinsic`, which is what subxt
 //! and quantus-cli use) are never claimed. Their submitter looks for the

@@ -39,7 +39,10 @@ pub use builder::{
 	Builder, TransactionPoolHandle, TransactionPoolOptions, TransactionPoolType,
 	DEFAULT_READY_POOL_KBYTES, DEFAULT_READY_POOL_LIMIT,
 };
-pub use common::notification_future;
+pub use common::{
+	notification_future,
+	validation_budget::{ValidationBudget, ValidationTurn},
+};
 pub use fork_aware_txpool::{ForkAwareTxPool, ForkAwareTxPoolTask};
 pub use graph::{
 	base_pool::{Limit as PoolLimit, TimedTransactionSource},

@@ -75,11 +75,22 @@ impl SubmissionInterceptor<Block> for PrivateBatchInterceptor {
 		};
 		let proof_hash = H256::from(sp_core::blake2_256(&proof_bytes));
 
+		if self.aggregator.custody.lock().holds(&proof_hash) {
+			return Interception::Known;
+		}
+
+		// The checks below verify the proof up to twice, so they take their turn among the
+		// validations of budgeted submissions.
+		let mut turn = sc_transaction_pool::ValidationBudget::turn().await;
+
 		// 1. The runtime's own pool-admission checks.
 		match self.client.runtime_api().validate_transaction(at, source, xt.clone(), at) {
 			Ok(Ok(_)) => {},
 			Ok(Err(e)) => return self.decline(&format!("runtime rejected it: {e:?}")),
 			Err(e) => return self.decline(&format!("validate_transaction failed: {e}")),
+		}
+		if let Some(turn) = &mut turn {
+			turn.verified();
 		}
 
 		let proof = match Proof::from_bytes(proof_bytes, &self.aggregator.private_batch_common) {

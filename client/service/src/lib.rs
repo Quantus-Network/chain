@@ -30,6 +30,7 @@ pub mod error;
 
 mod builder;
 mod metrics;
+pub mod rpc_pool;
 mod task_manager;
 
 use crate::config::Multiaddr;
