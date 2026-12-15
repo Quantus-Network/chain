@@ -2018,8 +2018,9 @@ mod tests {
 
 	#[test]
 	fn poseidon1_sponge_helpers_match_reference_hasher() {
-		let inputs: alloc::vec::Vec<F> =
-			(0..41).map(|i| F::from_canonical_u64(i * 0x9E37_79B9_7F4A_7C15 % P)).collect();
+		let inputs: alloc::vec::Vec<F> = (0..41u64)
+			.map(|i| F::from_canonical_u64(i.wrapping_mul(0x9E37_79B9_7F4A_7C15) % P))
+			.collect();
 		for len in [0usize, 1, 7, 8, 9, 16, 25, 41] {
 			let sl = &inputs[..len];
 			assert_eq!(hash_no_pad_1(sl), <C as GenericConfig<D>>::Hasher::hash_no_pad(sl));

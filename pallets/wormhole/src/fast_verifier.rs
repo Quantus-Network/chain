@@ -1016,9 +1016,13 @@ fn verify_fri_query_range(
 ///   free of lost wakeups and free of `Condvar::notify_all()` mutex serialization).
 #[cfg(feature = "std")]
 mod worker_pool {
-	use std::sync::{
-		atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
-		Arc, Mutex, OnceLock,
+	use std::{
+		any::Any,
+		panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
+		sync::{
+			atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+			Arc, Mutex, OnceLock, PoisonError,
+		},
 	};
 
 	const MAX_HELPERS: usize = 7;
@@ -1046,12 +1050,33 @@ mod worker_pool {
 		data_ptr: AtomicPtr<()>,
 		fn_ptr: AtomicPtr<()>,
 		parked: [CachePaddedBool; MAX_HELPERS],
+		/// First panic raised by a task, re-raised on the caller.
+		panic: Mutex<Option<alloc::boxed::Box<dyn Any + Send>>>,
 	}
 
 	// SAFETY: `data_ptr` and `fn_ptr` are only read by helpers while the caller holds
-	// `dispatch_lock` and blocks until `remaining == 0` before returning (strict scoped lifetime).
+	// `dispatch_lock` and blocks until `remaining == 0` before returning or unwinding (strict
+	// scoped lifetime).
 	unsafe impl Sync for Shared {}
 	unsafe impl Send for Shared {}
+
+	impl Shared {
+		/// Run tasks until none are left. Panics are stored, not unwound, so the caller always
+		/// waits for the helpers and helper threads survive.
+		fn drain_tasks(&self, run: impl Fn(usize)) {
+			let total = self.total_tasks.load(Ordering::Acquire);
+			let result = catch_unwind(AssertUnwindSafe(|| loop {
+				let idx = self.next_task.fetch_add(1, Ordering::Relaxed);
+				if idx >= total {
+					break;
+				}
+				run(idx);
+			}));
+			if let Err(payload) = result {
+				self.panic.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(payload);
+			}
+		}
+	}
 
 	pub struct FriWorkerPool {
 		dispatch_lock: Mutex<()>,
@@ -1060,9 +1085,7 @@ mod worker_pool {
 	}
 
 	impl FriWorkerPool {
-		fn new() -> Self {
-			let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-			let target_helpers = avail.saturating_sub(1).min(MAX_HELPERS);
+		fn new(target_helpers: usize) -> Self {
 			let shared = Arc::new(Shared {
 				state: AtomicU64::new(0),
 				total_tasks: AtomicUsize::new(0),
@@ -1071,6 +1094,7 @@ mod worker_pool {
 				data_ptr: AtomicPtr::new(core::ptr::null_mut()),
 				fn_ptr: AtomicPtr::new(core::ptr::null_mut()),
 				parked: core::array::from_fn(|_| CachePaddedBool(AtomicBool::new(false))),
+				panic: Mutex::new(None),
 			});
 
 			let mut helper_threads = alloc::vec::Vec::with_capacity(target_helpers);
@@ -1093,7 +1117,7 @@ mod worker_pool {
 		/// caller).
 		///
 		/// Falls back to inline execution if the pool is already busy with another concurrent
-		/// caller.
+		/// caller. A task panic is re-raised here once all helpers are done.
 		pub fn run_tasks<FTask>(&self, max_threads: usize, total_tasks: usize, task: &FTask)
 		where
 			FTask: Fn(usize) + Sync,
@@ -1106,7 +1130,7 @@ mod worker_pool {
 				return;
 			}
 
-			let Ok(_guard) = self.dispatch_lock.try_lock() else {
+			let Ok(guard) = self.dispatch_lock.try_lock() else {
 				// Another concurrent verification owns the helper pool; execute inline (optimal for
 				// throughput).
 				for t in 0..total_tasks {
@@ -1117,7 +1141,7 @@ mod worker_pool {
 
 			fn trampoline<FTask: Fn(usize) + Sync>(ptr: *const (), task_idx: usize) {
 				// SAFETY: `ptr` points to `task: &FTask` on the caller's stack, which remains valid
-				// until `remaining` reaches 0 before `run_tasks` returns.
+				// until `remaining` reaches 0 before `run_tasks` returns or unwinds.
 				let f = unsafe { &*(ptr as *const FTask) };
 				f(task_idx);
 			}
@@ -1143,19 +1167,20 @@ mod worker_pool {
 			}
 
 			// Caller executes tasks alongside helpers via lock-free work stealing.
-			loop {
-				let idx = self.shared.next_task.fetch_add(1, Ordering::Relaxed);
-				if idx >= total_tasks {
-					break;
-				}
-				task(idx);
-			}
+			self.shared.drain_tasks(task);
 
 			// Wait for all active helpers to finish before invalidating `data_ptr`.
 			while self.shared.remaining.load(Ordering::Acquire) != 0 {
 				core::hint::spin_loop();
 			}
 			self.shared.data_ptr.store(core::ptr::null_mut(), Ordering::Relaxed);
+
+			let panic = self.shared.panic.lock().unwrap_or_else(PoisonError::into_inner).take();
+			// Release before unwinding: a poisoned lock would force inline execution forever.
+			drop(guard);
+			if let Some(payload) = panic {
+				resume_unwind(payload);
+			}
 		}
 	}
 
@@ -1195,23 +1220,67 @@ mod worker_pool {
 			let _done = RemainingGuard(&sh.remaining);
 			let fn_raw = sh.fn_ptr.load(Ordering::Acquire);
 			let data = sh.data_ptr.load(Ordering::Acquire) as *const ();
-			let total = sh.total_tasks.load(Ordering::Acquire);
 			// SAFETY: `fn_raw` was stored from a valid `TaskFn` before `state` was published.
 			let fn_ptr: TaskFn = unsafe { core::mem::transmute(fn_raw) };
 
-			loop {
-				let idx = sh.next_task.fetch_add(1, Ordering::Relaxed);
-				if idx >= total {
-					break;
-				}
-				fn_ptr(data, idx);
-			}
+			sh.drain_tasks(|idx| fn_ptr(data, idx));
 		}
 	}
 
 	pub fn global_pool() -> &'static FriWorkerPool {
 		static POOL: OnceLock<FriWorkerPool> = OnceLock::new();
-		POOL.get_or_init(FriWorkerPool::new)
+		POOL.get_or_init(|| {
+			let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+			FriWorkerPool::new(avail.saturating_sub(1).min(MAX_HELPERS))
+		})
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::*;
+		use std::{
+			sync::{mpsc, Barrier},
+			thread,
+			time::Duration,
+		};
+
+		fn check_panics(pool: &FriWorkerPool, caller_panics: bool, helper_panics: bool) {
+			// Both tasks meet at the barrier, so the caller and the helper run one each.
+			let barrier = Barrier::new(2);
+			let finished = AtomicUsize::new(0);
+			let caller = thread::current().id();
+			let task = |_: usize| {
+				barrier.wait();
+				let on_caller = thread::current().id() == caller;
+				if (on_caller && caller_panics) || (!on_caller && helper_panics) {
+					panic!("task panic");
+				}
+				thread::sleep(Duration::from_millis(50));
+				finished.fetch_add(1, Ordering::SeqCst);
+			};
+			let result = catch_unwind(AssertUnwindSafe(|| pool.run_tasks(2, 2, &task)));
+
+			let panics = caller_panics as usize + helper_panics as usize;
+			assert_eq!(finished.load(Ordering::SeqCst), 2 - panics, "returned before tasks ended");
+			match result {
+				Ok(()) => assert_eq!(panics, 0, "task panic was swallowed"),
+				Err(payload) => assert_eq!(payload.downcast_ref::<&str>(), Some(&"task panic")),
+			}
+		}
+
+		#[test]
+		fn task_panics_reach_caller_and_keep_pool_usable() {
+			let (tx, rx) = mpsc::channel();
+			thread::spawn(move || {
+				let pool = FriWorkerPool::new(1);
+				for (caller, helper) in [(true, false), (false, true), (true, true), (false, false)]
+				{
+					check_panics(&pool, caller, helper);
+				}
+				tx.send(()).expect("test is waiting");
+			});
+			rx.recv_timeout(Duration::from_secs(10)).expect("pool hung or check failed");
+		}
 	}
 }
 
@@ -1654,7 +1723,14 @@ mod tests {
 		cases.push(("oversized", vec![0u8; crate::MAX_PROOF_BYTES + 1], false));
 
 		for (label, bytes, expected_ok) in cases {
-			assert_eq!(reference_verify(verifier, &bytes), expected_ok, "ref oracle on {label}");
+			// Upstream `from_bytes` debug-asserts canonical limbs, so the oracle panics on these.
+			if !(cfg!(debug_assertions) && label.starts_with("non_canonical")) {
+				assert_eq!(
+					reference_verify(verifier, &bytes),
+					expected_ok,
+					"ref oracle on {label}"
+				);
+			}
 			for threads in [1usize, 4, 8] {
 				let res = verify_bytes_fast(verifier, &bytes, threads);
 				assert_eq!(
