@@ -75,6 +75,10 @@ impl SubmissionInterceptor<Block> for PrivateBatchInterceptor {
 		};
 		let proof_hash = H256::from(sp_core::blake2_256(&proof_bytes));
 
+		if self.aggregator.custody.lock().holds(&proof_hash) {
+			return Interception::Known;
+		}
+
 		// The checks below verify the proof up to twice, so they take their turn among the
 		// validations of budgeted submissions.
 		let mut turn = sc_transaction_pool::ValidationBudget::turn().await;

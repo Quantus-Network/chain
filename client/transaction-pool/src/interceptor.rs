@@ -24,15 +24,18 @@
 //! runtime, not propagated to peers, and not available to block authoring. The
 //! submitter still receives the extrinsic hash as a successful submission, so
 //! peers are not penalised and the handler's known-transaction cache dedupes
-//! re-gossip as usual.
+//! re-gossip as usual. Whoever submits an extrinsic that is already claimed is
+//! told that it is already imported, as for one that is already in the pool.
 //!
 //! Watched submissions (`submit_and_watch`) are never offered to the
 //! interceptor: a watcher promises status updates for *that* extrinsic hash,
 //! which a component that takes custody of the extrinsic cannot honour.
 
+use crate::common::error::Error;
 use async_trait::async_trait;
-use sc_transaction_pool_api::TransactionSource;
+use sc_transaction_pool_api::{error::Error as TxPoolError, TransactionSource};
 use sp_runtime::traits::Block as BlockT;
+use std::any::Any;
 
 /// Outcome of offering an extrinsic to a [`SubmissionInterceptor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +44,23 @@ pub enum Interception {
 	Pass,
 	/// Claimed; the pool must not see the extrinsic.
 	Claimed,
+	/// Claimed by an earlier submission; the pool must not see the extrinsic.
+	Known,
+}
+
+impl Interception {
+	/// The answer to the submitter of the extrinsic that `hash` hashes, if the pool must not
+	/// see the extrinsic.
+	pub(crate) fn answer<Hash: Any + Send + Sync>(
+		self,
+		hash: impl FnOnce() -> Hash,
+	) -> Option<Result<Hash, Error>> {
+		match self {
+			Self::Pass => None,
+			Self::Claimed => Some(Ok(hash())),
+			Self::Known => Some(Err(TxPoolError::AlreadyImported(Box::new(hash())).into())),
+		}
+	}
 }
 
 /// A component that may take custody of extrinsics before pool admission.
@@ -56,4 +76,21 @@ pub trait SubmissionInterceptor<Block: BlockT>: Send + Sync {
 		source: TransactionSource,
 		xt: &Block::Extrinsic,
 	) -> Interception;
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn only_a_new_claim_is_answered_as_a_successful_submission() {
+		let answer = |interception: Interception| interception.answer(|| 7);
+
+		assert!(answer(Interception::Pass).is_none());
+		assert!(matches!(answer(Interception::Claimed), Some(Ok(7))));
+		assert!(matches!(
+			answer(Interception::Known),
+			Some(Err(Error::Pool(TxPoolError::AlreadyImported(_))))
+		));
+	}
 }

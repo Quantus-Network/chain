@@ -21,8 +21,9 @@
 
 use crate::{
 	builder::FullClientTransactionPool,
+	common::error::Error,
 	graph::{base_pool::Transaction, ExtrinsicFor, ExtrinsicHash},
-	interceptor::{Interception, SubmissionInterceptor},
+	interceptor::SubmissionInterceptor,
 	ChainApi, FullChainApi, ReadyIteratorFor,
 };
 use async_trait::async_trait;
@@ -73,16 +74,15 @@ where
 		Self { inner, interceptor }
 	}
 
+	/// The answer to the submitter of `xt`, if the interceptor keeps `xt` from the pool.
 	async fn intercept(
 		&self,
 		at: Block::Hash,
 		source: TransactionSource,
 		xt: &Block::Extrinsic,
-	) -> Interception {
-		match &self.interceptor {
-			Some(interceptor) => interceptor.intercept(at, source, xt).await,
-			None => Interception::Pass,
-		}
+	) -> Option<Result<ExtrinsicHash<FullChainApi<Client, Block>>, Error>> {
+		let interception = self.interceptor.as_ref()?.intercept(at, source, xt).await;
+		interception.answer(|| self.inner.hash_of(xt))
 	}
 }
 
@@ -116,18 +116,16 @@ where
 			return self.inner.submit_at(at, source, xts).await;
 		}
 
-		// Claimed extrinsics are answered with their hash in place; the rest go to
-		// the pool as one batch and their results are spliced back in order.
+		// Intercepted extrinsics are answered in place; the rest go to the pool as
+		// one batch and their results are spliced back in order.
 		let mut slots = Vec::with_capacity(xts.len());
 		let mut to_submit = Vec::new();
 		for xt in xts {
-			match self.intercept(at, source, &xt).await {
-				Interception::Claimed => slots.push(Some(self.inner.hash_of(&xt))),
-				Interception::Pass => {
-					slots.push(None);
-					to_submit.push(xt);
-				},
+			let answer = self.intercept(at, source, &xt).await;
+			if answer.is_none() {
+				to_submit.push(xt);
 			}
+			slots.push(answer);
 		}
 		let mut submitted = if to_submit.is_empty() {
 			Vec::new()
@@ -137,13 +135,14 @@ where
 		.into_iter();
 		Ok(slots
 			.into_iter()
-			.map(|claimed| match claimed {
-				Some(hash) => Ok(hash),
-				None => submitted.next().unwrap_or_else(|| {
-					Err(crate::common::error::Error::RuntimeApi(
-						"transaction pool returned fewer results than submitted".into(),
-					))
-				}),
+			.map(|answer| {
+				answer.unwrap_or_else(|| {
+					submitted.next().unwrap_or_else(|| {
+						Err(Error::RuntimeApi(
+							"transaction pool returned fewer results than submitted".into(),
+						))
+					})
+				})
 			})
 			.collect())
 	}
@@ -154,10 +153,10 @@ where
 		source: TransactionSource,
 		xt: TransactionFor<Self>,
 	) -> Result<TxHash<Self>, Self::Error> {
-		if let Interception::Claimed = self.intercept(at, source, &xt).await {
-			return Ok(self.inner.hash_of(&xt));
+		match self.intercept(at, source, &xt).await {
+			Some(answer) => answer,
+			None => self.inner.submit_one(at, source, xt).await,
 		}
-		self.inner.submit_one(at, source, xt).await
 	}
 
 	async fn submit_and_watch(
