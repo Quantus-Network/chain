@@ -323,11 +323,13 @@ mod wormhole_tests {
 			let amount = 3 * LEAF_AMOUNT_CAP + 5 * crate::SCALE_DOWN_FACTOR;
 			let balance_before = Balances::free_balance(&to);
 
+			let mut batch = crate::pallet::TransferBatch::<Test>::new();
 			assert_eq!(
-				Wormhole::credit_and_record(&to, amount, &MINTING_ACCOUNT),
+				Wormhole::credit_and_record(&to, amount, &MINTING_ACCOUNT, &mut batch),
 				Ok(4),
 				"an exit of just over three caps is four leaves"
 			);
+			batch.flush();
 			assert_eq!(Balances::free_balance(&to), balance_before + amount);
 
 			let leaves = recorded_native_leaves(&to);
@@ -1302,14 +1304,18 @@ mod private_batch_proof_tests {
 		});
 	}
 
-	/// The core of the anti-DoS change: pool admission (`validate_unsigned`) must NOT run
-	/// the expensive ZK verification, while the block-inclusion gate (`pre_dispatch`)
-	/// must. A proof whose public inputs are intact (so the cheap bundle checks pass) but
-	/// whose proof data is corrupted (so ZK verification fails) is therefore *admitted*
-	/// by `validate_unsigned` yet *rejected* by `pre_dispatch`.
+	/// The core of the anti-DoS change: pool admission (`validate_unsigned`) runs the ZK
+	/// verify, so a proof whose public inputs are intact (the cheap bundle checks pass) but
+	/// whose proof data is corrupted (ZK verification fails) is *rejected at admission* —
+	/// it never enters the pool, is never gossiped on, and never reaches the block author's
+	/// inclusion loop. The inclusion gate (`pre_dispatch`) re-verifies, so a malicious
+	/// author still cannot include a proof that was never admitted.
 	#[test]
-	fn validate_unsigned_skips_verify_but_pre_dispatch_enforces_it() {
-		use sp_runtime::{traits::ValidateUnsigned, transaction_validity::TransactionSource};
+	fn validate_unsigned_runs_verify_and_rejects_unverifiable_proof() {
+		use sp_runtime::{
+			traits::ValidateUnsigned,
+			transaction_validity::{InvalidTransaction, TransactionSource},
+		};
 
 		new_test_ext().execute_with(|| {
 			setup_valid_block_state_for_test_proof();
@@ -1322,16 +1328,42 @@ mod private_batch_proof_tests {
 			}
 			let call = crate::Call::<Test>::verify_private_batch { proof_bytes: tampered.clone() };
 
-			// Pool admission is verify-free, so it still admits the tampered proof.
-			assert_ok!(<Wormhole as ValidateUnsigned>::validate_unsigned(
-				TransactionSource::External,
-				&call,
-			));
-
-			// The block-inclusion gate runs the ZK verify and rejects it.
+			// The dedicated code is what lets the node ban a peer relaying such proofs.
+			assert_eq!(
+				<Wormhole as ValidateUnsigned>::validate_unsigned(
+					TransactionSource::External,
+					&call,
+				),
+				Err(InvalidTransaction::Custom(qp_wormhole::EXIT_PROOF_VERIFICATION_FAILED).into()),
+				"admission must run the ZK verify and reject an unverifiable proof"
+			);
 			assert!(
 				<Wormhole as ValidateUnsigned>::pre_dispatch(&call).is_err(),
 				"pre_dispatch must reject a proof that fails ZK verification"
+			);
+		});
+	}
+
+	/// A genuine proof bound to a block this node does not have is rejected by the cheap
+	/// checks, before the verify. An honest peer on another fork can relay one, so it must
+	/// stay an ordinary invalid call and never earn the code peers are banned for.
+	#[test]
+	fn validate_unsigned_keeps_unknown_block_rejection_an_ordinary_invalid_call() {
+		use sp_runtime::{
+			traits::ValidateUnsigned,
+			transaction_validity::{InvalidTransaction, TransactionSource},
+		};
+
+		new_test_ext().execute_with(|| {
+			let call =
+				crate::Call::<Test>::verify_private_batch { proof_bytes: get_test_proof_bytes() };
+
+			assert_eq!(
+				<Wormhole as ValidateUnsigned>::validate_unsigned(
+					TransactionSource::External,
+					&call,
+				),
+				Err(InvalidTransaction::Call.into()),
 			);
 		});
 	}
@@ -1369,16 +1401,15 @@ mod private_batch_proof_tests {
 		});
 	}
 
-	/// Pool admission must not derive `priority` from unverified public-input amounts.
-	///
-	/// With verification deferred to `pre_dispatch`, an attacker who sees a victim's
-	/// gossiped exit can mutate the PI amounts (keeping the nullifiers so the semantic
-	/// `provides` tag collides) and submit a higher-priority junk tx that usurps the
-	/// victim's pool slot — the pool replaces same-tag txs only when the newcomer has
-	/// strictly higher priority. A constant priority makes first-seen win and closes
-	/// that free censorship path.
+	/// Pool admission uses a fixed `priority` (`UNSIGNED_EXIT_PRIORITY`), never one derived
+	/// from public-input amounts, and now rejects an amount-mutated proof outright because
+	/// the mutation breaks the ZK verify. Previously the constant priority was the only
+	/// thing stopping an attacker who saw a victim's gossiped exit from mutating the PI
+	/// amounts (keeping the nullifiers so the `provides` tag collides) and usurping the
+	/// victim's pool slot with a higher-priority junk tx. The fixed priority remains as
+	/// defence in depth and to keep first-seen ordering among valid same-tag proofs.
 	#[test]
-	fn validate_unsigned_priority_ignores_unverified_amounts() {
+	fn validate_unsigned_uses_fixed_priority_and_rejects_amount_mutation() {
 		use qp_plonky2_verifier::field::types::Field;
 		use sp_runtime::{traits::ValidateUnsigned, transaction_validity::TransactionSource};
 
@@ -1394,9 +1425,15 @@ mod private_batch_proof_tests {
 			)
 			.expect("valid proof must be admitted");
 
+			assert_eq!(
+				original_valid.priority,
+				crate::UNSIGNED_EXIT_PRIORITY,
+				"unsigned exits must use the fixed pool priority"
+			);
+
 			// Inflate the first exit-slot amount in the PI section (layout: header of 8
-			// felts, then [sum(1), exit(4)] · 2N). Nullifiers are left untouched so the
-			// semantic provides tag stays identical to the victim's.
+			// felts, then [sum(1), exit(4)] · 2N). The mutation breaks the ZK verify, so
+			// admission now rejects it rather than admitting amount-inflated junk.
 			let mut tampered_proof = deserialize_test_proof();
 			assert!(
 				tampered_proof.public_inputs.len() > 8,
@@ -1408,24 +1445,13 @@ mod private_batch_proof_tests {
 
 			let tampered_call =
 				crate::Call::<Test>::verify_private_batch { proof_bytes: tampered_bytes };
-			let tampered_valid = <Wormhole as ValidateUnsigned>::validate_unsigned(
-				TransactionSource::External,
-				&tampered_call,
-			)
-			.expect("amount-inflated junk still passes cheap pool checks");
-
-			assert_eq!(
-				tampered_valid.provides, original_valid.provides,
-				"same nullifiers must yield the same provides tag"
-			);
-			assert_eq!(
-				tampered_valid.priority, original_valid.priority,
-				"priority must not track unverified PI amounts (else junk can usurp a real exit)"
-			);
-			assert_eq!(
-				original_valid.priority,
-				crate::UNSIGNED_EXIT_PRIORITY,
-				"unsigned exits must use the fixed pool priority"
+			assert!(
+				<Wormhole as ValidateUnsigned>::validate_unsigned(
+					TransactionSource::External,
+					&tampered_call,
+				)
+				.is_err(),
+				"an amount-mutated proof must fail the ZK verify at admission"
 			);
 		});
 	}
@@ -2179,6 +2205,66 @@ mod exit_bundle_tests {
 				fee - expected_rebate,
 				"burn must be computed from the fee excluding the denied segment"
 			);
+		});
+	}
+
+	/// A settlement appends every credit's leaf (exits, then the aggregator
+	/// rebate) in one contiguous run: `NativeTransferred.leaf_index` values are
+	/// consecutive from the pre-settlement leaf count, each is retrievable from
+	/// the tree, and the count advances by exactly the number of credits.
+	#[test]
+	fn process_exit_bundle_appends_all_leaves_contiguously() {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			// Pre-existing leaf so the run does not start at zero.
+			assert_ok!(Balances::mint_into(&account_id(999), 1_000 * UNIT));
+			Wormhole::record_transfer(0, &MINTING_ACCOUNT, &account_id(999), UNIT);
+			let leaves_before = ZkTree::leaf_count();
+			System::reset_events();
+
+			let b = bundle(
+				vec![
+					segment(&[1, 2], &[(10, AMOUNT_FOUR_QUANTUM_FEE), (11, AMOUNT_A)]),
+					segment(&[3], &[(12, AMOUNT_B), (10, AMOUNT_A)]),
+				],
+				Some(digest(7)),
+			);
+			assert_ok!(Wormhole::process_exit_bundle(b));
+
+			let recorded: Vec<(AccountId, u64, u64)> = System::events()
+				.into_iter()
+				.filter_map(|r| match r.event {
+					RuntimeEvent::Wormhole(crate::Event::<Test>::NativeTransferred {
+						to,
+						transfer_count,
+						leaf_index,
+						..
+					}) => Some((to, transfer_count, leaf_index)),
+					_ => None,
+				})
+				.collect();
+
+			// Four exits plus the aggregator rebate; no block author, so no miner leaf.
+			assert_eq!(recorded.len(), 5);
+			let indices: Vec<u64> = recorded.iter().map(|(_, _, i)| *i).collect();
+			assert_eq!(indices, (leaves_before..leaves_before + 5).collect::<Vec<_>>());
+			assert_eq!(ZkTree::leaf_count(), leaves_before + 5);
+
+			// Exit account 10 is credited twice and must get distinct transfer counts.
+			let exit_10 = AccountId32::new([10u8; 32]);
+			let counts_for_10: Vec<u64> = recorded
+				.iter()
+				.filter(|(to, _, _)| *to == exit_10)
+				.map(|(_, c, _)| *c)
+				.collect();
+			assert_eq!(counts_for_10, vec![0, 1]);
+			assert_eq!(Wormhole::transfer_count(&exit_10), 2);
+
+			for (to, transfer_count, leaf_index) in recorded {
+				let leaf = ZkTree::leaf(leaf_index).expect("leaf stored at the reported index");
+				assert_eq!(leaf.to, to);
+				assert_eq!(leaf.transfer_count, transfer_count);
+			}
 		});
 	}
 

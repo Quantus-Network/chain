@@ -30,6 +30,7 @@ pub mod error;
 
 mod builder;
 mod metrics;
+pub mod rpc_pool;
 mod task_manager;
 
 use crate::config::Multiaddr;
@@ -89,7 +90,6 @@ use crate::config::RpcConfiguration;
 use prometheus_endpoint::Registry;
 pub use sc_consensus::ImportQueue;
 pub use sc_executor::NativeExecutionDispatch;
-pub use sc_network_sync::WarpSyncConfig;
 #[doc(hidden)]
 pub use sc_network_transactions::config::{TransactionImport, TransactionImportFuture};
 pub use sc_rpc::{RandomIntegerSubscriptionId, RandomStringSubscriptionId};
@@ -493,6 +493,28 @@ where
 		.collect()
 }
 
+/// Import result, and with it the peer-reputation change, for a gossiped transaction the pool
+/// rejected.
+fn rejected_import<E: IntoPoolError>(error: E) -> TransactionImport {
+	use sc_transaction_pool_api::error::Error as PoolError;
+	use sp_runtime::transaction_validity::InvalidTransaction;
+
+	match error.into_pool_error() {
+		Ok(PoolError::AlreadyImported(_)) => TransactionImport::KnownGood,
+		// An unsigned wormhole exit failed the ZK verify at admission. That cost this node a
+		// full verification, and no honest peer relays a proof it could not verify.
+		Ok(PoolError::InvalidTransaction(InvalidTransaction::Custom(
+			qp_wormhole::EXIT_PROOF_VERIFICATION_FAILED,
+		))) => TransactionImport::UnverifiableProof,
+		Ok(_) => TransactionImport::Bad,
+		Err(_) => {
+			// it is not bad at least, just some internal node logic error, so peer is
+			// innocent.
+			TransactionImport::KnownGood
+		},
+	}
+}
+
 impl<B, H, C, Pool, E> sc_network_transactions::config::TransactionPool<H, B>
 	for TransactionPoolAdapter<C, Pool>
 where
@@ -543,16 +565,7 @@ where
 					trace!(target: sc_transaction_pool::LOG_TARGET, "import transaction: {elapsed:?}");
 					TransactionImport::NewGood
 				},
-				Err(e) => match e.into_pool_error() {
-					Ok(sc_transaction_pool_api::error::Error::AlreadyImported(_)) =>
-						TransactionImport::KnownGood,
-					Ok(_) => TransactionImport::Bad,
-					Err(_) => {
-						// it is not bad at least, just some internal node logic error, so peer is
-						// innocent.
-						TransactionImport::KnownGood
-					},
-				},
+				Err(e) => rejected_import(e),
 			}
 		})
 	}
@@ -566,6 +579,34 @@ where
 			// Only propagable transactions should be resolved for network service.
 			|tx| tx.is_propagable().then(|| tx.data().clone()),
 		)
+	}
+}
+
+#[cfg(test)]
+mod rejected_import_tests {
+	use super::*;
+	use sc_transaction_pool_api::error::Error as PoolError;
+	use sp_runtime::transaction_validity::InvalidTransaction;
+
+	#[test]
+	fn only_a_failed_exit_proof_verify_is_an_unverifiable_proof() {
+		let failed_verify = PoolError::InvalidTransaction(InvalidTransaction::Custom(
+			qp_wormhole::EXIT_PROOF_VERIFICATION_FAILED,
+		));
+		assert!(matches!(rejected_import(failed_verify), TransactionImport::UnverifiableProof));
+
+		// Rejections an honest peer can cause keep the ordinary penalty.
+		for ordinary in [
+			PoolError::InvalidTransaction(InvalidTransaction::Call),
+			PoolError::InvalidTransaction(InvalidTransaction::BadProof),
+			PoolError::InvalidTransaction(InvalidTransaction::Custom(1)),
+			PoolError::TemporarilyBanned,
+		] {
+			assert!(matches!(rejected_import(ordinary), TransactionImport::Bad));
+		}
+
+		let known = PoolError::AlreadyImported(Box::new(sp_core::H256::zero()));
+		assert!(matches!(rejected_import(known), TransactionImport::KnownGood));
 	}
 }
 

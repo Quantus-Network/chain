@@ -97,6 +97,10 @@ pub struct RpcParams {
 	///
 	/// For instance this may be secure if the rpc server is behind a reverse proxy and that the
 	/// proxy always sets these headers.
+	///
+	/// The address in these headers is also the caller whose allowance a bare transaction
+	/// submission is charged to. A client that reaches the rpc server directly, or through a
+	/// proxy that passes one of these headers on, chooses that address itself.
 	#[arg(long)]
 	pub rpc_rate_limit_trust_proxy_headers: bool,
 

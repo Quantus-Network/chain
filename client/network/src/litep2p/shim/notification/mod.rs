@@ -270,9 +270,9 @@ impl NotificationService for NotificationProtocol {
 	/// Get next event from the `Notifications` event stream.
 	async fn next_event(&mut self) -> Option<SubstrateNotificationEvent> {
 		loop {
+			// Not `biased`: remote peers can keep `handle` ready by sending notifications, which
+			// must not keep the validation results and `Peerset` from being polled.
 			tokio::select! {
-				biased;
-
 				event = self.handle.next() => match event? {
 					NotificationEvent::ValidateSubstream { peer, handshake, .. } => {
 						if let ValidationResult::Reject = self.peerset.report_inbound_substream(peer.into()) {

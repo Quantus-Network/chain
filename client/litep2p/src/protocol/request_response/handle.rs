@@ -160,6 +160,15 @@ pub(super) enum InnerRequestResponseEvent {
 		/// Request-response error.
 		error: RequestResponseError,
 	},
+
+	/// An inbound request expired before the user answered it.
+	InboundRequestExpired {
+		/// Peer Id.
+		peer: PeerId,
+
+		/// Request ID.
+		request_id: RequestId,
+	},
 }
 
 impl From<InnerRequestResponseEvent> for RequestResponseEvent {
@@ -173,6 +182,8 @@ impl From<InnerRequestResponseEvent> for RequestResponseEvent {
 			} => RequestResponseEvent::ResponseReceived { peer, request_id, response, fallback },
 			InnerRequestResponseEvent::RequestFailed { peer, request_id, error } =>
 				RequestResponseEvent::RequestFailed { peer, request_id, error },
+			InnerRequestResponseEvent::InboundRequestExpired { peer, request_id } =>
+				RequestResponseEvent::InboundRequestExpired { peer, request_id },
 			_ => panic!("unhandled event"),
 		}
 	}
@@ -225,6 +236,20 @@ pub enum RequestResponseEvent {
 
 		/// Request-response error.
 		error: RequestResponseError,
+	},
+
+	/// An inbound request expired before the user answered it: the wait for the
+	/// response timed out or the connection to the peer closed.
+	///
+	/// No response can be sent for the request any more; a late
+	/// [`RequestResponseHandle::send_response()`] is dropped. The user should drop
+	/// any work it still has queued for the request.
+	InboundRequestExpired {
+		/// Peer Id.
+		peer: PeerId,
+
+		/// Request ID.
+		request_id: RequestId,
 	},
 }
 
@@ -333,6 +358,12 @@ impl RequestResponseHandle {
 
 	/// Reject an inbound request.
 	///
+	/// Whether the handle still holds the response sender of an inbound request.
+	#[cfg(test)]
+	pub(super) fn has_pending_response(&self, request_id: RequestId) -> bool {
+		self.pending_responses.contains_key(&request_id)
+	}
+
 	/// Reject request received from a remote peer. The substream is dropped which signals
 	/// to the remote peer that request was rejected.
 	pub fn reject_request(&mut self, request_id: RequestId) {
@@ -539,6 +570,15 @@ impl futures::Stream for RequestResponseHandle {
 						fallback,
 						request_id,
 						request,
+					}))
+				},
+				InnerRequestResponseEvent::InboundRequestExpired { peer, request_id } => {
+					// The protocol no longer listens for the response; a sender kept
+					// here would only outlive the request until the user answers.
+					self.pending_responses.remove(&request_id);
+					Poll::Ready(Some(RequestResponseEvent::InboundRequestExpired {
+						peer,
+						request_id,
 					}))
 				},
 				event => Poll::Ready(Some(event.into())),

@@ -8,6 +8,8 @@ imports_granularity = "Crate"
 reorder_imports = true
 # Consistency
 newline_style = "Unix"
+# Vendored crates keep upstream formatting so they can be diffed against it.
+ignore = ["patches/quickcheck-ext", "patches/yamux"]
 # Misc
 binop_separator = "Back"
 chain_width = 80

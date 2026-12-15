@@ -145,6 +145,50 @@ order and boundaries remain part of the tag. The independently rounded fee of
 each accepted segment is summed before the burn/miner split, and public batches
 can redirect part of the burn bucket to their proof-bound aggregator address.
 
+### Running a node as a public-batch aggregator
+
+`quantus-node --public-batch-aggregator --public-batch-aggregator-address <SS58>`
+turns the node into a public-batch aggregator (`node/src/public_batch_aggregator/`).
+It hooks the transaction pool's submission path: every bare
+`verify_private_batch` received over gossip or RPC is first run through the
+same checks a block author would apply — the runtime's `validate_transaction`,
+a full plonky2 verification in `ProofPool::push`, and a `UsedNullifiers` lookup
+for each nullifier at the node's best block. Proofs that pass are *claimed*:
+they never enter the transaction pool, so this node neither propagates nor
+authors them, and a claimed proof stays claimed however often it is
+resubmitted. Proofs that fail any check fall through to the normal pool
+untouched.
+
+Claimed proofs are bucketed by `(block_hash, asset_id, volume_fee_bps)`, which
+is what a public batch requires of its inner proofs. A bucket is proved when it
+is full, or once it holds at least `--public-batch-min-proofs` proofs and its
+oldest proof is older than `--public-batch-max-wait` seconds. One bucket is
+proved at a time, longest-waiting first. The resulting `verify_public_batch` is
+submitted locally with the configured aggregator address bound into the proof.
+
+Buckets are kept in sync with the chain: on each new best block, proofs with a
+nullifier its state records in `UsedNullifiers` are evicted, proofs older than
+`--public-batch-proof-expiry` (default: the block-hash acceptance window) are
+dropped, and buckets anchored to a block the runtime no longer accepts (it
+left the canonical chain or the block-hash window) are discarded and never
+proved. Before submitting, the aggregator re-checks each segment's nullifiers
+and skips the submission if nothing is left to settle.
+
+Custody is held in memory, and a claimed proof is never handed back to the
+transaction pool. A proof that is evicted without settling, or that is pooled
+when the node restarts, is dropped, and its submitter has to resubmit it.
+
+Watched submissions (`author_submitAndWatchExtrinsic`, which is what subxt and
+`quantus-cli` use) are not intercepted: those clients look up the extrinsic
+they submitted in the block the status stream reports, and a claimed proof
+settles inside the aggregator's public batch instead. To have a proof
+aggregated, submit it with `author_submitExtrinsic` and confirm settlement by
+its nullifiers appearing in `UsedNullifiers`. Other nodes still relay and
+include private batches they hear about directly, so the aggregator only
+captures the traffic that reaches it before inclusion.
+
+Prometheus metrics are exported under `quantus_public_batch_*`.
+
 ---
 
 ## Key constants and where to look

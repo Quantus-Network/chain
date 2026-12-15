@@ -48,6 +48,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use super::{
 	error::{self, Error},
 	metrics::{ApiMetrics, ApiMetricsExt},
+	validation_budget,
 };
 use crate::graph;
 use tracing::{trace, warn, Level};
@@ -136,6 +137,59 @@ fn spawn_validation_pool_task(
 	);
 }
 
+/// Spawns the two validation workers and returns the Submitted and the Maintained lane to them.
+fn spawn_validation_workers(
+	spawner: &impl SpawnEssentialNamed,
+) -> (mpsc::Sender<ValidationTask>, mpsc::Sender<ValidationTask>) {
+	let stats = DurationSlidingStats::new(Duration::from_secs(STAT_SLIDING_WINDOW));
+	let blocking_stats = DurationSlidingStats::new(Duration::from_secs(STAT_SLIDING_WINDOW));
+
+	let (sender, receiver) = mpsc::channel(1);
+	let (sender_maintained, receiver_maintained) = mpsc::channel(1);
+
+	let receiver = Arc::new(Mutex::new(receiver));
+	let receiver_maintained = Arc::new(Mutex::new(receiver_maintained));
+	for name in ["transaction-pool-task-0", "transaction-pool-task-1"] {
+		spawn_validation_pool_task(
+			name,
+			receiver.clone(),
+			receiver_maintained.clone(),
+			spawner,
+			stats.clone(),
+			blocking_stats.clone(),
+		);
+	}
+
+	(sender, sender_maintained)
+}
+
+/// Runs the validation `job` on a validation worker of `lane`.
+///
+/// A job that has reached the lane runs to its end even if the caller stops waiting for it, so
+/// the turn of a budgeted one is ended by the job and not by the caller.
+async fn run_on_validation_worker(
+	lane: &mpsc::Sender<ValidationTask>,
+	job: impl FnOnce() -> Result<TransactionValidity, Error> + Send + 'static,
+) -> Result<TransactionValidity, Error> {
+	let mut turn = validation_budget::ValidationBudget::turn().await;
+	let (tx, rx) = oneshot::channel();
+	lane.send(
+		async move {
+			let validity = job();
+			if let (Some(turn), Ok(Ok(_))) = (&mut turn, &validity) {
+				turn.verified();
+			}
+			drop(turn);
+			let _ = tx.send(validity);
+		}
+		.boxed(),
+	)
+	.await
+	.map_err(|e| Error::RuntimeApi(format!("Validation pool down: {:?}", e)))?;
+
+	rx.await.map_err(|_| Error::RuntimeApi("Validation was canceled".into()))?
+}
+
 impl<Client, Block> FullChainApi<Client, Block> {
 	/// Create new transaction pool logic.
 	pub fn new(
@@ -143,9 +197,6 @@ impl<Client, Block> FullChainApi<Client, Block> {
 		prometheus: Option<&PrometheusRegistry>,
 		spawner: &impl SpawnEssentialNamed,
 	) -> Self {
-		let stats = DurationSlidingStats::new(Duration::from_secs(STAT_SLIDING_WINDOW));
-		let blocking_stats = DurationSlidingStats::new(Duration::from_secs(STAT_SLIDING_WINDOW));
-
 		let metrics = prometheus.map(ApiMetrics::register).and_then(|r| match r {
 			Err(error) => {
 				warn!(
@@ -158,27 +209,7 @@ impl<Client, Block> FullChainApi<Client, Block> {
 			Ok(api) => Some(Arc::new(api)),
 		});
 
-		let (sender, receiver) = mpsc::channel(1);
-		let (sender_maintained, receiver_maintained) = mpsc::channel(1);
-
-		let receiver = Arc::new(Mutex::new(receiver));
-		let receiver_maintained = Arc::new(Mutex::new(receiver_maintained));
-		spawn_validation_pool_task(
-			"transaction-pool-task-0",
-			receiver.clone(),
-			receiver_maintained.clone(),
-			spawner,
-			stats.clone(),
-			blocking_stats.clone(),
-		);
-		spawn_validation_pool_task(
-			"transaction-pool-task-1",
-			receiver,
-			receiver_maintained,
-			spawner,
-			stats.clone(),
-			blocking_stats.clone(),
-		);
+		let (sender, sender_maintained) = spawn_validation_workers(spawner);
 
 		FullChainApi {
 			client,
@@ -226,19 +257,18 @@ where
 		validation_priority: ValidateTransactionPriority,
 	) -> Result<TransactionValidity, Self::Error> {
 		let start = Instant::now();
-		let (tx, rx) = oneshot::channel();
 		let client = self.client.clone();
 		let (stats, validation_pool, prefix) =
 			if validation_priority == ValidateTransactionPriority::Maintained {
 				(
 					self.validate_transaction_maintained_stats.clone(),
-					self.validation_pool_maintained.clone(),
+					&self.validation_pool_maintained,
 					"validate_transaction_maintained_stats",
 				)
 			} else {
 				(
 					self.validate_transaction_normal_stats.clone(),
-					self.validation_pool_normal.clone(),
+					&self.validation_pool_normal,
 					"validate_transaction_stats",
 				)
 			};
@@ -246,24 +276,12 @@ where
 
 		metrics.report(|m| m.validations_scheduled.inc());
 
-		{
-			validation_pool
-				.send(
-					async move {
-						let res = validate_transaction_blocking(&*client, at, source, uxt);
-						let _ = tx.send(res);
-						metrics.report(|m| m.validations_finished.inc());
-					}
-					.boxed(),
-				)
-				.await
-				.map_err(|e| Error::RuntimeApi(format!("Validation pool down: {:?}", e)))?;
-		}
-
-		let validity = match rx.await {
-			Ok(r) => r,
-			Err(_) => Err(Error::RuntimeApi("Validation was canceled".into())),
-		};
+		let validity = run_on_validation_worker(validation_pool, move || {
+			let res = validate_transaction_blocking(&*client, at, source, uxt);
+			metrics.report(|m| m.validations_finished.inc());
+			res
+		})
+		.await;
 
 		insert_and_log_throttled!(
 			Level::DEBUG,
@@ -407,6 +425,7 @@ where
 #[cfg(test)]
 mod validation_lane_tests {
 	use super::*;
+	use sp_runtime::transaction_validity::InvalidTransaction;
 	use std::sync::atomic::{AtomicU8, Ordering};
 
 	/// When both lanes have a ready job, Maintained must always win.
@@ -453,5 +472,109 @@ mod validation_lane_tests {
 				"Maintained lane must be preferred when both lanes are ready"
 			);
 		}
+	}
+
+	#[derive(Clone)]
+	struct ThreadSpawner;
+
+	impl SpawnEssentialNamed for ThreadSpawner {
+		fn spawn_essential_blocking(
+			&self,
+			_name: &'static str,
+			_group: Option<&'static str>,
+			future: futures::future::BoxFuture<'static, ()>,
+		) {
+			std::thread::spawn(|| futures::executor::block_on(future));
+		}
+
+		fn spawn_essential(
+			&self,
+			name: &'static str,
+			group: Option<&'static str>,
+			future: futures::future::BoxFuture<'static, ()>,
+		) {
+			self.spawn_essential_blocking(name, group, future)
+		}
+	}
+
+	fn valid() -> Result<TransactionValidity, Error> {
+		Ok(Ok(Default::default()))
+	}
+
+	/// A validation whose submission is cancelled still occupies a worker. The next budgeted
+	/// validation must wait for it, and the other worker must stay free for everything else.
+	#[tokio::test]
+	async fn validation_of_a_cancelled_budgeted_submission_keeps_its_turn_until_it_finishes() {
+		let (lane, _maintained_lane) = spawn_validation_workers(&ThreadSpawner);
+		let budget =
+			Arc::new(validation_budget::ValidationBudget::new(8, Duration::from_secs(3600)));
+
+		let (started, mut has_started) = mpsc::unbounded_channel();
+		let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+		let cancelled = tokio::spawn(
+			budget
+				.admit(None, {
+					let lane = lane.clone();
+					async move {
+						run_on_validation_worker(&lane, move || {
+							let _ = started.send(());
+							let _ = may_finish.recv();
+							valid()
+						})
+						.await
+					}
+				})
+				.expect("within the burst"),
+		);
+		has_started.recv().await.expect("the validation reaches a worker");
+		cancelled.abort();
+		assert!(cancelled.await.expect_err("the submission is cancelled").is_cancelled());
+
+		let mut next = Box::pin(
+			budget
+				.admit(None, run_on_validation_worker(&lane, valid))
+				.expect("within the burst"),
+		);
+		assert!(futures::poll!(&mut next).is_pending());
+
+		for _ in 0..3 {
+			tokio::time::timeout(Duration::from_secs(10), run_on_validation_worker(&lane, valid))
+				.await
+				.expect("a worker is free for a validation outside of the budget")
+				.expect("the workers are running")
+				.expect("the transaction is valid");
+		}
+		assert!(
+			futures::poll!(&mut next).is_pending(),
+			"the cancelled validation is still running"
+		);
+
+		finish.send(()).expect("the cancelled validation is still running");
+		tokio::time::timeout(Duration::from_secs(10), next)
+			.await
+			.expect("the turn is released when the cancelled validation finishes")
+			.expect("the workers are running")
+			.expect("the transaction is valid");
+	}
+
+	/// The budget covers one validation. Validations that verify their transaction leave it
+	/// whole, and the one that does not spends it.
+	#[tokio::test]
+	async fn validation_on_a_worker_spends_of_its_budget_only_if_it_fails() {
+		let (lane, _maintained_lane) = spawn_validation_workers(&ThreadSpawner);
+		let budget =
+			Arc::new(validation_budget::ValidationBudget::new(1, Duration::from_secs(3600)));
+		let validate = |job: fn() -> Result<TransactionValidity, Error>| {
+			let admitted = budget.admit(None, run_on_validation_worker(&lane, job));
+			async move { Some(admitted?.await.expect("the workers are running")) }
+		};
+
+		for _ in 0..3 {
+			assert!(validate(valid).await.is_some_and(|validity| validity.is_ok()));
+		}
+		assert!(validate(|| Ok(Err(InvalidTransaction::BadProof.into())))
+			.await
+			.is_some_and(|validity| validity.is_err()));
+		assert!(validate(valid).await.is_none(), "the failed validation is spent");
 	}
 }

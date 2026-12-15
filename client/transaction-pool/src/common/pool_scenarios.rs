@@ -18,8 +18,8 @@
 
 //! End-to-end scenarios shared by the single-state and fork-aware pool tests.
 
-use super::mock_api::{signed_xt, xt, Extrinsic, MockChainApi, TestBlock};
-use crate::fork_aware_txpool::TXMEMPOOL_REVALIDATION_PERIOD;
+use super::mock_api::{signed_xt, xt, Extrinsic, MockChainApi, TestBlock, INVALID_CALL_THRESHOLD};
+use crate::{fork_aware_txpool::TXMEMPOOL_REVALIDATION_PERIOD, ValidationBudget};
 use futures::{Stream, StreamExt};
 use sc_transaction_pool_api::{
 	ChainEvent, InPoolTransaction, MaintainedTransactionPool, TransactionSource, TransactionStatus,
@@ -90,6 +90,44 @@ pub(crate) async fn replaced_transaction_ends_invalid<P: TestPool>(pool: &P, api
 	pool.maintain(finalized(finalized_block)).await;
 
 	assert_eq!(remaining_events(watcher).await, vec![TransactionStatus::Invalid]);
+}
+
+/// Whichever way a transaction is submitted, its validation takes a turn of the budget that the
+/// submission was admitted to, and spends of it only if it fails.
+pub(crate) async fn admitted_submissions_are_validated_within_their_budget<P: TestPool>(
+	pool: &P,
+	api: &MockChainApi,
+) {
+	let budget = Arc::new(ValidationBudget::new(3, Duration::from_secs(3600)));
+	let source = TransactionSource::External;
+
+	for (first, valid) in [(1, true), (INVALID_CALL_THRESHOLD, false)] {
+		let submitted = budget
+			.admit(None, pool.submit_one(GENESIS, source, xt(first)))
+			.expect("within the burst")
+			.await;
+		assert_eq!(submitted.is_ok(), valid);
+		let submitted = budget
+			.admit(None, pool.submit_at(GENESIS, source, vec![xt(first + 1)]))
+			.expect("within the burst")
+			.await
+			.expect("submit_at succeeds");
+		assert_eq!(submitted[0].is_ok(), valid);
+		let submitted = budget
+			.admit(None, pool.submit_and_watch(GENESIS, source, xt(first + 2)))
+			.expect("within the burst")
+			.await;
+		assert_eq!(submitted.is_ok(), valid);
+	}
+	assert_eq!(api.budgeted_validation_count(), 6);
+	assert!(
+		budget.admit(None, pool.submit_one(GENESIS, source, xt(4))).is_none(),
+		"the three failed validations are spent"
+	);
+
+	pool.submit_one(GENESIS, source, xt(4)).await.expect("submit_one succeeds");
+	assert_eq!(api.budgeted_validation_count(), 6);
+	assert_eq!(api.validation_count(), 7);
 }
 
 /// Transactions from retracted blocks are resubmitted in execution order (common ancestor towards

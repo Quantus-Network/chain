@@ -60,6 +60,12 @@ pub struct Config {
 
 	/// Maximum number of concurrent inbound requests.
 	pub(crate) max_concurrent_inbound_request: Option<usize>,
+
+	/// Largest inbound request accepted, if tighter than the codec's limit.
+	pub(crate) max_request_size: Option<usize>,
+
+	/// Largest inbound response accepted, if tighter than the codec's limit.
+	pub(crate) max_response_size: Option<usize>,
 }
 
 impl Config {
@@ -85,6 +91,8 @@ impl Config {
 				next_request_id,
 				timeout,
 				max_concurrent_inbound_request,
+				max_request_size: None,
+				max_response_size: None,
 				codec: ProtocolCodec::UnsignedVarint(Some(max_message_size)),
 			},
 			handle,
@@ -113,6 +121,12 @@ pub struct ConfigBuilder {
 
 	/// Maximum number of concurrent inbound requests.
 	max_concurrent_inbound_request: Option<usize>,
+
+	/// Largest inbound request accepted.
+	max_request_size: Option<usize>,
+
+	/// Largest inbound response accepted.
+	max_response_size: Option<usize>,
 }
 
 impl ConfigBuilder {
@@ -124,12 +138,31 @@ impl ConfigBuilder {
 			max_message_size: None,
 			timeout: Some(REQUEST_TIMEOUT),
 			max_concurrent_inbound_request: None,
+			max_request_size: None,
+			max_response_size: None,
 		}
 	}
 
-	/// Set maximum message size.
+	/// Set maximum message size, in either direction.
 	pub fn with_max_size(mut self, max_message_size: usize) -> Self {
 		self.max_message_size = Some(max_message_size);
+		self
+	}
+
+	/// Reject inbound requests above `max_request_size` from their length prefix.
+	///
+	/// The codec limit set with [`Self::with_max_size()`] applies to requests and
+	/// responses alike. Protocols that answer small requests with large responses
+	/// should set this so a peer cannot send request bodies as large as the
+	/// responses it is entitled to receive.
+	pub fn with_max_request_size(mut self, max_request_size: usize) -> Self {
+		self.max_request_size = Some(max_request_size);
+		self
+	}
+
+	/// Reject inbound responses above `max_response_size` from their length prefix.
+	pub fn with_max_response_size(mut self, max_response_size: usize) -> Self {
+		self.max_response_size = Some(max_response_size);
 		self
 	}
 
@@ -160,12 +193,16 @@ impl ConfigBuilder {
 
 	/// Build [`Config`].
 	pub fn build(mut self) -> (Config, RequestResponseHandle) {
-		Config::new(
+		let (mut config, handle) = Config::new(
 			self.protocol_name,
 			self.fallback_names,
 			self.max_message_size.take().expect("maximum message size to be set"),
 			self.timeout.take().expect("timeout to exist"),
 			self.max_concurrent_inbound_request,
-		)
+		);
+		config.max_request_size = self.max_request_size;
+		config.max_response_size = self.max_response_size;
+
+		(config, handle)
 	}
 }

@@ -20,6 +20,7 @@
 //! runtime (not available in this vendored crate).
 
 use crate::{
+	common::validation_budget,
 	graph::{self, ExtrinsicFor, ExtrinsicHash, RawExtrinsicFor},
 	ValidateTransactionPriority,
 };
@@ -71,6 +72,12 @@ pub(crate) fn signed_xt(value: u64, signer: u64) -> Extrinsic {
 pub(crate) struct MockChainApi {
 	/// Number of performed `validate_transaction` calls.
 	validation_count: AtomicUsize,
+	/// Number of performed `validate_transaction` calls that took a turn of a validation budget.
+	budgeted_validation_count: AtomicUsize,
+	/// Number of `validate_transaction` calls running now.
+	running_validations: AtomicUsize,
+	/// Highest number of `validate_transaction` calls that ran at the same time.
+	most_validations_at_once: AtomicUsize,
 	/// Optional artificial delay applied inside `validate_transaction`.
 	validation_delay: Option<Duration>,
 	/// Transactions that fail validation as `Stale`.
@@ -88,6 +95,16 @@ impl MockChainApi {
 	/// Returns the number of performed `validate_transaction` calls.
 	pub(crate) fn validation_count(&self) -> usize {
 		self.validation_count.load(Ordering::Relaxed)
+	}
+
+	/// Returns the number of `validate_transaction` calls that took a turn of a validation budget.
+	pub(crate) fn budgeted_validation_count(&self) -> usize {
+		self.budgeted_validation_count.load(Ordering::Relaxed)
+	}
+
+	/// Returns the highest number of `validate_transaction` calls that ran at the same time.
+	pub(crate) fn most_validations_at_once(&self) -> usize {
+		self.most_validations_at_once.load(Ordering::Relaxed)
 	}
 
 	/// Makes every later validation of the transaction fail as `Stale`.
@@ -132,15 +149,19 @@ impl graph::ChainApi for MockChainApi {
 		uxt: ExtrinsicFor<Self>,
 		_priority: ValidateTransactionPriority,
 	) -> Result<TransactionValidity, Self::Error> {
+		let mut turn = validation_budget::ValidationBudget::turn().await;
+		self.budgeted_validation_count.fetch_add(turn.iter().count(), Ordering::Relaxed);
+		let running = self.running_validations.fetch_add(1, Ordering::Relaxed) + 1;
+		self.most_validations_at_once.fetch_max(running, Ordering::Relaxed);
 		if let Some(delay) = self.validation_delay {
 			tokio::time::sleep(delay).await;
 		}
+		self.running_validations.fetch_sub(1, Ordering::Relaxed);
 		self.validation_count.fetch_add(1, Ordering::Relaxed);
-		if self.invalidated.lock().contains(&self.hash_and_length(&uxt).0) {
-			return Ok(Err(InvalidTransaction::Stale.into()))
-		}
 		let value = uxt.function.0;
-		Ok(if value >= INVALID_CALL_THRESHOLD {
+		let validity = if self.invalidated.lock().contains(&self.hash_and_length(&uxt).0) {
+			Err(InvalidTransaction::Stale.into())
+		} else if value >= INVALID_CALL_THRESHOLD {
 			Err(InvalidTransaction::Custom(0).into())
 		} else {
 			Ok(ValidTransaction {
@@ -150,7 +171,11 @@ impl graph::ChainApi for MockChainApi {
 				longevity: 64,
 				propagate: true,
 			})
-		})
+		};
+		if let (Some(turn), Ok(_)) = (&mut turn, &validity) {
+			turn.verified();
+		}
+		Ok(validity)
 	}
 
 	fn validate_transaction_blocking(

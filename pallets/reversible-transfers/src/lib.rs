@@ -755,6 +755,11 @@ pub mod pallet {
 				"Minimum delay periods must be less or equal to `T::DefaultDelay`"
 			);
 		}
+
+		#[cfg(feature = "try-runtime")]
+		fn try_state(_n: BlockNumberFor<T>) -> Result<(), sp_runtime::TryRuntimeError> {
+			Self::do_try_state()
+		}
 	}
 
 	/// A reason for holding funds.
@@ -763,6 +768,66 @@ pub mod pallet {
 		/// Scheduled transfer amount.
 		#[codec(index = 0)]
 		ScheduledTransfer,
+	}
+
+	#[cfg(any(feature = "try-runtime", test))]
+	impl<T: Config> Pallet<T> {
+		/// Pending transfers, their sender index and the funds held for them must agree:
+		///
+		/// - every pending transfer is listed exactly once in its sender's index, and the index
+		///   lists nothing else;
+		/// - each sender's `ScheduledTransfer` hold equals the sum of its pending amounts, and no
+		///   other account carries that hold.
+		pub fn do_try_state() -> Result<(), sp_runtime::TryRuntimeError> {
+			use alloc::collections::{btree_map::BTreeMap, btree_set::BTreeSet};
+			use frame_support::traits::fungible::InspectHold;
+			use sp_runtime::{traits::CheckedAdd, DispatchError::Other};
+
+			let mut owed: BTreeMap<T::AccountId, BalanceOf<T>> = BTreeMap::new();
+			let mut pending_count: u64 = 0;
+			for (tx_id, pending) in PendingTransfers::<T>::iter() {
+				pending_count = pending_count.saturating_add(1);
+				ensure!(
+					PendingTransfersBySender::<T>::get(&pending.from).contains(&tx_id),
+					Other("pending transfer missing from its sender index")
+				);
+				let total = owed.entry(pending.from).or_default();
+				*total = total
+					.checked_add(&pending.amount)
+					.ok_or(Other("pending amounts of one sender overflow"))?;
+			}
+
+			let mut indexed_count: u64 = 0;
+			for (sender, ids) in PendingTransfersBySender::<T>::iter() {
+				let unique: BTreeSet<_> = ids.iter().collect();
+				ensure!(unique.len() == ids.len(), Other("duplicate id in sender index"));
+				for tx_id in ids.iter() {
+					indexed_count = indexed_count.saturating_add(1);
+					let pending = PendingTransfers::<T>::get(tx_id)
+						.ok_or(Other("sender index lists a transfer that is not pending"))?;
+					ensure!(
+						pending.from == sender,
+						Other("sender index lists another account's transfer")
+					);
+				}
+			}
+			ensure!(
+				indexed_count == pending_count,
+				Other("sender index and pending transfers differ in size")
+			);
+
+			let reason = HoldReason::ScheduledTransfer.into();
+			for who in frame_system::Account::<T>::iter_keys() {
+				ensure!(
+					pallet_balances::Pallet::<T>::balance_on_hold(&reason, &who) ==
+						owed.remove(&who).unwrap_or_default(),
+					Other("scheduled-transfer hold does not match pending transfers")
+				);
+			}
+			ensure!(owed.is_empty(), Other("pending transfer without a hold on its sender"));
+
+			Ok(())
+		}
 	}
 
 	impl<T: Config> Pallet<T> {
@@ -867,6 +932,25 @@ pub mod pallet {
 			Ok(task_name)
 		}
 
+		/// When a transfer scheduled now with `delay` is handed to the scheduler.
+		///
+		/// Public so the runtime's transaction extension can ask the scheduler, before an
+		/// extrinsic is included, whether the agenda it would land in has room.
+		pub fn dispatch_time_for(
+			delay: &BlockNumberOrTimestampOf<T>,
+		) -> DispatchTime<BlockNumberFor<T>, T::Moment> {
+			match delay {
+				BlockNumberOrTimestamp::BlockNumber(blocks) => DispatchTime::At(
+					<T as pallet::Config>::BlockNumberProvider::current_block_number()
+						.saturating_add(*blocks),
+				),
+				BlockNumberOrTimestamp::Timestamp(millis) =>
+					DispatchTime::After(BlockNumberOrTimestamp::Timestamp(
+						T::TimeProvider::now().saturating_add(*millis),
+					)),
+			}
+		}
+
 		/// Internal logic to schedule a transfer with a given delay.
 		fn do_schedule_transfer_inner(
 			from: T::AccountId,
@@ -895,16 +979,7 @@ pub mod pallet {
 			log::debug!(target: "reversible-transfers", "Reversible transfer scheduled with delay: {delay:?}");
 			log::debug!(target: "reversible-transfers", "Reversible transfer tx_id: {tx_id:?}");
 
-			let dispatch_time = match delay {
-				BlockNumberOrTimestamp::BlockNumber(blocks) => DispatchTime::At(
-					<T as pallet::Config>::BlockNumberProvider::current_block_number()
-						.saturating_add(blocks),
-				),
-				BlockNumberOrTimestamp::Timestamp(millis) =>
-					DispatchTime::After(BlockNumberOrTimestamp::Timestamp(
-						T::TimeProvider::now().saturating_add(millis),
-					)),
-			};
+			let dispatch_time = Self::dispatch_time_for(&delay);
 			log::debug!(target: "reversible-transfers", "Now time: {:?}", T::TimeProvider::now());
 			log::debug!(target: "reversible-transfers", "dispatch_time: {dispatch_time:?}");
 

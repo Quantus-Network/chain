@@ -33,6 +33,7 @@ pub mod offchain;
 pub mod bench;
 
 mod children;
+mod finality_walks;
 mod parity_db;
 mod pinned_blocks_cache;
 mod record_stats_state;
@@ -100,8 +101,15 @@ pub use sc_state_db::PruningMode;
 pub use sp_database::Database;
 
 pub use bench::BenchmarkingState;
+pub use finality_walks::finalized_off_best_chain;
 
 const CACHE_HEADERS: usize = 8;
+
+/// Imported headers enter the metadata cache at import, and finalization walks from the last
+/// finalized block up to the new one. The cache holds more headers than finality trails the tip
+/// by during sync (five minutes of imports), so that walk is served from memory. A cache miss
+/// reads the header and recomputes its Poseidon hash. About 30 MB at this size.
+const HEADER_METADATA_CACHE_SIZE: u32 = 1 << 17;
 
 /// DB-backed patricia trie state, transaction type is an overlay of changes to commit.
 pub type DbState<H> = sp_state_machine::TrieBackend<Arc<dyn sp_state_machine::Storage<H>>, H>;
@@ -273,6 +281,23 @@ impl<B: BlockT> StateBackend<HashingFor<B>> for RefTrackingState<B> {
 		state_version: StateVersion,
 	) -> (B::Hash, bool, BackendTransaction<HashingFor<B>>) {
 		self.state.child_storage_root(child_info, delta, state_version)
+	}
+
+	fn try_storage_root<'a>(
+		&self,
+		delta: impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)>,
+		state_version: StateVersion,
+	) -> Result<(B::Hash, BackendTransaction<HashingFor<B>>), Self::Error> {
+		self.state.try_storage_root(delta, state_version)
+	}
+
+	fn try_child_storage_root<'a>(
+		&self,
+		child_info: &ChildInfo,
+		delta: impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)>,
+		state_version: StateVersion,
+	) -> Result<(B::Hash, bool, BackendTransaction<HashingFor<B>>), Self::Error> {
+		self.state.try_child_storage_root(child_info, delta, state_version)
 	}
 
 	fn raw_iter(&self, args: IterArgs) -> Result<Self::RawIter, Self::Error> {
@@ -501,7 +526,7 @@ impl<Block: BlockT> BlockchainDb<Block> {
 			db,
 			leaves: RwLock::new(leaves),
 			meta: Arc::new(RwLock::new(meta)),
-			header_metadata_cache: Arc::new(HeaderMetadataCache::default()),
+			header_metadata_cache: Arc::new(HeaderMetadataCache::new(HEADER_METADATA_CACHE_SIZE)),
 			header_cache: Default::default(),
 			pinned_blocks_cache: Arc::new(RwLock::new(PinnedBlocksCache::new())),
 		})
@@ -708,14 +733,20 @@ impl<Block: BlockT> sc_client_api::blockchain::HeaderBackend<Block> for Blockcha
 		Ok(self.header_metadata(hash).ok().map(|header_metadata| header_metadata.number))
 	}
 
+	/// The lookup key the number index points to already ends in the hash, so the header is not
+	/// read and hashed again; checking that it exists keeps a dangling index entry answering
+	/// `None`, as reading it did.
 	fn hash(&self, number: NumberFor<Block>) -> ClientResult<Option<Block::Hash>> {
-		Ok(utils::read_header::<Block>(
+		let key = utils::block_id_to_lookup_key::<Block>(
 			&*self.db,
 			columns::KEY_LOOKUP,
-			columns::HEADER,
 			BlockId::Number(number),
-		)?
-		.map(|header| header.hash()))
+		)?;
+		match key {
+			Some(key) if self.db.contains(columns::HEADER, &key) =>
+				utils::lookup_key_to_hash::<Block>(&key).map(Some),
+			_ => Ok(None),
+		}
 	}
 }
 
@@ -787,6 +818,20 @@ impl<Block: BlockT> sc_client_api::blockchain::Backend<Block> for BlockchainDb<B
 			Err(err) =>
 				Err(sp_blockchain::Error::Backend(format!("Error decoding body list: {err}"))),
 		}
+	}
+
+	fn displaced_leaves_after_finalizing(
+		&self,
+		finalized_block_hash: Block::Hash,
+		finalized_block_number: NumberFor<Block>,
+		finalized_block_parent_hash: Block::Hash,
+	) -> ClientResult<DisplacedLeavesAfterFinalization<Block>> {
+		finality_walks::displaced_leaves_after_finalizing(
+			self,
+			finalized_block_hash,
+			finalized_block_number,
+			finalized_block_parent_hash,
+		)
 	}
 }
 
@@ -2444,6 +2489,15 @@ impl<Block: BlockT> sc_client_api::backend::Backend<Block> for Backend<Block> {
 
 						transaction.set_from_vec(columns::META, meta_keys::BEST_BLOCK, key);
 						transaction.remove(columns::KEY_LOOKUP, removed_hash.as_ref());
+						// Otherwise the number index would resolve to this block again if its
+						// header were ever reimported on a fork.
+						if self.blockchain.hash(*removed.number())? == Some(removed_hash) {
+							utils::remove_number_to_key_mapping(
+								&mut transaction,
+								columns::KEY_LOOKUP,
+								*removed.number(),
+							)?;
+						}
 						children::remove_children(
 							&mut transaction,
 							columns::META,
@@ -2825,6 +2879,34 @@ pub(crate) mod tests {
 		backend.commit_operation(op).unwrap();
 
 		header.hash()
+	}
+
+	/// The state that block execution runs on is a trie backend behind two wrappers. A root
+	/// it cannot calculate must come out of them as an error.
+	#[test]
+	fn state_reports_a_storage_root_it_cannot_calculate() {
+		let backend = Backend::<Block>::new_test(10, 10);
+		// The database holds no trie node for this root, as when the node went missing.
+		let root = H256::repeat_byte(1);
+		let db_state = DbStateBuilder::<BlakeTwo256>::new(backend.storage.clone(), root).build();
+		let state = RecordStatsState::<_, Block>::new(
+			RefTrackingState::new(db_state, backend.storage.clone(), None),
+			None,
+			backend.state_usage.clone(),
+		);
+		let write = || std::iter::once((&b"key"[..], Some(&b"value"[..])));
+
+		assert_eq!(state.storage_root(write(), StateVersion::V1).0, root);
+		assert!(state.try_storage_root(write(), StateVersion::V1).is_err());
+		assert!(state
+			.try_full_storage_root(
+				write(),
+				std::iter::empty::<(&ChildInfo, std::iter::Empty<_>)>(),
+				StateVersion::V1
+			)
+			.is_err());
+		let child = ChildInfo::new_default(b"child");
+		assert!(state.try_child_storage_root(&child, write(), StateVersion::V1).is_err());
 	}
 
 	pub fn insert_header_no_head(
@@ -4532,6 +4614,53 @@ pub(crate) mod tests {
 
 		assert_eq!(backend.blockchain.leaves().unwrap(), vec![block1]);
 		assert_eq!(1, backend.blockchain.leaves.read().highest_leaf().unwrap().0);
+	}
+
+	/// `hash(number)` comes from the index entry without reading the header, but a number whose
+	/// entry points at a header that is gone (left by a revert before the entry was cleaned up)
+	/// still answers `None`.
+	#[test]
+	fn hash_by_number_matches_the_header_and_ignores_dangling_entries() {
+		let backend = Backend::<Block>::new_test(10, 10);
+		let mut parent = Default::default();
+		for n in 0..=3 {
+			parent = insert_header(&backend, n, parent, None, Default::default());
+			let header = backend.blockchain().header(parent).unwrap().unwrap();
+			assert_eq!(backend.blockchain().hash(n).unwrap(), Some(header.hash()));
+		}
+		backend.revert(1, false).unwrap();
+		let mut dangling = Transaction::new();
+		utils::insert_number_to_key_mapping(&mut dangling, columns::KEY_LOOKUP, 3u64, parent)
+			.unwrap();
+		backend.storage.db.commit(dangling).unwrap();
+		assert_eq!(backend.blockchain().hash(3).unwrap(), None);
+		assert_eq!(backend.blockchain().hash(4).unwrap(), None);
+	}
+
+	/// A reverted block leaves no number-index entry behind, so reimporting the same
+	/// header on a fork does not make it canonical by number without being best.
+	#[test]
+	fn revert_forgets_the_number_index_of_reverted_blocks() {
+		let backend = Backend::<Block>::new_test(10, 10);
+		let mut parent = Default::default();
+		for n in 0..=3 {
+			parent = insert_header(&backend, n, parent, None, Default::default());
+		}
+		let block3 = parent;
+		let header3 = backend.blockchain().header(block3).unwrap().unwrap();
+		assert_eq!(backend.blockchain().hash(3).unwrap(), Some(block3));
+
+		backend.revert(1, false).unwrap();
+		assert_eq!(backend.blockchain().info().best_number, 2);
+		assert_eq!(backend.blockchain().hash(3).unwrap(), None);
+
+		let mut op = backend.begin_operation().unwrap();
+		op.set_block_data(header3, Some(vec![]), None, None, NewBlockState::Normal)
+			.unwrap();
+		backend.commit_operation(op).unwrap();
+		assert_eq!(backend.blockchain().header(block3).unwrap().map(|h| h.hash()), Some(block3));
+		assert_eq!(backend.blockchain().info().best_number, 2);
+		assert_eq!(backend.blockchain().hash(3).unwrap(), None);
 	}
 
 	#[test]

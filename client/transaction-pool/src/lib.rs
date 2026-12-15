@@ -27,6 +27,7 @@ mod builder;
 mod common;
 mod fork_aware_txpool;
 mod graph;
+mod interceptor;
 mod single_state_txpool;
 mod transaction_pool_wrapper;
 
@@ -38,12 +39,16 @@ pub use builder::{
 	Builder, TransactionPoolHandle, TransactionPoolOptions, TransactionPoolType,
 	DEFAULT_READY_POOL_KBYTES, DEFAULT_READY_POOL_LIMIT,
 };
-pub use common::notification_future;
+pub use common::{
+	notification_future,
+	validation_budget::{ValidationBudget, ValidationTurn},
+};
 pub use fork_aware_txpool::{ForkAwareTxPool, ForkAwareTxPoolTask};
 pub use graph::{
 	base_pool::{Limit as PoolLimit, TimedTransactionSource},
 	ChainApi, Options, Pool, ValidateTransactionPriority,
 };
+pub use interceptor::{Interception, SubmissionInterceptor};
 use single_state_txpool::prune_known_txs_for_block;
 pub use single_state_txpool::{BasicPool, RevalidationType};
 pub use transaction_pool_wrapper::TransactionPoolWrapper;

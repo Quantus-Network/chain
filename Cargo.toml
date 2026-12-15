@@ -58,6 +58,9 @@ members = [
 	"pallets/vesting",
 	"pallets/wormhole",
 	"pallets/zk-tree",
+	"patches/quickcheck-ext",
+	"patches/sp-maybe-compressed-blob",
+	"patches/yamux",
 	"primitives/api-proc-macro",
 	"primitives/consensus/qpow",
 	"primitives/dilithium-crypto",
@@ -263,13 +266,13 @@ qp-poseidon-core = { version = "3.1.0", default-features = false }
 qp-rusty-crystals-dilithium = { git = "https://github.com/Quantus-Network/qp-rusty-crystals", rev = "89811565c92fbd8cf5e1e2f3ca8c8563cacc8013", default-features = false, features = ["ml-dsa-65", "ml-dsa-87"] }
 qp-rusty-crystals-hdwallet = { git = "https://github.com/Quantus-Network/qp-rusty-crystals", rev = "89811565c92fbd8cf5e1e2f3ca8c8563cacc8013", features = ["ml-dsa-65", "slh-dsa"] }
 qp-rusty-crystals-sphincs = { git = "https://github.com/Quantus-Network/qp-rusty-crystals", rev = "89811565c92fbd8cf5e1e2f3ca8c8563cacc8013", default-features = false }
-qp-wormhole-aggregator = { version = "=4.3.0", default-features = false }
-qp-wormhole-circuit = { version = "=4.3.0", default-features = false }
-qp-wormhole-circuit-builder = { version = "=4.3.0", default-features = false }
-qp-wormhole-inputs = { version = "=4.3.0", default-features = false }
-qp-wormhole-prover = { version = "=4.3.0", default-features = false }
-qp-wormhole-verifier = { version = "=4.3.0", default-features = false }
-qp-zk-circuits-common = { version = "=4.3.0", default-features = false }
+qp-wormhole-aggregator = { version = "=4.4.0", default-features = false }
+qp-wormhole-circuit = { version = "=4.4.0", default-features = false }
+qp-wormhole-circuit-builder = { version = "=4.4.0", default-features = false }
+qp-wormhole-inputs = { version = "=4.4.0", default-features = false }
+qp-wormhole-prover = { version = "=4.4.0", default-features = false }
+qp-wormhole-verifier = { version = "=4.4.0", default-features = false }
+qp-zk-circuits-common = { version = "=4.4.0", default-features = false }
 
 # polkadot-sdk dependencies
 frame-benchmarking = { path = "./frame/benchmarking", default-features = false }
@@ -390,8 +393,10 @@ sc-service = { path = "client/service" }
 sc-telemetry = { path = "client/telemetry" }
 sc-transaction-pool = { path = "client/transaction-pool" }
 sp-api-proc-macro = { path = "./primitives/api-proc-macro" }
+sp-maybe-compressed-blob = { path = "./patches/sp-maybe-compressed-blob" }
 sp-state-machine = { path = "./primitives/state-machine" }
 sp-wasm-interface = { path = "./client/wasm-interface" }
+yamux = { path = "./patches/yamux" }
 
 [profile.release]
 opt-level = 3
