@@ -158,9 +158,11 @@ fn load_batch_verifier_from_bytes(
 mod bench_fixtures;
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
+pub mod fast_verifier;
 pub mod migrations;
 #[cfg(test)]
 mod mock;
+pub mod poseidon1_x4;
 #[cfg(test)]
 mod tests;
 pub mod weights;
