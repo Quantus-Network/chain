@@ -9,7 +9,7 @@ pub struct Metrics {
 	pub declined: IntCounter,
 	pub evicted_settled: IntCounter,
 	pub evicted_expired: IntCounter,
-	pub evicted_noncanonical: IntCounter,
+	pub evicted_rejected: IntCounter,
 	pub batches_proved: IntCounter,
 	pub batches_submitted: IntCounter,
 	pub prove_failures: IntCounter,
@@ -56,9 +56,9 @@ impl Metrics {
 				"quantus_public_batch_evicted_expired_total",
 				"Pooled proofs evicted by the expiry policy",
 			)?,
-			evicted_noncanonical: counter(
-				"quantus_public_batch_evicted_noncanonical_total",
-				"Pooled proofs dropped because their block left the canonical chain",
+			evicted_rejected: counter(
+				"quantus_public_batch_evicted_rejected_total",
+				"Pooled proofs dropped because the runtime no longer accepts their block",
 			)?,
 			batches_proved: counter(
 				"quantus_public_batch_proved_total",

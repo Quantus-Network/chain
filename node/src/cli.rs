@@ -59,8 +59,9 @@ pub struct Cli {
 	/// Opt in to public-batch aggregation of wormhole exits.
 	///
 	/// Private-batch proofs offered to this node's transaction pool (gossip and
-	/// RPC) are verified, pooled, and folded into public-batch proofs that this
-	/// node submits instead; the on-chain aggregator rebate is paid to
+	/// unwatched RPC submissions) are verified, pooled, and folded into
+	/// public-batch proofs that this node submits instead; the on-chain
+	/// aggregator rebate is paid to
 	/// `--public-batch-aggregator-address`. Building the public-batch circuit
 	/// takes tens of seconds and several GB of memory at startup, and each
 	/// batch is tens of seconds of proving. Requires

@@ -154,8 +154,9 @@ It hooks the transaction pool's submission path: every bare
 same checks a block author would apply — the runtime's `validate_transaction`,
 a `UsedNullifiers` lookup for each nullifier, and a full plonky2 verification
 in `ProofPool::push`. Proofs that pass are *claimed*: they never enter the
-transaction pool, so this node neither propagates nor authors them. Proofs
-that fail any check fall through to the normal pool untouched.
+transaction pool, so this node neither propagates nor authors them, and a
+claimed proof stays claimed however often it is resubmitted. Proofs that fail
+any check fall through to the normal pool untouched.
 
 Claimed proofs are bucketed by `(block_hash, asset_id, volume_fee_bps)`, which
 is what a public batch requires of its inner proofs. A bucket is proved when it
@@ -167,18 +168,19 @@ address bound into the proof.
 Buckets are kept in sync with the chain: nullifiers settled on each new best
 block (from `ProofVerified` events) evict their proofs, proofs older than
 `--public-batch-proof-expiry` (default: the block-hash acceptance window) are
-dropped, and buckets anchored to a block that is no longer canonical are
-discarded. Before submitting, the aggregator re-checks each segment's
-nullifiers and skips the submission if nothing is left to settle.
+dropped, and buckets anchored to a block the runtime no longer accepts (it
+left the canonical chain or the block-hash window) are discarded and never
+proved. Before submitting, the aggregator re-checks each segment's nullifiers
+and skips the submission if nothing is left to settle.
 
 Watched submissions (`author_submitAndWatchExtrinsic`, which is what subxt and
-`quantus-cli` use) are claimed too. The status stream then follows the proof's
-nullifiers rather than the submitted extrinsic: `Ready` when claimed, then
-`InBlock` / `Finalized` for the extrinsic that settled them (normally the
-aggregator's public batch; its hash is not the submitted hash), or `Dropped` if
-the proof is evicted unsettled. Other nodes still relay and include private
-batches they hear about directly, so the aggregator only captures the traffic
-that reaches it before inclusion.
+`quantus-cli` use) are not intercepted: those clients look up the extrinsic
+they submitted in the block the status stream reports, and a claimed proof
+settles inside the aggregator's public batch instead. To have a proof
+aggregated, submit it with `author_submitExtrinsic` and confirm settlement by
+its nullifiers appearing in `UsedNullifiers`. Other nodes still relay and
+include private batches they hear about directly, so the aggregator only
+captures the traffic that reaches it before inclusion.
 
 Prometheus metrics are exported under `quantus_public_batch_*`.
 

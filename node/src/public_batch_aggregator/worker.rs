@@ -1,28 +1,27 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use codec::Decode;
 use frame_support::storage::storage_prefix;
 use futures::{FutureExt, StreamExt};
 use jsonrpsee::tokio;
-use plonky2::plonk::proof::ProofWithPublicInputs;
 use qp_wormhole_aggregator::{
 	pool::{BatchKey, BucketStats},
 	public_batch::prover::lib::{PublicBatchInputs, PublicBatchProver},
 };
 use qp_wormhole_inputs::BytesDigest;
-use qp_zk_circuits_common::circuit::{C, D, F};
 use quantus_runtime::{opaque::Block, Runtime, RuntimeCall, RuntimeEvent, UncheckedExtrinsic};
 use sc_client_api::{BlockchainEvents, StorageProvider};
 use sc_service::{SpawnTaskHandle, TaskManager};
-use sc_transaction_pool_api::{TransactionPool, TransactionSource, TxIndex};
+use sc_transaction_pool_api::{TransactionPool, TransactionSource};
 use sp_blockchain::HeaderBackend;
 use sp_core::{storage::StorageKey, H256};
-use sp_runtime::{traits::Header as _, OpaqueExtrinsic};
+use sp_runtime::OpaqueExtrinsic;
 
-use super::{interceptor::parse_private_batch_inputs, Aggregator, AggregatorConfig, LOG_TARGET};
+use super::{
+	interceptor::parse_private_batch_inputs, Aggregator, AggregatorConfig, Proof, LOG_TARGET,
+};
 use crate::service::FullClient;
 
-type Proof = ProofWithPublicInputs<F, C, D>;
 type TxPool = sc_transaction_pool::TransactionPoolHandle<Block, FullClient>;
 
 /// Spawn the aggregator's background work: the one-off prover build and the
@@ -61,7 +60,6 @@ async fn run(
 	);
 	let mut build = tokio::task::spawn_blocking(build_prover).fuse();
 	let mut imports = client.import_notification_stream().fuse();
-	let mut finality = client.finality_notification_stream().fuse();
 	let mut ticker = tokio::time::interval(block_time);
 
 	loop {
@@ -91,13 +89,6 @@ async fn run(
 					on_new_best(&aggregator, &client, notification.hash);
 				}
 			},
-			notification = finality.next() => {
-				let Some(notification) = notification else {
-					log::warn!(target: LOG_TARGET, "finality notification stream ended");
-					return;
-				};
-				on_finalized(&aggregator, &client, *notification.header.number());
-			},
 			_ = ticker.tick().fuse() => {},
 		}
 		maybe_prove(&aggregator, &client, &tx_pool, &spawn_handle);
@@ -117,67 +108,50 @@ fn build_prover() -> Result<PublicBatchProver, String> {
 	.map_err(|e| format!("{e:#}"))
 }
 
-/// Settle-driven, expiry and canonicality eviction for one new best block,
-/// mirrored onto the watchers of the evicted proofs.
-fn on_new_best(aggregator: &Aggregator, client: &FullClient, hash: H256) {
-	let settled = settled_nullifiers(client, hash);
-	let mut pool = aggregator.pool.lock();
-	let mut watchers = aggregator.watchers.lock();
-	watchers.prune_closed();
+/// Evict what the new best block `best` made unsettleable: proofs it settled,
+/// proofs past their expiry, and buckets whose block the runtime no longer
+/// accepts.
+fn on_new_best(aggregator: &Aggregator, client: &FullClient, best: H256) {
+	let settled = settled_nullifiers(client, best);
+	let mut custody = aggregator.custody.lock();
 
-	let evicted_settled = if settled.is_empty() {
-		0
-	} else {
-		if let Ok(Some(number)) = client.number(hash) {
-			watchers.on_settled(hash, number, &settled);
-		}
-		pool.evict_settled(&settled.keys().copied().collect())
-	};
-	let evicted_expired = pool.evict_older_than(aggregator.config.proof_expiry);
-	watchers.drop_expired(aggregator.config.proof_expiry);
+	let evicted_settled =
+		custody.evict(|claim| claim.nullifiers.iter().any(|n| settled.contains(n)));
+	let evicted_expired =
+		custody.evict(|claim| claim.claimed_at.elapsed() > aggregator.config.proof_expiry);
+	let rejected_buckets: HashSet<BatchKey> = custody
+		.pool()
+		.bucket_stats()
+		.into_iter()
+		.map(|stats| stats.key)
+		.filter(|key| !anchor_accepted(client, best, key))
+		.collect();
+	let evicted_rejected = custody.evict(|claim| rejected_buckets.contains(&claim.bucket));
 
-	let mut evicted_noncanonical = 0;
-	for stats in pool.bucket_stats() {
-		if !bucket_block_is_canonical(client, &stats.key) {
-			evicted_noncanonical += pool.remove_bucket(&stats.key).len();
-			watchers.drop_bucket(&stats.key);
-		}
-	}
-
-	if evicted_settled + evicted_expired + evicted_noncanonical > 0 {
+	if evicted_settled + evicted_expired + evicted_rejected > 0 {
 		log::debug!(
 			target: LOG_TARGET,
-			"evicted {evicted_settled} settled, {evicted_expired} expired, {evicted_noncanonical} non-canonical proofs; {} pooled",
-			pool.len()
+			"evicted {evicted_settled} settled, {evicted_expired} expired, {evicted_rejected} rejected-block proofs; {} pooled",
+			custody.pool().len()
 		);
 	}
 	if let Some(m) = &aggregator.metrics {
 		m.evicted_settled.inc_by(evicted_settled as u64);
 		m.evicted_expired.inc_by(evicted_expired as u64);
-		m.evicted_noncanonical.inc_by(evicted_noncanonical as u64);
+		m.evicted_rejected.inc_by(evicted_rejected as u64);
 	}
-	aggregator.update_pool_gauges(&pool);
+	aggregator.update_pool_gauges(custody.pool());
 }
 
-/// Finalized settlements become `Finalized`; settlements on a block that lost
-/// to finality become `Retracted`.
-fn on_finalized(aggregator: &Aggregator, client: &FullClient, finalized_number: u32) {
-	aggregator.watchers.lock().on_finalized(
-		finalized_number,
-		|number, hash| matches!(client.hash(number), Ok(Some(h)) if h == hash),
-	);
-}
-
-/// Nullifiers settled by `ProofVerified` events in block `hash`, with the
-/// index of the extrinsic that settled each.
-fn settled_nullifiers(client: &FullClient, hash: H256) -> HashMap<BytesDigest, TxIndex> {
+/// Nullifiers settled by `ProofVerified` events in block `hash`.
+fn settled_nullifiers(client: &FullClient, hash: H256) -> HashSet<BytesDigest> {
 	let key = StorageKey(storage_prefix(b"System", b"Events").to_vec());
 	let raw = match client.storage(hash, &key) {
 		Ok(Some(data)) => data.0,
-		Ok(None) => return HashMap::new(),
+		Ok(None) => return HashSet::new(),
 		Err(e) => {
 			log::warn!(target: LOG_TARGET, "failed to read events of {hash:?}: {e}");
-			return HashMap::new();
+			return HashSet::new();
 		},
 	};
 	let records = match Vec::<frame_system::EventRecord<RuntimeEvent, H256>>::decode(&mut &raw[..])
@@ -185,7 +159,7 @@ fn settled_nullifiers(client: &FullClient, hash: H256) -> HashMap<BytesDigest, T
 		Ok(records) => records,
 		Err(e) => {
 			log::warn!(target: LOG_TARGET, "failed to decode events of {hash:?}: {e}");
-			return HashMap::new();
+			return HashSet::new();
 		},
 	};
 	records
@@ -193,27 +167,29 @@ fn settled_nullifiers(client: &FullClient, hash: H256) -> HashMap<BytesDigest, T
 		.filter_map(|record| match record.event {
 			RuntimeEvent::Wormhole(pallet_wormhole::Event::ProofVerified {
 				nullifiers, ..
-			}) => {
-				let tx_index = match record.phase {
-					frame_system::Phase::ApplyExtrinsic(i) => i as TxIndex,
-					_ => 0,
-				};
-				Some(nullifiers.into_iter().map(move |n| (BytesDigest::new_unchecked(n), tx_index)))
-			},
+			}) => Some(nullifiers),
 			_ => None,
 		})
 		.flatten()
+		.map(BytesDigest::new_unchecked)
 		.collect()
 }
 
-/// Whether the bucket's proving block is still on the canonical chain.
-fn bucket_block_is_canonical(client: &FullClient, key: &BatchKey) -> bool {
-	let block_hash = H256::from(*key.block_hash);
-	match client.number(block_hash) {
-		Ok(Some(number)) => matches!(client.hash(number), Ok(Some(h)) if h == block_hash),
-		// Unknown to this node: leave it alone rather than drop custody.
-		_ => true,
-	}
+/// Whether the runtime, validating on top of `best`, accepts proofs anchored
+/// to the bucket's block: the block is `best` itself, or `best`'s
+/// `frame_system::BlockHash` still records it. That stops holding once the
+/// block leaves the canonical chain or the `BlockHashCount` window, although
+/// its header may stay in the node's database.
+fn anchor_accepted(client: &FullClient, best: H256, key: &BatchKey) -> bool {
+	let anchor = H256::from(*key.block_hash);
+	let recorded_at_best = || -> sp_blockchain::Result<bool> {
+		let Some(number) = client.number(anchor)? else { return Ok(false) };
+		let storage_key = frame_system::BlockHash::<Runtime>::hashed_key_for(number);
+		let recorded = client.storage(best, &StorageKey(storage_key))?;
+		Ok(recorded.is_some_and(|hash| hash.0 == anchor.as_bytes()))
+	};
+	// A failed lookup says nothing about the block, so it must not cost custody.
+	anchor == best || recorded_at_best().unwrap_or(true)
 }
 
 /// Whether `nullifier` is settled in state at `at`.
@@ -254,13 +230,17 @@ fn maybe_prove(
 	}
 
 	let snapshot = {
-		let mut pool = aggregator.pool.lock();
-		let candidate = pool
+		let best = client.info().best_hash;
+		let mut custody = aggregator.custody.lock();
+		let candidate = custody
+			.pool()
 			.bucket_stats()
 			.into_iter()
-			.filter(|stats| eligible(stats, &aggregator.config))
+			.filter(|stats| {
+				eligible(stats, &aggregator.config) && anchor_accepted(client, best, &stats.key)
+			})
 			.max_by_key(|stats| (stats.is_full(), stats.total_volume, stats.oldest_age));
-		candidate.and_then(|stats| pool.snapshot_batch(&stats.key).map(|proofs| (stats, proofs)))
+		candidate.and_then(|stats| custody.snapshot_batch(&stats.key).map(|proofs| (stats, proofs)))
 	};
 	let Some((stats, proofs)) = snapshot else {
 		aggregator.end_proving();

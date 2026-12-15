@@ -2,21 +2,18 @@ use std::sync::Arc;
 
 use codec::{Decode, Encode};
 use jsonrpsee::tokio;
-use plonky2::{field::types::PrimeField64, plonk::proof::ProofWithPublicInputs};
-use qp_wormhole_aggregator::pool::BatchKey;
+use plonky2::field::types::PrimeField64;
 use qp_wormhole_inputs::{BytesDigest, PrivateBatchPublicInputs};
-use qp_zk_circuits_common::circuit::{C, D, F};
 use quantus_runtime::{opaque::Block, RuntimeCall, UncheckedExtrinsic};
-use sc_transaction_pool::{Interception, SubmissionInterceptor, WatchedInterception};
+use sc_transaction_pool::{Interception, SubmissionInterceptor};
 use sc_transaction_pool_api::TransactionSource;
 use sp_api::ProvideRuntimeApi;
+use sp_core::H256;
 use sp_runtime::{generic::Preamble, traits::Block as BlockT};
 use sp_transaction_pool::runtime_api::TaggedTransactionQueue;
 
-use super::{worker::nullifier_used, Aggregator, LOG_TARGET};
+use super::{worker::nullifier_used, Aggregator, Proof, LOG_TARGET};
 use crate::service::FullClient;
-
-type Proof = ProofWithPublicInputs<F, C, D>;
 
 /// Claims private-batch submissions for the aggregator pool (see the module
 /// docs for the admission pipeline).
@@ -30,12 +27,12 @@ impl PrivateBatchInterceptor {
 		Self { client, aggregator }
 	}
 
-	fn decline(&self, reason: &str) -> Option<Claimed> {
+	fn decline(&self, reason: &str) -> Interception {
 		log::debug!(target: LOG_TARGET, "private batch not claimed: {reason}");
 		if let Some(m) = &self.aggregator.metrics {
 			m.declined.inc();
 		}
-		None
+		Interception::Pass
 	}
 
 	/// Whether any of `nullifiers` is already settled in state at `at`.
@@ -74,25 +71,22 @@ pub(super) fn parse_private_batch_inputs(
 		.map_err(|e| format!("public inputs do not parse: {e}"))
 }
 
-/// A private batch admitted to the pool.
-struct Claimed {
-	nullifiers: Vec<BytesDigest>,
-	bucket: BatchKey,
-}
-
-impl PrivateBatchInterceptor {
-	/// Run the admission pipeline; `None` means the pool should see `xt`.
-	async fn admit(
+#[async_trait::async_trait]
+impl SubmissionInterceptor<Block> for PrivateBatchInterceptor {
+	async fn intercept(
 		&self,
 		at: <Block as BlockT>::Hash,
 		source: TransactionSource,
 		xt: &<Block as BlockT>::Extrinsic,
-	) -> Option<Claimed> {
+	) -> Interception {
 		// Block re-validation is not a submission.
 		if source == TransactionSource::InBlock {
-			return None;
+			return Interception::Pass;
 		}
-		let proof_bytes = private_batch_proof_bytes(xt)?;
+		let Some(proof_bytes) = private_batch_proof_bytes(xt) else {
+			return Interception::Pass;
+		};
+		let proof_hash = H256::from(sp_core::blake2_256(&proof_bytes));
 
 		// 1. The runtime's own pool-admission checks.
 		match self.client.runtime_api().validate_transaction(at, source, xt.clone(), at) {
@@ -119,15 +113,16 @@ impl PrivateBatchInterceptor {
 		// 3. Verify and pool. Recursive verification is ~10-20ms, so keep it
 		// off the async executor.
 		let aggregator = self.aggregator.clone();
-		let pushed = tokio::task::spawn_blocking(move || {
-			let mut pool = aggregator.pool.lock();
-			let result = pool.push(proof);
-			aggregator.update_pool_gauges(&pool);
+		let nullifiers = inputs.nullifiers.clone();
+		let claimed = tokio::task::spawn_blocking(move || {
+			let mut custody = aggregator.custody.lock();
+			let result = custody.claim(proof_hash, proof, nullifiers);
+			aggregator.update_pool_gauges(custody.pool());
 			result
 		})
 		.await;
-		match pushed {
-			Ok(Ok(bucket)) => {
+		match claimed {
+			Ok(Ok(())) => {
 				log::debug!(
 					target: LOG_TARGET,
 					"claimed private batch for block #{} ({} nullifiers)",
@@ -137,39 +132,10 @@ impl PrivateBatchInterceptor {
 				if let Some(m) = &self.aggregator.metrics {
 					m.claimed.inc();
 				}
-				Some(Claimed { nullifiers: inputs.nullifiers, bucket })
+				Interception::Claimed
 			},
 			Ok(Err(e)) => self.decline(&format!("proof pool refused it: {e}")),
 			Err(e) => self.decline(&format!("pool task failed: {e}")),
-		}
-	}
-}
-
-#[async_trait::async_trait]
-impl SubmissionInterceptor<Block> for PrivateBatchInterceptor {
-	async fn intercept(
-		&self,
-		at: <Block as BlockT>::Hash,
-		source: TransactionSource,
-		xt: &<Block as BlockT>::Extrinsic,
-	) -> Interception {
-		match self.admit(at, source, xt).await {
-			Some(_) => Interception::Claimed,
-			None => Interception::Pass,
-		}
-	}
-
-	async fn intercept_watched(
-		&self,
-		at: <Block as BlockT>::Hash,
-		source: TransactionSource,
-		xt: &<Block as BlockT>::Extrinsic,
-	) -> WatchedInterception<Block> {
-		match self.admit(at, source, xt).await {
-			Some(Claimed { nullifiers, bucket }) => WatchedInterception::Claimed(
-				self.aggregator.watchers.lock().watch(nullifiers, bucket),
-			),
-			None => WatchedInterception::Pass,
 		}
 	}
 }

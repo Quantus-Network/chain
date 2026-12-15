@@ -23,20 +23,22 @@
 //!
 //! Anything that fails falls through to the normal transaction pool, so an
 //! honest proof the aggregator cannot batch still settles as a private batch.
+//! A proof that is already in custody stays claimed however often it is
+//! resubmitted (see [`custody`]).
+//!
+//! Watched submissions (`author_submitAndWatchExtrinsic`, which is what subxt
+//! and quantus-cli use) are never claimed. Their submitter looks for the
+//! submitted extrinsic in the block the status stream reports, and a claimed
+//! proof settles inside a different extrinsic, the public batch.
 //!
 //! # Custody and eviction
 //!
 //! A claimed proof may exist nowhere else in the network, so proving never
 //! removes it from the pool ([`ProofPool::snapshot_batch`] clones). Proofs
 //! leave the pool when their nullifiers settle on-chain (`ProofVerified`
-//! events on every new best block), when their block falls off the canonical
-//! chain, or when they outlive [`AggregatorConfig::proof_expiry`].
-//!
-//! Submitters that watch their extrinsic (`author_submitAndWatchExtrinsic`,
-//! which is what subxt and quantus-cli use) get a status stream that follows
-//! the proof's nullifiers rather than the extrinsic itself: `Ready` on claim,
-//! `InBlock` / `Finalized` for the extrinsic that settled them, `Dropped` if
-//! the proof is evicted unsettled (see [`watchers`]).
+//! events on every new best block), when the runtime stops accepting their
+//! block (it left the canonical chain or the `BlockHashCount` window), or when
+//! they outlive [`AggregatorConfig::proof_expiry`].
 //!
 //! # Policy
 //!
@@ -45,9 +47,9 @@
 //! `max_wait`. A bucket whose batch was already snapshot for proving is left
 //! alone for `reprove_after`, giving the submitted batch time to settle.
 
+mod custody;
 mod interceptor;
 mod metrics;
-mod watchers;
 mod worker;
 
 pub use interceptor::PrivateBatchInterceptor;
@@ -62,19 +64,21 @@ use std::{
 };
 
 use parking_lot::{Mutex, RwLock};
-use plonky2::plonk::circuit_data::CommonCircuitData;
+use plonky2::plonk::{circuit_data::CommonCircuitData, proof::ProofWithPublicInputs};
 use qp_wormhole_aggregator::{
 	common::utils::load_verifier_data_from_bytes,
 	pool::{PoolLimits, ProofPool},
 	public_batch::prover::lib::PublicBatchProver,
 };
 use qp_wormhole_inputs::BytesDigest;
-use qp_zk_circuits_common::circuit::{D, F};
+use qp_zk_circuits_common::circuit::{C, D, F};
 use sp_core::crypto::AccountId32;
 
-use self::{metrics::Metrics, watchers::Watchers};
+use self::{custody::Custody, metrics::Metrics};
 
 pub const LOG_TARGET: &str = "public-batch";
+
+type Proof = ProofWithPublicInputs<F, C, D>;
 
 /// Operator configuration for the aggregator.
 #[derive(Debug, Clone)]
@@ -97,9 +101,7 @@ pub struct AggregatorConfig {
 pub struct Aggregator {
 	config: AggregatorConfig,
 	aggregator_digest: BytesDigest,
-	pool: Mutex<ProofPool>,
-	/// Status streams of watched submissions that were claimed into `pool`.
-	watchers: Mutex<Watchers>,
+	custody: Mutex<Custody>,
 	/// Set once the background circuit build finishes.
 	prover: RwLock<Option<Arc<PublicBatchProver>>>,
 	proving: AtomicBool,
@@ -149,8 +151,7 @@ impl Aggregator {
 		Ok(Arc::new(Self {
 			config,
 			aggregator_digest,
-			pool: Mutex::new(pool),
-			watchers: Mutex::new(Watchers::default()),
+			custody: Mutex::new(Custody::new(pool)),
 			prover: RwLock::new(None),
 			proving: AtomicBool::new(false),
 			private_batch_common,
