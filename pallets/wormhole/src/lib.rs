@@ -207,6 +207,23 @@ pub fn get_public_batch_verifier() -> Result<&'static WormholeVerifier, &'static
 	PUBLIC_BATCH_VERIFIER.as_ref().ok_or("Public-batch verifier not available")
 }
 
+/// Serialized private-batch circuit artifacts embedded at build time, for node-side
+/// components (the public-batch aggregator) that must prove against exactly the
+/// circuit shape this runtime verifies.
+#[cfg(feature = "std")]
+pub mod embedded_artifacts {
+	/// `CommonCircuitData` of the private-batch circuit.
+	pub const PRIVATE_BATCH_COMMON: &[u8] =
+		include_bytes!(concat!(env!("OUT_DIR"), "/private_batch_common.bin"));
+	/// `VerifierOnlyCircuitData` of the private-batch circuit.
+	pub const PRIVATE_BATCH_VERIFIER: &[u8] =
+		include_bytes!(concat!(env!("OUT_DIR"), "/private_batch_verifier.bin"));
+	/// All-dummy private-batch proof (`block_hash == 0`, zero payouts) used to pad
+	/// partial public batches. Only generated for `std` builds (see `build.rs`).
+	pub const DUMMY_PRIVATE_BATCH_PROOF: &[u8] =
+		include_bytes!(concat!(env!("OUT_DIR"), "/dummy_private_batch_proof.bin"));
+}
+
 /// Scale factor for quantizing amounts from 12 to 2 decimal places (10^10).
 /// Amounts in the circuit are stored as u32 with 2 decimal places of precision.
 /// On-chain amounts use 12 decimal places, so we multiply by this factor when
@@ -356,7 +373,7 @@ pub mod pallet {
 
 	#[pallet::storage]
 	#[pallet::getter(fn used_nullifiers)]
-	pub(super) type UsedNullifiers<T: Config> =
+	pub type UsedNullifiers<T: Config> =
 		StorageMap<_, Blake2_128Concat, [u8; 32], bool, ValueQuery>;
 
 	/// `blake2_256` of the proof bytes that `ValidateUnsigned::pre_dispatch` fully
@@ -864,6 +881,9 @@ pub mod pallet {
 
 			// Get the minting account for recording transfer proofs
 			let mint_account = T::MintingAccount::get();
+			// Every credit in this settlement (exits, aggregator rebate, miner fee)
+			// queues its leaves here; one tree append at the end.
+			let mut batch = TransferBatch::<T>::new();
 
 			let mut nullifier_list = Vec::<[u8; 32]>::new();
 			let mut denied_segments = Vec::<u32>::new();
@@ -942,7 +962,12 @@ pub mod pallet {
 			for (seg_idx, exit_account, exit_balance) in &processed_accounts {
 				// Skip failed credits (e.g. below ED); nullifier already marked, value
 				// excluded from fee settlement / event.
-				match Self::credit_and_record(exit_account, *exit_balance, &mint_account) {
+				match Self::credit_and_record(
+					exit_account,
+					*exit_balance,
+					&mint_account,
+					&mut batch,
+				) {
 					Ok(leaves) => {
 						// The declared weight prices one leaf per exit. A split exit's
 						// extra leaves are counted here so `settled` is truthful, but the
@@ -1029,6 +1054,7 @@ pub mod pallet {
 						&aggregator_account,
 						rebate_quanta,
 						&mint_account,
+						&mut batch,
 					) {
 						extra_leaf_inserts = extra_leaf_inserts.saturating_add(leaves);
 						burn_quanta = burn_quanta.saturating_sub(rebate_quanta);
@@ -1047,8 +1073,12 @@ pub mod pallet {
 				>(digest.logs.iter())
 				{
 					Some(author) => {
-						let credited =
-							Self::try_credit_fee_quanta(&author, miner_quanta, &mint_account);
+						let credited = Self::try_credit_fee_quanta(
+							&author,
+							miner_quanta,
+							&mint_account,
+							&mut batch,
+						);
 						if let Some((amount, leaves)) = credited {
 							extra_leaf_inserts = extra_leaf_inserts.saturating_add(leaves);
 							Self::deposit_event(Event::MinerVolumeFeePaid {
@@ -1080,6 +1110,8 @@ pub mod pallet {
 					current.saturating_sub(burn_amount),
 				);
 			}
+
+			batch.flush();
 
 			// Declaration is worst-case; report actual work so unused block quota
 			// is reclaimed. `Pays::No` — this is not a user fee refund. Nullifier
@@ -1502,9 +1534,10 @@ pub mod pallet {
 			to: &<T as frame_system::Config>::AccountId,
 			quanta: u128,
 			mint_account: &<T as frame_system::Config>::AccountId,
+			batch: &mut TransferBatch<T>,
 		) -> Option<(BalanceOf<T>, u64)> {
 			let amount: BalanceOf<T> = quanta.saturating_mul(crate::SCALE_DOWN_FACTOR).into();
-			match Self::credit_and_record(to, amount, mint_account) {
+			match Self::credit_and_record(to, amount, mint_account, batch) {
 				Ok(leaves) => Some((amount, u64::from(leaves))),
 				Err(e) => {
 					log::warn!(
@@ -1518,8 +1551,9 @@ pub mod pallet {
 			}
 		}
 
-		/// Credit `amount` to `to` via event-free `increase_balance` and insert a
-		/// zk-tree leaf so the credit is exitable.
+		/// Credit `amount` to `to` via event-free `increase_balance` and queue its
+		/// zk-tree leaves in `batch` so the credit is exitable once the batch is
+		/// flushed.
 		///
 		/// Must stay paired: wormhole-derived accounts have no signing key, so a
 		/// balance without a leaf is permanently frozen. Must stay
@@ -1541,6 +1575,7 @@ pub mod pallet {
 			to: &<T as frame_system::Config>::AccountId,
 			amount: BalanceOf<T>,
 			mint_account: &<T as frame_system::Config>::AccountId,
+			batch: &mut TransferBatch<T>,
 		) -> Result<u32, DispatchError> {
 			let amount_u128: u128 = amount.into();
 			ensure!(
@@ -1554,7 +1589,7 @@ pub mod pallet {
 			)?;
 			let from_account: <T as Config>::WormholeAccountId = mint_account.clone().into();
 			let to_account: <T as Config>::WormholeAccountId = to.clone().into();
-			Ok(Self::record_transfer(T::AssetId::default(), &from_account, &to_account, amount))
+			Ok(batch.record(T::AssetId::default(), &from_account, &to_account, amount))
 		}
 
 		/// Record a transfer in the ZK tree and emit events. Returns the number of
@@ -1586,6 +1621,52 @@ pub mod pallet {
 			to: &<T as Config>::WormholeAccountId,
 			amount: BalanceOf<T>,
 		) -> u32 {
+			let mut batch = TransferBatch::<T>::new();
+			let leaves = batch.record(asset_id, from, to, amount);
+			batch.flush();
+			leaves
+		}
+	}
+
+	/// Transfers whose ZK-tree leaves are appended in one
+	/// [`ZkTreeRecorder::record_transfers`] call.
+	///
+	/// [`Self::record`] bumps the recipient's `TransferCount` immediately, so
+	/// later records in the same batch see it; the leaf inserts and the
+	/// `*Transferred` events wait for [`Self::flush`], which assigns the
+	/// consecutive leaf indices. A settlement with hundreds of exits thus pays
+	/// the tree's per-call bookkeeping once instead of once per exit.
+	pub(crate) struct TransferBatch<T: Config> {
+		leaves: Vec<PendingLeaf<T>>,
+		events: Vec<PendingTransfer<T>>,
+	}
+
+	/// `(to, transfer_count, asset_id, amount)` as the ZK tree takes it.
+	type PendingLeaf<T> =
+		(<T as frame_system::Config>::AccountId, u64, <T as Config>::AssetId, BalanceOf<T>);
+
+	struct PendingTransfer<T: Config> {
+		asset_id: T::AssetId,
+		from: <T as Config>::WormholeAccountId,
+		to: <T as Config>::WormholeAccountId,
+		amount: BalanceOf<T>,
+		transfer_count: T::TransferCount,
+	}
+
+	impl<T: Config> TransferBatch<T> {
+		pub(crate) fn new() -> Self {
+			Self { leaves: Vec::new(), events: Vec::new() }
+		}
+
+		/// Split `amount` into capped chunks, advance `to`'s transfer count, and
+		/// queue one leaf and event per chunk. Returns how many leaves were queued.
+		pub(crate) fn record(
+			&mut self,
+			asset_id: T::AssetId,
+			from: &<T as Config>::WormholeAccountId,
+			to: &<T as Config>::WormholeAccountId,
+			amount: BalanceOf<T>,
+		) -> u32 {
 			// The ZK leaf commits to the recipient through a lossy encoding that reduces
 			// each 8-byte limb mod the Goldilocks prime, so a recipient and its
 			// non-canonical byte aliases encode identically. Key the transfer count and
@@ -1594,45 +1675,61 @@ pub mod pallet {
 			// its own count at 0 and could commit to the same leaf (and thus the same
 			// `H(secret, transfer_count)` nullifier) as a canonical deposit, leaving one
 			// of the two permanently unexitable.
-			let leaf_to = Self::canonical_leaf_recipient(to);
+			let leaf_to = Pallet::<T>::canonical_leaf_recipient(to);
 			let mut count = TransferCount::<T>::get(&leaf_to);
-
 			let mut leaves = 0u32;
 			for chunk in pallet_zk_tree::tree::credit_chunks(amount.into()) {
 				let chunk_amount: BalanceOf<T> = chunk.into();
-
-				let leaf_index = T::ZkTree::record_transfer(
+				self.leaves.push((
 					leaf_to.clone().into(),
 					count.into(),
 					asset_id.clone(),
 					chunk_amount,
-				);
-
-				if asset_id == T::AssetId::default() {
-					Self::deposit_event(Event::<T>::NativeTransferred {
-						from: from.clone().into(),
-						to: to.clone().into(),
-						amount: chunk_amount,
-						transfer_count: count,
-						leaf_index,
-					});
-				} else {
-					Self::deposit_event(Event::<T>::AssetTransferred {
-						from: from.clone().into(),
-						to: to.clone().into(),
-						asset_id: asset_id.clone(),
-						amount: AssetBalanceOf::<T>::from(chunk_amount),
-						transfer_count: count,
-						leaf_index,
-					});
-				}
-
+				));
+				self.events.push(PendingTransfer {
+					asset_id: asset_id.clone(),
+					from: from.clone(),
+					to: to.clone(),
+					amount: chunk_amount,
+					transfer_count: count,
+				});
 				count = count.saturating_add(T::TransferCount::one());
 				leaves = leaves.saturating_add(1);
 			}
-
 			TransferCount::<T>::insert(&leaf_to, count);
 			leaves
+		}
+
+		/// Append every queued leaf to the ZK tree and emit the transfer events,
+		/// each carrying the `leaf_index` clients pass to
+		/// `zkTree_getMerkleProof`.
+		pub(crate) fn flush(self) {
+			if self.leaves.is_empty() {
+				return;
+			}
+			let first = T::ZkTree::record_transfers(self.leaves);
+			for (offset, pending) in self.events.into_iter().enumerate() {
+				let leaf_index = first.saturating_add(offset as u64);
+				let PendingTransfer { asset_id, from, to, amount, transfer_count } = pending;
+				if asset_id == T::AssetId::default() {
+					Pallet::<T>::deposit_event(Event::<T>::NativeTransferred {
+						from: from.into(),
+						to: to.into(),
+						amount,
+						transfer_count,
+						leaf_index,
+					});
+				} else {
+					Pallet::<T>::deposit_event(Event::<T>::AssetTransferred {
+						from: from.into(),
+						to: to.into(),
+						asset_id,
+						amount: AssetBalanceOf::<T>::from(amount),
+						transfer_count,
+						leaf_index,
+					});
+				}
+			}
 		}
 	}
 
