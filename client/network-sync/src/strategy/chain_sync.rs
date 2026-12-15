@@ -31,7 +31,7 @@
 use crate::{
 	block_relay_protocol::{BlockDownloader, BlockResponseError},
 	block_request_handler::MAX_BLOCKS_IN_RESPONSE,
-	blocks::{BlockCollection, BlockData as DownloadedBlock},
+	blocks::BlockCollection,
 	schema::v1::{StateRequest, StateResponse},
 	service::network::NetworkServiceHandle,
 	strategy::{
@@ -100,14 +100,11 @@ fn import_failed_with<T: std::error::Error + 'static>(error: &sp_consensus::Erro
 /// connected.
 const MAX_FORK_TARGETS_PER_PEER: usize = 32;
 
-/// Maximum responses, over all peers, of forks that have not reached a block we have: those
-/// held in `ForkTarget::downloaded` plus the fork requests in flight.
+/// Maximum hashes in the routes of all fork targets together, 2 MiB of them.
 ///
-/// Their blocks are unverified and seen by neither `MAX_IMPORTING_BLOCKS` nor
-/// `MAX_DOWNLOAD_AHEAD`, while one fork alone may be as long as finality is behind. A
-/// response carries at most `MAX_BLOCKS_IN_RESPONSE` blocks and `MAX_RESPONSE_SIZE` bytes,
-/// so this bounds them to 2048 blocks and 256 MiB.
-const MAX_INCOMPLETE_FORK_RESPONSES: usize = 16;
+/// One route may be as long as finality is behind its target, and every peer may announce
+/// `MAX_FORK_TARGETS_PER_PEER` targets.
+const MAX_FORK_ROUTE_BLOCKS: usize = 1 << 16;
 
 /// Maximum blocks to download ahead of any gap.
 const MAX_DOWNLOAD_AHEAD: u32 = 2048;
@@ -282,8 +279,9 @@ pub(crate) struct PeerSync<B: BlockT> {
 	pub state: PeerSyncState<B>,
 	/// Blocks asked for by the peer's range request in flight.
 	pub blocks_requested: u32,
-	/// Blocks to ask this peer for per range request: at most half of a request of its that
-	/// timed out, growing back by one per fully answered request up to the configured maximum.
+	/// Blocks to ask this peer for at a time: at most half of a range request of its that
+	/// timed out, or as many as it sent when it cut the blocks of a fork short, growing back
+	/// by one per fully answered range request up to the configured maximum.
 	pub blocks_per_request: u32,
 	/// Blocks of this peer connected to nothing we have, so `common_number` is not to be
 	/// trusted: the peer is sent to ancestor search as soon as it is available.
@@ -308,31 +306,33 @@ impl<B: BlockT> PeerSync<B> {
 
 struct ForkTarget<B: BlockT> {
 	number: NumberFor<B>,
-	parent_hash: Option<B::Hash>,
 	peers: HashSet<PeerId>,
-	/// The responses holding the top of the fork, lowest block first, as far down as it has
-	/// been downloaded. The serving peer caps a response, so this may end above every block
-	/// we have, and it waits here for the blocks below it rather than fail import for its
-	/// unknown parent.
-	downloaded: Vec<Vec<DownloadedBlock<B>>>,
+	/// Hashes of the blocks leading up to the target, lowest first and the target last, as
+	/// far down as they are known.
+	///
+	/// While we do not have the first block, the headers below it are requested and their
+	/// hashes put in front. Once we have it, the blocks above it are requested lowest first,
+	/// each leaving the route as it is queued for import, so no block ever waits for its
+	/// parent.
+	route: Vec<B::Hash>,
 }
 
 impl<B: BlockT> ForkTarget<B> {
-	/// Hash and number of the highest block of the fork that is not downloaded yet: the
-	/// target `hash` itself, or the parent of the lowest block downloaded.
+	fn new(hash: B::Hash, number: NumberFor<B>, parent_hash: Option<B::Hash>) -> Self {
+		Self {
+			number,
+			peers: Default::default(),
+			route: parent_hash.into_iter().chain([hash]).collect(),
+		}
+	}
+
+	/// Hash and number of the block the route starts at.
 	///
 	/// The number is counted down from the target's, not read from a header nobody has
-	/// verified, so the fork never holds more blocks than lie between its target and finality.
-	fn missing(&self, hash: &B::Hash) -> (B::Hash, NumberFor<B>) {
-		let lowest_parent = self
-			.downloaded
-			.first()
-			.and_then(|response| response.first())
-			.and_then(|lowest| lowest.block.header.as_ref())
-			.map(|header| *header.parent_hash());
-		let downloaded: NumberFor<B> =
-			(self.downloaded.iter().map(Vec::len).sum::<usize>() as u32).into();
-		(lowest_parent.unwrap_or(*hash), self.number.saturating_sub(downloaded))
+	/// verified, so a route never has more blocks than lie between its target and finality.
+	fn base(&self) -> (B::Hash, NumberFor<B>) {
+		let above_base: NumberFor<B> = (self.route.len() as u32 - 1).into();
+		(self.route[0], self.number.saturating_sub(above_base))
 	}
 }
 
@@ -651,12 +651,7 @@ where
 					metrics.fork_targets.inc();
 				}
 
-				ForkTarget {
-					number,
-					peers: Default::default(),
-					parent_hash: None,
-					downloaded: Vec::new(),
-				}
+				ForkTarget::new(*hash, number, None)
 			})
 			.peers
 			.extend(peers);
@@ -777,12 +772,7 @@ where
 			if let Some(fork_target) = fork_target.filter(|_| from_the_future) {
 				for peer_id in fork_target.peers {
 					if self.peers.contains_key(&peer_id) {
-						self.add_fork_target(
-							peer_id,
-							hash,
-							fork_target.number,
-							fork_target.parent_hash,
-						);
+						self.add_fork_target(peer_id, hash, fork_target.number, None);
 					}
 				}
 			}
@@ -1465,51 +1455,68 @@ where
 							debug!(target: LOG_TARGET, "Empty block response from {peer_id}");
 							return Err(BadPeer(*peer_id, rep::NO_BLOCK));
 						}
+						let extends_route = request.fields == BlockAttributes::HEADER;
+						let requested = request.max;
 						validate_blocks::<B>(&blocks, peer_id, Some(request))?;
+						let is_known =
+							|hash: &B::Hash| is_known(&*self.client, &self.queue_blocks, hash);
+						let highest = blocks.last().map(|b| b.hash);
+						let target = self.fork_targets.get_mut(&fork_hash);
+						if extends_route {
+							// Two peers may be asked for the same headers, so a response only
+							// joins the route if it ends at the block the route starts at.
+							if let Some(target) =
+								target.filter(|target| target.route.first() == highest.as_ref())
+							{
+								// The route starts at the highest block we have.
+								let missing = blocks
+									.iter()
+									.rposition(|b| is_known(&b.hash))
+									.map_or(0, |have| have + 1);
+								if let Some(lowest) =
+									blocks.get(missing).and_then(|b| b.header.as_ref())
+								{
+									target.route.splice(
+										..1,
+										std::iter::once(*lowest.parent_hash())
+											.chain(blocks[missing..].iter().map(|b| b.hash)),
+									);
+									self.limit_fork_routes();
+								}
+							}
+							return Ok(());
+						}
 						let connects = blocks
 							.first()
 							.and_then(|b| b.header.as_ref())
-							.is_none_or(|header| self.is_known(header.parent_hash()));
-						let highest = blocks.last().map(|b| b.hash);
-						let mut fork: Vec<_> = blocks
-							.into_iter()
-							.map(|block| DownloadedBlock { block, origin: Some(*peer_id) })
-							.collect();
-						// Two peers may be asked for the same part of a fork, so a response
-						// only joins the blocks downloaded if it ends right below them.
-						let target = self
-							.fork_targets
-							.get_mut(&fork_hash)
-							.filter(|target| Some(target.missing(&fork_hash).0) == highest);
-						if let Some(target) = target {
-							if !connects {
-								target.downloaded.insert(0, fork);
-								trace!(
-									target: LOG_TARGET,
-									"Holding {} responses of fork {fork_hash:?} that end above every block we have",
-									target.downloaded.len(),
-								);
-								self.drop_largest_fork_when_full();
-								return Ok(());
+							.is_none_or(|header| is_known(header.parent_hash()));
+						if !connects {
+							// The peer cut its response short at the size limit, and the
+							// blocks it left out are the ones that extend a block we have.
+							if Some(blocks.len() as u32) < requested {
+								peer.blocks_per_request = blocks.len() as u32;
 							}
-							fork.extend(
-								std::mem::take(&mut target.downloaded).into_iter().flatten(),
-							);
-						} else if !connects {
 							debug!(
 								target: LOG_TARGET,
 								"Dropped blocks of fork {fork_hash:?} from {peer_id} that connect to nothing we have",
 							);
 							return Ok(());
 						}
-						fork.into_iter()
+						// The route now starts at the highest block queued.
+						if let Some(target) = target {
+							let queued =
+								target.route.iter().position(|hash| Some(*hash) == highest);
+							target.route.drain(..queued.unwrap_or(0));
+						}
+						blocks
+							.into_iter()
 							.map(|b| IncomingBlock {
-								hash: b.block.hash,
-								header: b.block.header,
-								body: b.block.body,
+								hash: b.hash,
+								header: b.header,
+								body: b.body,
 								indexed_body: None,
 								justifications: None,
-								origin: b.origin,
+								origin: Some(*peer_id),
 								allow_missing_state: true,
 								import_existing: self.import_existing,
 								skip_execution: self.skip_execution(),
@@ -1800,44 +1807,38 @@ where
 					metrics.fork_targets.inc();
 				}
 
-				ForkTarget {
-					number,
-					parent_hash,
-					peers: Default::default(),
-					downloaded: Vec::new(),
-				}
+				ForkTarget::new(hash, number, parent_hash)
 			})
 			.peers
 			.insert(peer_id);
 	}
 
-	/// Responses held by forks that are waiting for the blocks below them.
-	fn incomplete_fork_responses(&self) -> usize {
-		self.fork_targets.values().map(|target| target.downloaded.len()).sum()
+	/// Hashes in the routes of all fork targets.
+	fn fork_route_blocks(&self) -> usize {
+		self.fork_targets.values().map(|target| target.route.len()).sum()
 	}
 
-	/// Once the forks hold `MAX_INCOMPLETE_FORK_RESPONSES` nothing more is requested for any
-	/// of them, so the one holding the most is given up and its room goes to the others.
-	fn drop_largest_fork_when_full(&mut self) {
-		if self.incomplete_fork_responses() < MAX_INCOMPLETE_FORK_RESPONSES {
-			return;
-		}
-		let largest = self
-			.fork_targets
-			.iter()
-			.max_by_key(|(_, target)| target.downloaded.len())
-			.map(|(hash, _)| *hash);
-		if let Some(target) = largest.and_then(|hash| self.fork_targets.remove(&hash)) {
+	/// Gives up the fork targets with the longest routes until the routes together are within
+	/// `MAX_FORK_ROUTE_BLOCKS`.
+	fn limit_fork_routes(&mut self) {
+		while self.fork_route_blocks() > MAX_FORK_ROUTE_BLOCKS {
+			let longest = self
+				.fork_targets
+				.iter()
+				.max_by_key(|(_, target)| target.route.len())
+				.map(|(hash, _)| *hash);
+			let Some(target) = longest.and_then(|hash| self.fork_targets.remove(&hash)) else {
+				break
+			};
 			if let Some(metrics) = &self.metrics {
 				metrics.fork_targets.dec();
 			}
 			debug!(
 				target: LOG_TARGET,
-				"Gave up fork #{} holding {} responses that reach no block we have",
+				"Gave up fork #{} with a route of {} blocks that reaches no block we have",
 				target.number,
-				target.downloaded.len(),
+				target.route.len(),
 			);
-			self.allowed_requests.set_all();
 		}
 	}
 
@@ -2043,13 +2044,6 @@ where
 		}
 		let transport_catch_up = self.has_download_catch_up_work();
 		let attrs = self.required_block_attributes();
-		let fork_requests_in_flight = self
-			.peers
-			.values()
-			.filter(|peer| matches!(peer.state, PeerSyncState::DownloadingStale(_)))
-			.count();
-		let mut incomplete_fork_room = MAX_INCOMPLETE_FORK_RESPONSES
-			.saturating_sub(self.incomplete_fork_responses() + fork_requests_in_flight);
 		let blocks = &mut self.blocks;
 		let fork_targets = &mut self.fork_targets;
 		let last_finalized =
@@ -2162,12 +2156,11 @@ where
 						attrs,
 						&check_block,
 						max_blocks_per_request,
-						incomplete_fork_room > 0,
+						peer.blocks_per_request,
 					)
 				} {
 					trace!(target: LOG_TARGET, "Downloading fork {hash:?} from {id}");
 					peer.state = PeerSyncState::DownloadingStale(hash);
-					incomplete_fork_room = incomplete_fork_room.saturating_sub(1);
 					Some((id, req))
 				} else if let Some((range, req)) = gap_sync.as_mut().and_then(|sync| {
 					peer_gap_block_request(
@@ -2547,12 +2540,10 @@ fn is_known<B: BlockT, Client: BlockBackend<B>>(
 
 /// Get pending fork sync targets for a peer.
 ///
-/// A fork is requested from its highest block still missing back to finality, as many blocks
-/// at a time as a response carries. What a response leaves out is requested next: the fork
-/// is imported once it reaches a block we have, because importing it with its parent still
-/// unknown restarts sync. `has_room` tells whether `MAX_INCOMPLETE_FORK_RESPONSES` allows
-/// another response that may have to wait. The request is not shrunk after timeouts like
-/// range requests are.
+/// While we do not have the block the route of a fork starts at, the headers below it are
+/// requested, back to finality or as many as a response carries. Once we have it, the lowest
+/// `blocks_per_request` blocks of the route are requested. They extend a block we have and
+/// are imported as they arrive: importing a block with its parent unknown restarts sync.
 fn fork_sync_request<B: BlockT>(
 	id: &PeerId,
 	fork_targets: &HashMap<B::Hash, ForkTarget<B>>,
@@ -2561,32 +2552,19 @@ fn fork_sync_request<B: BlockT>(
 	attributes: BlockAttributes,
 	check_block: impl Fn(&B::Hash) -> BlockStatus,
 	max_blocks_per_request: u32,
-	has_room: bool,
+	blocks_per_request: u32,
 ) -> Option<(B::Hash, BlockRequest<B>)> {
-	// Imported as soon as it arrives, so it is requested without room as well.
-	let is_single_block_on_known_parent = |target: &ForkTarget<B>| {
-		target.downloaded.is_empty() &&
-			target
-				.parent_hash
-				.as_ref()
-				.is_some_and(|parent| check_block(parent) != BlockStatus::Unknown)
-	};
-	// A fork with blocks downloaded is continued before another is started: a peer is asked
-	// for a fresh fork only when none of its forks is waiting for more blocks.
-	let (hash, target) = fork_targets
-		.iter()
-		.filter(|(_, target)| {
-			target.peers.contains(id) &&
-				fork_within_reach::<B>(target.number, best_num, max_blocks_per_request) &&
-				(has_room || is_single_block_on_known_parent(target))
-		})
-		.max_by_key(|(_, target)| target.downloaded.len())?;
-	let (from, number) = target.missing(hash);
-	let count = if is_single_block_on_known_parent(target) {
-		1
+	let (hash, target) = fork_targets.iter().find(|(_, target)| {
+		target.peers.contains(id) &&
+			fork_within_reach::<B>(target.number, best_num, max_blocks_per_request)
+	})?;
+	let (base, number) = target.base();
+	let (from, fields, count) = if check_block(&base) == BlockStatus::Unknown {
+		let headers = (number - finalized).saturated_into::<u32>();
+		(base, BlockAttributes::HEADER, headers.min(MAX_BLOCKS_IN_RESPONSE as u32))
 	} else {
-		// Up to the last finalized block.
-		(number - finalized).saturated_into::<u32>().min(MAX_BLOCKS_IN_RESPONSE as u32)
+		let blocks = (target.route.len() - 1).min(blocks_per_request as usize);
+		(target.route[blocks], attributes, blocks as u32)
 	};
 	trace!(
 		target: LOG_TARGET,
@@ -2596,7 +2574,7 @@ fn fork_sync_request<B: BlockT>(
 		*hash,
 		BlockRequest::<B> {
 			id: 0,
-			fields: attributes,
+			fields,
 			from: FromBlock::Hash(from),
 			direction: Direction::Descending,
 			max: Some(count),
@@ -2604,8 +2582,9 @@ fn fork_sync_request<B: BlockT>(
 	))
 }
 
-/// Drop fork targets whose block we already have, or that are still missing a block at or
-/// below finality and so do not descend from our finalized chain.
+/// Drop fork targets whose block we already have, or whose route starts below finality, or
+/// at its height at a block we do not have: such a fork does not descend from our finalized
+/// chain.
 ///
 /// Every surviving target costs a `check_block` lookup, so `block_requests()` runs this at
 /// most once per pass, and only once a peer gets as far as requesting a fork.
@@ -2616,7 +2595,8 @@ fn prune_fork_targets<B: BlockT>(
 	metrics: Option<&Metrics>,
 ) {
 	fork_targets.retain(|hash, r| {
-		if r.missing(hash).1 <= finalized {
+		let (base, number) = r.base();
+		if number < finalized || number == finalized && check_block(&base) == BlockStatus::Unknown {
 			trace!(
 				target: LOG_TARGET,
 				"Removed expired fork sync request {:?} (#{})",
@@ -3552,12 +3532,8 @@ pub(crate) mod security_tests {
 			let peer = PeerId::random();
 			sync.add_peer(peer, client.genesis.hash(), 0);
 			let (parent, target) = (H256::repeat_byte(1), H256::repeat_byte(2));
-			let fork_target = ForkTarget {
-				number: 2,
-				parent_hash: Some(parent),
-				peers: [peer].into(),
-				downloaded: Vec::new(),
-			};
+			let mut fork_target = ForkTarget::new(target, 2, Some(parent));
+			fork_target.peers.insert(peer);
 			sync.queue_blocks
 				.insert(parent, QueuedBlock { origin: Some(peer), fork_target: None });
 			sync.queue_blocks
@@ -3760,9 +3736,9 @@ pub(crate) mod security_tests {
 		assert!(sync.peers[&peer].state.is_available());
 	}
 
-	/// A fork downloaded down to the height above our finalized block, with the parent of
-	/// its lowest block unknown, does not descend from our finalized chain. Nothing of it is
-	/// imported and it is no longer asked for.
+	/// The route of a fork is followed down to the height of our finalized block and starts
+	/// at a block we do not have, so the fork does not descend from our finalized chain.
+	/// Nothing of it is imported and it is no longer asked for.
 	#[test]
 	fn fork_not_descending_from_our_finalized_block_is_dropped() {
 		let (client, mut sync) = idle_sync();
@@ -3770,149 +3746,17 @@ pub(crate) mod security_tests {
 		sync.add_peer(peer, client.genesis.hash(), 0);
 
 		let fork = chained_blocks(H256::random(), 3, 3);
-		let announce =
-			BlockAnnounce { header: fork[2].header.clone().unwrap(), state: None, data: None };
-		assert_eq!(sync.on_validated_block_announce(false, peer, &announce), None);
+		announce_fork(&mut sync, peer, &fork[2]);
 		assert!(sync.fork_targets.contains_key(&fork[2].hash));
 
 		let (_, request) = sync.block_requests().pop().unwrap();
-		assert_eq!(request.from, FromBlock::Hash(fork[2].hash));
-		let response =
-			BlockResponse::<TestBlock> { id: 0, blocks: fork.iter().rev().cloned().collect() };
+		assert_eq!((&request.from, request.max), (&FromBlock::Hash(fork[1].hash), Some(2)));
+		let response = capped_response(&fork, &request, MAX_BLOCKS_IN_RESPONSE);
 		assert_eq!(sync.on_block_data(&peer, Some(request), response), Ok(()));
 		assert!(sync.block_requests().is_empty());
 		assert_eq!(imported_blocks(&sync), 0);
 		assert!(sync.fork_targets.is_empty());
 		assert!(sync.peers[&peer].state.is_available());
-	}
-
-	/// We are at #200 and `sources` peers below us announce the tip of a 200-block fork on
-	/// our genesis, which is requested back to finality, a response at a time. Every response
-	/// holds at most `cap` blocks. Returns the sync and how many blocks each request asked for.
-	fn download_fork(
-		sources: usize,
-		cap: usize,
-	) -> (ChainSync<TestBlock, GenesisClient>, Vec<u32>) {
-		let mut client = GenesisClient::new();
-		client.best_number = 200;
-		let mut sync = chain_sync(client, 1);
-		sync.best_queued_number = 200;
-		sync.best_queued_hash = H256::repeat_byte(2);
-		let fork = chained_blocks(sync.client.genesis.hash(), 200, 200);
-		for _ in 0..sources {
-			let peer = PeerId::random();
-			sync.add_peer(peer, sync.client.genesis.hash(), 0);
-			let announce = BlockAnnounce {
-				header: fork[199].header.clone().unwrap(),
-				state: None,
-				data: None,
-			};
-			assert_eq!(sync.on_validated_block_announce(false, peer, &announce), None);
-		}
-
-		let mut requests = VecDeque::from(sync.block_requests());
-		let mut requested = Vec::new();
-		// Every response holds at least one of the fork's 200 blocks.
-		for _ in 0..200 * sources {
-			let Some((peer, request)) = requests.pop_front() else { break };
-			requested.push(request.max.unwrap());
-			let response = capped_response(&fork, &request, cap);
-			sync.on_block_data(&peer, Some(request), response).unwrap();
-			requests.extend(sync.block_requests());
-		}
-		(sync, requested)
-	}
-
-	/// The serving peer answers with at most `MAX_BLOCKS_IN_RESPONSE` blocks, so the top of a
-	/// longer fork arrives with the parent of its lowest block unknown. It used to be dropped
-	/// together with its fork target. Now the rest is requested below it, and the fork is
-	/// imported whole, lowest block first, once it reaches a block we have.
-	#[test]
-	fn fork_longer_than_the_block_limit_of_a_response_is_downloaded_in_parts() {
-		let (sync, requested) = download_fork(1, MAX_BLOCKS_IN_RESPONSE);
-
-		assert_eq!(requested, vec![128, 72]);
-		assert_eq!(imported_block_numbers(&sync), (1..=200).collect::<Vec<_>>());
-		assert!(sync.fork_targets.is_empty());
-	}
-
-	/// The serving peer also ends a response at its size limit, which large blocks reach
-	/// after a few of them, here twenty.
-	#[test]
-	fn fork_larger_than_the_size_limit_of_a_response_is_downloaded_in_parts() {
-		let (sync, requested) = download_fork(1, 20);
-
-		assert_eq!(requested, (0..10).map(|part| 128.min(200 - 20 * part)).collect::<Vec<_>>());
-		assert_eq!(imported_block_numbers(&sync), (1..=200).collect::<Vec<_>>());
-		assert!(sync.fork_targets.is_empty());
-	}
-
-	/// Two peers are asked for the top of the fork before either has answered. The second
-	/// copy of it must not be put below the first as if it were the fork's lower part.
-	#[test]
-	fn part_of_a_fork_downloaded_from_two_peers_is_imported_once() {
-		let (sync, requested) = download_fork(2, MAX_BLOCKS_IN_RESPONSE);
-
-		assert_eq!(requested, vec![128, 128, 72, 72]);
-		assert_eq!(imported_block_numbers(&sync), (1..=200).collect::<Vec<_>>());
-	}
-
-	/// Nothing has verified the headers of a fork that is waiting for its lower blocks, so
-	/// they may claim any number. The fork is given up once it holds as many blocks as lie
-	/// between its target and finality, however high the next one claims to be.
-	#[test]
-	fn fork_holds_no_more_blocks_than_lie_between_its_target_and_finality() {
-		let (client, mut sync) = idle_sync();
-		let peer = PeerId::random();
-		sync.add_peer(peer, client.genesis.hash(), 0);
-		let mut parent_hash = H256::random();
-		let fork: Vec<_> = [1000, 1000, 1000, 1000, 3]
-			.into_iter()
-			.map(|number| {
-				let block = block_data(header(number, parent_hash));
-				parent_hash = block.hash;
-				block
-			})
-			.collect();
-		let announce =
-			BlockAnnounce { header: fork[4].header.clone().unwrap(), state: None, data: None };
-		assert_eq!(sync.on_validated_block_announce(false, peer, &announce), None);
-
-		let mut requested = Vec::new();
-		for _ in 0..fork.len() {
-			let Some((_, request)) = sync.block_requests().pop() else { break };
-			requested.push(request.max.unwrap());
-			let response = capped_response(&fork, &request, 1);
-			sync.on_block_data(&peer, Some(request), response).unwrap();
-		}
-		assert_eq!(requested, vec![3, 2, 1]);
-		assert!(sync.fork_targets.is_empty());
-		assert_eq!(imported_blocks(&sync), 0);
-	}
-
-	/// A peer may hold `MAX_FORK_TARGETS_PER_PEER` forks. It is not asked for another one
-	/// while one of them waits half downloaded, so it cannot have us hold the tops of all.
-	#[test]
-	fn fork_partly_downloaded_is_continued_before_another_is_started() {
-		let mut client = GenesisClient::new();
-		client.best_number = 200;
-		let mut sync = chain_sync(client, 1);
-		sync.best_queued_number = 200;
-		sync.best_queued_hash = H256::repeat_byte(2);
-		let fork = chained_blocks(sync.client.genesis.hash(), 200, 200);
-		let peer = PeerId::random();
-		sync.add_peer(peer, sync.client.genesis.hash(), 0);
-		sync.add_fork_target(peer, fork[199].hash, 200, None);
-		let (_, request) = sync.block_requests().pop().unwrap();
-		let response = capped_response(&fork, &request, MAX_BLOCKS_IN_RESPONSE);
-		sync.on_block_data(&peer, Some(request), response).unwrap();
-		for _ in 1..MAX_FORK_TARGETS_PER_PEER {
-			unknown_fork_announcement(&mut sync, peer, 1);
-		}
-		assert_eq!(sync.fork_targets.len(), MAX_FORK_TARGETS_PER_PEER);
-
-		let (_, request) = sync.block_requests().pop().unwrap();
-		assert_eq!(request.from, FromBlock::Hash(fork[71].hash));
 	}
 
 	/// A sync whose best block is `best`, with finality still at genesis.
@@ -3935,60 +3779,130 @@ pub(crate) mod security_tests {
 		assert_eq!(sync.on_validated_block_announce(false, peer, &announce), None);
 	}
 
-	/// A new peer announcing the tip at `top` of a fork of its own that reaches no block we
-	/// have, and the blocks of it that the peer serves: as many as the budget ever asks for.
-	fn peer_with_unconnected_fork(
-		sync: &mut ChainSync<TestBlock, GenesisClient>,
-		top: u64,
-	) -> (PeerId, Vec<BlockData<TestBlock>>) {
-		let peer = PeerId::random();
-		sync.add_peer(peer, sync.client.genesis.hash(), 0);
-		let length = MAX_INCOMPLETE_FORK_RESPONSES * MAX_BLOCKS_IN_RESPONSE;
-		let fork = chained_blocks(H256::random(), top, length as u64);
-		announce_fork(sync, peer, &fork[fork.len() - 1]);
-		(peer, fork)
-	}
-
-	/// Finality is 100,000 blocks behind, so no fork is given up for reaching it, and twenty
-	/// peers each serve a fork that never reaches a block we have. The responses held and the
-	/// requests in flight add up to `MAX_INCOMPLETE_FORK_RESPONSES` and no more, and a fork is
-	/// given up whenever all of them are held, until none is left.
-	#[test]
-	fn incomplete_forks_of_all_peers_share_one_budget() {
-		let mut sync = sync_at(100_000);
-		let forks: HashMap<_, _> =
-			(0..20).map(|_| peer_with_unconnected_fork(&mut sync, 100_000)).collect();
+	/// We are at #`length` and `sources` peers announce the tip of a fork of `length` blocks
+	/// on our genesis. A response holds at most `cap` blocks with bodies. Returns the sync
+	/// and how many blocks each request asked for.
+	fn download_fork(
+		length: u64,
+		sources: usize,
+		cap: usize,
+	) -> (ChainSync<TestBlock, GenesisClient>, Vec<u32>) {
+		let mut sync = sync_at(length);
+		let fork = chained_blocks(sync.client.genesis.hash(), length, length);
+		for _ in 0..sources {
+			let peer = PeerId::random();
+			sync.add_peer(peer, sync.client.genesis.hash(), 0);
+			announce_fork(&mut sync, peer, &fork[fork.len() - 1]);
+		}
 
 		let mut requests = VecDeque::from(sync.block_requests());
-		let mut most_responses = 0;
-		// A fork is given up before it holds `MAX_INCOMPLETE_FORK_RESPONSES`.
-		for _ in 0..20 * MAX_INCOMPLETE_FORK_RESPONSES {
-			most_responses = most_responses.max(sync.incomplete_fork_responses() + requests.len());
+		let mut requested = Vec::new();
+		// More requests than any download here takes.
+		for _ in 0..1000 {
 			let Some((peer, request)) = requests.pop_front() else { break };
-			let response = capped_response(&forks[&peer], &request, MAX_BLOCKS_IN_RESPONSE);
+			requested.push(request.max.unwrap());
+			let response = capped_response(&fork, &request, cap);
 			sync.on_block_data(&peer, Some(request), response).unwrap();
 			requests.extend(sync.block_requests());
 		}
-		assert_eq!(most_responses, MAX_INCOMPLETE_FORK_RESPONSES);
-		assert!(sync.fork_targets.is_empty());
-		assert_eq!(imported_blocks(&sync), 0);
+		let imported_without_body = sync.actions.iter().any(|action| {
+			matches!(action, SyncingAction::ImportBlocks { blocks, .. }
+				if blocks.iter().any(|block| block.body.is_none()))
+		});
+		assert!(!imported_without_body);
+		(sync, requested)
 	}
 
-	/// Eight peers are yet to answer for forks of their own, with finality 100,000 blocks
-	/// behind. A 1,000-block fork on our genesis is downloaded in the room they leave and
-	/// imported whole.
+	/// The serving peer answers with at most `MAX_BLOCKS_IN_RESPONSE` blocks. The headers of
+	/// a longer fork are requested in two parts, down to our genesis, and then its blocks
+	/// from there up, each response imported as it arrives.
 	#[test]
-	fn long_fork_is_downloaded_in_the_room_other_downloads_leave() {
-		let mut sync = sync_at(100_000);
-		for _ in 0..8 {
-			peer_with_unconnected_fork(&mut sync, 100_000);
-		}
-		assert_eq!(requested_block_counts(&sync.block_requests()), vec![128; 8]);
+	fn fork_longer_than_the_block_limit_of_a_response_is_downloaded_in_parts() {
+		let (sync, requested) = download_fork(200, 1, MAX_BLOCKS_IN_RESPONSE);
 
-		let fork = chained_blocks(sync.client.genesis.hash(), 1000, 1000);
+		assert_eq!(requested, vec![128, 71, 64, 64, 64, 8]);
+		assert_eq!(imported_block_numbers(&sync), (1..=200).collect::<Vec<_>>());
+		assert!(sync.fork_targets.is_empty());
+	}
+
+	/// The serving peer also ends a response at its size limit, which large blocks reach
+	/// after a few of them, here seven. The response cut short does not reach a block we
+	/// have and is dropped, and the peer is asked for seven blocks at a time from then on.
+	#[test]
+	fn fork_larger_than_the_size_limit_of_a_response_is_downloaded_in_parts() {
+		let (sync, requested) = download_fork(200, 1, 7);
+
+		assert_eq!(requested, [vec![128, 71, 64], vec![7; 28], vec![4]].concat());
+		assert_eq!(imported_block_numbers(&sync), (1..=200).collect::<Vec<_>>());
+		assert!(sync.fork_targets.is_empty());
+	}
+
+	/// Our best block is #99 and finality is 99 blocks behind it, one short of the depth the
+	/// runtime allows a reorganization. A fork from the finalized block up to #99 has blocks
+	/// so large that five fill a response, and is downloaded in twenty of them.
+	#[test]
+	fn fork_of_large_blocks_as_deep_as_finality_is_behind_is_downloaded() {
+		let (sync, requested) = download_fork(99, 1, 5);
+
+		assert_eq!(requested, [vec![98, 64], vec![5; 19], vec![4]].concat());
+		assert_eq!(imported_block_numbers(&sync), (1..=99).collect::<Vec<_>>());
+		assert!(sync.fork_targets.is_empty());
+	}
+
+	/// The headers requested back to finality pass the block the fork starts from. The blocks
+	/// are requested from the highest one we have, here #3 of 10, not from finality.
+	#[test]
+	fn fork_is_downloaded_from_the_highest_block_we_have() {
+		let mut sync = sync_at(10);
+		let fork = chained_blocks(sync.client.genesis.hash(), 10, 10);
+		for block in &fork[..3] {
+			sync.queue_blocks
+				.insert(block.hash, QueuedBlock { origin: None, fork_target: None });
+		}
 		let peer = PeerId::random();
 		sync.add_peer(peer, sync.client.genesis.hash(), 0);
-		announce_fork(&mut sync, peer, &fork[999]);
+		announce_fork(&mut sync, peer, &fork[9]);
+
+		let mut requested = Vec::new();
+		while let Some((_, request)) = sync.block_requests().pop() {
+			requested.push(request.max.unwrap());
+			let response = capped_response(&fork, &request, MAX_BLOCKS_IN_RESPONSE);
+			sync.on_block_data(&peer, Some(request), response).unwrap();
+		}
+		assert_eq!(requested, vec![9, 7]);
+		assert_eq!(imported_block_numbers(&sync), (4..=10).collect::<Vec<_>>());
+	}
+
+	/// Two peers are asked for the same headers and the same blocks before either has
+	/// answered. The second copy of the headers must not be put below the first as if it
+	/// were the lower part of the route, and no block is imported twice.
+	#[test]
+	fn fork_downloaded_from_two_peers_is_imported_once() {
+		let (sync, requested) = download_fork(200, 2, MAX_BLOCKS_IN_RESPONSE);
+
+		assert_eq!(requested, vec![128, 128, 71, 71, 64, 64, 64, 64, 64, 64, 8, 8]);
+		assert_eq!(imported_block_numbers(&sync), (1..=200).collect::<Vec<_>>());
+	}
+
+	/// Nothing has verified the headers a route is made of, so they may claim any number.
+	/// The route ends where the count from its target reaches finality, however high its
+	/// lowest header claims to be.
+	#[test]
+	fn route_is_no_longer_than_the_blocks_between_its_target_and_finality() {
+		let (client, mut sync) = idle_sync();
+		let peer = PeerId::random();
+		sync.add_peer(peer, client.genesis.hash(), 0);
+		let mut parent_hash = H256::random();
+		let fork: Vec<_> = [997, 998, 999, 1000, 3]
+			.into_iter()
+			.map(|number| {
+				let block = block_data(header(number, parent_hash));
+				parent_hash = block.hash;
+				block
+			})
+			.collect();
+		announce_fork(&mut sync, peer, &fork[4]);
+
 		let mut requested = Vec::new();
 		for _ in 0..fork.len() {
 			let Some((_, request)) = sync.block_requests().pop() else { break };
@@ -3996,32 +3910,47 @@ pub(crate) mod security_tests {
 			let response = capped_response(&fork, &request, MAX_BLOCKS_IN_RESPONSE);
 			sync.on_block_data(&peer, Some(request), response).unwrap();
 		}
-
-		assert_eq!(requested, vec![128, 128, 128, 128, 128, 128, 128, 104]);
-		assert_eq!(imported_block_numbers(&sync), (1..=1000).collect::<Vec<_>>());
+		assert_eq!(requested, vec![2]);
+		assert!(sync.fork_targets.is_empty());
+		assert_eq!(imported_blocks(&sync), 0);
 	}
 
-	/// Sixteen peers yet to answer for forks of their own leave no room. Another peer is not
-	/// asked for a fork that would be held, but it is for a block on a block we have, which
-	/// is imported as it arrives.
+	/// Finality is 100,000 blocks behind, so no route ends for reaching it, and ten peers
+	/// each serve the headers of a fork of their own that reaches no block we have. Their
+	/// routes together never hold more than `MAX_FORK_ROUTE_BLOCKS` hashes: the fork with
+	/// the longest is given up, and the others go on.
 	#[test]
-	fn block_on_a_block_we_have_is_requested_with_no_room_left() {
+	fn routes_of_the_forks_of_all_peers_share_one_budget() {
 		let mut sync = sync_at(100_000);
-		for _ in 0..16 {
-			peer_with_unconnected_fork(&mut sync, 100_000);
+		let forks: HashMap<_, _> = (0..10)
+			.map(|_| {
+				let peer = PeerId::random();
+				sync.add_peer(peer, sync.client.genesis.hash(), 0);
+				let fork = chained_blocks(H256::random(), 100_000, 8192);
+				announce_fork(&mut sync, peer, &fork[fork.len() - 1]);
+				(peer, fork)
+			})
+			.collect();
+
+		let mut requests = VecDeque::from(sync.block_requests());
+		let mut most_hashes = 0;
+		// The routes outgrow the budget with the 513th response, and the forks hold enough
+		// headers for 630.
+		for _ in 0..560 {
+			let Some((peer, request)) = requests.pop_front() else { break };
+			let response = capped_response(&forks[&peer], &request, MAX_BLOCKS_IN_RESPONSE);
+			sync.on_block_data(&peer, Some(request), response).unwrap();
+			most_hashes = most_hashes.max(sync.fork_route_blocks());
+			requests.extend(sync.block_requests());
 		}
-		assert_eq!(requested_block_counts(&sync.block_requests()), vec![128; 16]);
-
-		let (peer, _) = peer_with_unconnected_fork(&mut sync, 100_000);
-		assert!(sync.block_requests().is_empty());
-
-		let block = block_data(header(1, sync.client.genesis.hash()));
-		announce_fork(&mut sync, peer, &block);
-		let request = request_of(sync.block_requests(), peer);
-		assert_eq!((request.from, request.max), (FromBlock::Hash(block.hash), Some(1)));
+		assert_eq!(most_hashes, MAX_FORK_ROUTE_BLOCKS - 108);
+		assert_eq!(sync.fork_targets.len(), 9);
+		assert_eq!(requests.len(), 9);
+		assert_eq!(imported_blocks(&sync), 0);
 	}
 
-	/// Answers `request` like a peer that can fit only `cap` blocks in one response.
+	/// Answers `request` like a peer that can fit only `cap` blocks with bodies in one
+	/// response.
 	fn capped_response(
 		chain: &[BlockData<TestBlock>],
 		request: &BlockRequest<TestBlock>,
@@ -4031,8 +3960,18 @@ pub(crate) mod security_tests {
 			FromBlock::Number(number) => number as usize,
 			FromBlock::Hash(hash) => chain.iter().position(|b| b.hash == hash).unwrap() + 1,
 		};
+		let with_bodies = request.fields.contains(BlockAttributes::BODY);
+		let cap = if with_bodies { cap } else { MAX_BLOCKS_IN_RESPONSE };
 		let len = cap.min(request.max.unwrap() as usize);
-		let blocks = chain[top - len..top].iter().rev().cloned().collect();
+		let blocks = chain[top - len..top]
+			.iter()
+			.rev()
+			.cloned()
+			.map(|block| BlockData::<TestBlock> {
+				body: block.body.filter(|_| with_bodies),
+				..block
+			})
+			.collect();
 		BlockResponse::<TestBlock> { id: 0, blocks }
 	}
 
@@ -4195,7 +4134,7 @@ pub(crate) mod security_tests {
 		assert!(sync
 			.fork_targets
 			.values()
-			.all(|target| target.number == 1 && target.parent_hash.is_none()));
+			.all(|target| target.number == 1 && target.route.len() == 1));
 	}
 
 	/// Announcing a fork another peer is already downloading attaches the announcer as a
@@ -4242,14 +4181,14 @@ pub(crate) mod security_tests {
 			sync.add_peer(PeerId::random(), sync.best_queued_hash, 0);
 		}
 		for _ in 0..MAX_FORK_TARGETS_PER_PEER {
-			unknown_fork_announcement(&mut sync, announcer, 1);
+			unknown_fork_announcement(&mut sync, announcer, 2);
 		}
 		sync.allowed_requests.set_all();
 
 		sync.client.block_status_calls.store(0, Ordering::Relaxed);
 		let requests = sync.block_requests();
 
-		// One request for the announcer's first fork, whose parent is looked up as well.
+		// One request for one of the announcer's forks, whose parent is looked up as well.
 		assert_eq!(requests.len(), 1);
 		assert_eq!(requests[0].0, announcer);
 		assert_eq!(
@@ -4522,11 +4461,11 @@ pub(crate) mod security_tests {
 		unknown_fork_announcement(&mut sync, peer_id, 3);
 
 		let requests = sync.block_requests();
-		assert_eq!(requested_block_counts(&requests), vec![3]);
+		assert_eq!(requested_block_counts(&requests), vec![2]);
 		assert!(matches!(sync.peers[&peer_id].state, PeerSyncState::DownloadingStale(_)));
 
 		sync.on_request_failed(&peer_id, &RequestFailure::Network(OutboundFailure::Timeout));
 		assert_eq!(blocks_per_request(&sync, &peer_id), 64);
-		assert_eq!(requested_block_counts(&sync.block_requests()), vec![3]);
+		assert_eq!(requested_block_counts(&sync.block_requests()), vec![2]);
 	}
 }
