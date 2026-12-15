@@ -24,7 +24,10 @@
 use bytes::{Buf, Bytes};
 use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+use tokio_tungstenite::{
+	tungstenite::{protocol::WebSocketConfig, Message},
+	WebSocketStream,
+};
 
 use std::{
 	pin::Pin,
@@ -32,6 +35,23 @@ use std::{
 };
 
 const LOG_TARGET: &str = "litep2p::transport::websocket::stream";
+
+/// Largest WebSocket frame, and message, accepted from a peer.
+///
+/// Every `poll_write` on a [`BufferedStream`] becomes one binary message. The largest write
+/// litep2p makes is one yamux frame (`split_send_size`, 16 KiB) plus noise framing, and even
+/// a full noise message is 64 KiB, so 256 KiB leaves ample room. tungstenite's defaults are
+/// 16 MiB per frame and 64 MiB per message, which it reserves from the frame header before
+/// any payload has arrived and which a peer could fill before the noise handshake has even
+/// started.
+pub(super) const MAX_MESSAGE_SIZE: usize = 256 * 1024;
+
+/// WebSocket configuration used for every inbound and outbound connection.
+pub(super) fn websocket_config() -> WebSocketConfig {
+	WebSocketConfig::default()
+		.max_frame_size(Some(MAX_MESSAGE_SIZE))
+		.max_message_size(Some(MAX_MESSAGE_SIZE))
+}
 
 /// Buffered stream which implements `AsyncRead + AsyncWrite`
 #[derive(Debug)]
@@ -136,6 +156,34 @@ mod tests {
 			BufferedStream::new(WebSocketStream::from_raw_socket(client, Role::Client, None).await),
 			BufferedStream::new(WebSocketStream::from_raw_socket(server, Role::Server, None).await),
 		)
+	}
+
+	/// A peer declaring a frame above [`MAX_MESSAGE_SIZE`] is rejected by the reader
+	/// without the payload being buffered, while frames up to the limit go through.
+	#[tokio::test]
+	async fn oversized_frame_is_rejected() {
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		// The sender is deliberately unrestricted, like a hostile peer.
+		let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+		let mut server = BufferedStream::new(
+			WebSocketStream::from_raw_socket(server, Role::Server, Some(websocket_config())).await,
+		);
+
+		let largest_allowed = vec![1u8; MAX_MESSAGE_SIZE];
+		let sender = tokio::spawn(async move {
+			client.send(Message::Binary(largest_allowed.into())).await.unwrap();
+			let _ = client.send(Message::Binary(vec![2u8; MAX_MESSAGE_SIZE + 1].into())).await;
+			client
+		});
+
+		let mut buf = vec![0u8; MAX_MESSAGE_SIZE];
+		server.read_exact(&mut buf).await.unwrap();
+		assert!(buf.iter().all(|byte| *byte == 1));
+
+		// Only the header of the oversized frame has to arrive for the read to fail.
+		let error = server.read(&mut buf).await.unwrap_err();
+		assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+		sender.abort();
 	}
 
 	#[tokio::test]

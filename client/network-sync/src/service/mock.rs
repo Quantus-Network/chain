@@ -32,10 +32,7 @@ use sp_runtime::traits::{Block as BlockT, NumberFor};
 use std::collections::HashSet;
 
 mockall::mock! {
-	pub ChainSyncInterface<B: BlockT> {
-		pub fn justification_sync_link_request_justification(&self, hash: &B::Hash, number: NumberFor<B>);
-		pub fn justification_sync_link_clear_justification_requests(&self);
-	}
+	pub ChainSyncInterface<B: BlockT> {}
 
 	impl<B: BlockT + 'static> NetworkSyncForkRequest<B::Hash, NumberFor<B>>
 		for ChainSyncInterface<B>
@@ -50,24 +47,6 @@ mockall::mock! {
 			count: usize,
 			results: Vec<(Result<BlockImportStatus<NumberFor<B>>, BlockImportError>, B::Hash)>,
 		);
-		fn justification_imported(
-			&self,
-			who: PeerId,
-			hash: &B::Hash,
-			number: NumberFor<B>,
-			import_result: sc_consensus::JustificationImportResult,
-		);
-		fn request_justification(&self, hash: &B::Hash, number: NumberFor<B>);
-	}
-}
-
-impl<B: BlockT> sc_consensus::JustificationSyncLink<B> for MockChainSyncInterface<B> {
-	fn request_justification(&self, hash: &B::Hash, number: NumberFor<B>) {
-		self.justification_sync_link_request_justification(hash, number);
-	}
-
-	fn clear_justification_requests(&self) {
-		self.justification_sync_link_clear_justification_requests();
 	}
 }
 

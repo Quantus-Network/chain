@@ -1,10 +1,12 @@
 mod chain_management;
 mod worker;
 
+use chain_management::now_millis;
 pub use chain_management::{
 	delete_cumulative_achieved_work, finalize_canonical_at_depth, get_chain_work,
 	get_cumulative_achieved_work, initialize_genesis_achieved_work, is_heavier, revert,
-	store_cumulative_achieved_work, ChainManagementError,
+	store_cumulative_achieved_work, CanonicalSince, ChainManagementError, MIN_FINALIZATION_AGE,
+	TRAILING_FINALIZATION_STEP,
 };
 use primitive_types::{H256, U512};
 use sc_client_api::BlockBackend;
@@ -23,7 +25,7 @@ use prometheus_endpoint::Registry;
 use sc_client_api::{self, backend::AuxStore, BlockOf, BlockchainEvents};
 use sc_consensus::{
 	BasicQueue, BlockCheckParams, BlockImport, BlockImportParams, BoxBlockImport,
-	BoxJustificationImport, ForkChoiceStrategy, ImportResult, JustificationSyncLink, Verifier,
+	ForkChoiceStrategy, ImportResult, Verifier,
 };
 use sp_block_builder::BlockBuilder as BlockBuilderApi;
 use sp_blockchain::HeaderBackend;
@@ -33,7 +35,7 @@ use sp_consensus_qpow::POW_ENGINE_ID;
 use sp_inherents::{CreateInherentDataProviders, InherentDataProvider};
 use sp_runtime::{
 	generic::{Digest, DigestItem},
-	traits::Header as HeaderT,
+	traits::{Header as HeaderT, NumberFor, One},
 };
 
 const LOG_TARGET: &str = "pow";
@@ -102,8 +104,10 @@ pub struct PowBlockImport<B: BlockT<Hash = H256>, I, C, CIDP, BE, const LOGGING_
 	create_inherent_data_providers: Arc<CIDP>,
 	check_inherents_after: <<B as BlockT>::Header as HeaderT>::Number,
 	// Serializes the best-work read, fork-choice decision and inner import so
-	// concurrent imports cannot race on a stale best. Shared across clones.
-	import_lock: Arc<futures::lock::Mutex<()>>,
+	// concurrent imports cannot race on a stale best. Shared across clones. Also
+	// guards the record of when each canonical height became canonical, which
+	// only changes under it.
+	import_lock: Arc<futures::lock::Mutex<CanonicalSince<NumberFor<B>>>>,
 	_backend: PhantomData<BE>,
 }
 
@@ -159,7 +163,7 @@ where
 			client,
 			check_inherents_after,
 			create_inherent_data_providers: Arc::new(create_inherent_data_providers),
-			import_lock: Arc::new(futures::lock::Mutex::new(())),
+			import_lock: Arc::new(futures::lock::Mutex::new(CanonicalSince::new(now_millis()))),
 			_backend: PhantomData,
 		}
 	}
@@ -210,6 +214,7 @@ where
 		+ Send
 		+ Sync
 		+ HeaderBackend<B>
+		+ sp_blockchain::HeaderMetadata<B, Error = sp_blockchain::Error>
 		+ AuxStore
 		+ BlockOf
 		+ sc_client_api::Finalizer<B, BE>
@@ -310,17 +315,13 @@ where
 		// Serialize the best-work read, fork-choice decision and inner import so a
 		// concurrent import cannot commit a new best between our read and our commit
 		// and let a weaker block win fork choice. Held until the end of the import.
-		let _import_guard = self.import_lock.lock().await;
+		let mut canonical_since = self.import_lock.lock().await;
 
 		let info = self.client.info();
 		let current_best_work = get_chain_work::<B, C>(&*self.client, info.best_hash)?;
 
-		let is_best = is_heavier(
-			new_work,
-			*block_import_params.header.number(),
-			current_best_work,
-			info.best_number,
-		);
+		let block_number = *block_import_params.header.number();
+		let is_best = is_heavier(new_work, block_number, current_best_work, info.best_number);
 		block_import_params.fork_choice = Some(ForkChoiceStrategy::Custom(is_best));
 
 		// Get block hash (with seal) for achieved work storage.
@@ -329,9 +330,24 @@ where
 		// - client.info().best_hash is the post-seal hash
 		let block_hash = block_import_params.post_header().hash();
 
+		// The lowest height this import makes canonical: everything above the fork
+		// point with the current best, up to the block itself.
+		let enacted_from = if is_best {
+			let fork_point =
+				sp_blockchain::lowest_common_ancestor(&*self.client, info.best_hash, parent_hash)
+					.map_err(|e| {
+					ConsensusError::ClientImport(format!(
+						"Failed to find the fork point of {:?}: {:?}",
+						block_hash, e
+					))
+				})?;
+			Some(fork_point.number + One::one())
+		} else {
+			None
+		};
+
 		// Log block import progress every LOGGING_FREQUENCY blocks
-		let block_number = block_import_params.header.number();
-		let block_number_u64: u64 = (*block_number).try_into().unwrap_or(0);
+		let block_number_u64: u64 = block_number.try_into().unwrap_or(0);
 		if block_number_u64.is_multiple_of(LOGGING_FREQUENCY) {
 			log::info!(
 				"⛏️ Imported blocks #{}-{}: {:?} - extrinsics_root={:?}, state_root={:?}",
@@ -383,11 +399,19 @@ where
 			},
 		};
 
+		// Record when these heights became canonical, so finalization can require a
+		// block to have stayed canonical in our view for a minimum age before
+		// committing to it irreversibly (see `finalize_canonical_at_depth`).
+		if let (Some(first), ImportResult::Imported(_)) = (enacted_from, &result) {
+			canonical_since.enacted(first, block_number, now_millis());
+		}
+
 		// Finalization prunes competing forks that are beyond max_reorg_depth. A
 		// failure must be surfaced (error log with block context) but must NOT gate
 		// block import: finalization is retried on every subsequent import, and
 		// halting on a transient error would harm liveness.
-		if let Err(e) = finalize_canonical_at_depth::<B, C, BE>(&*self.client) {
+		if let Err(e) = finalize_canonical_at_depth::<B, C, BE>(&*self.client, &mut canonical_since)
+		{
 			log::error!(
 				target: LOG_TARGET,
 				"Failed to finalize after importing block #{} ({:?}): {:?} (import not gated; will retry on next import)",
@@ -509,7 +533,6 @@ where
 /// Import queue for QPoW engine.
 pub fn import_queue<B, C>(
 	block_import: BoxBlockImport<B>,
-	justification_import: Option<BoxJustificationImport<B>>,
 	client: Arc<C>,
 	spawner: &impl sp_core::traits::SpawnEssentialNamed,
 	registry: Option<&Registry>,
@@ -520,7 +543,7 @@ where
 	C::Api: QPoWApi<B>,
 {
 	let verifier = PowVerifier::new(client);
-	Ok(BasicQueue::new(verifier, block_import, justification_import, spawner, registry))
+	Ok(BasicQueue::new(verifier, block_import, None, spawner, registry))
 }
 
 /// Minimum interval between transaction-triggered rebuilds.
@@ -548,16 +571,15 @@ const MIN_INTERVAL_BETWEEN_TX_REBUILDS: Duration = Duration::from_secs(2);
 /// time).
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
-pub fn start_mining_worker<Block, C, E, L, CIDP, TxHash, TxStream>(
+pub fn start_mining_worker<Block, C, E, CIDP, TxHash, TxStream>(
 	block_import: BoxBlockImport<Block>,
 	client: Arc<C>,
 	mut env: E,
-	justification_sync_link: L,
 	rewards_preimage: [u8; 32],
 	create_inherent_data_providers: CIDP,
 	tx_notifications: TxStream,
 	build_time: Duration,
-) -> (MiningHandle<Block, C, L, <E::Proposer as Proposer<Block>>::Proof>, impl Future<Output = ()>)
+) -> (MiningHandle<Block, C, <E::Proposer as Proposer<Block>>::Proof>, impl Future<Output = ()>)
 where
 	Block: BlockT<Hash = H256>,
 	C: BlockchainEvents<Block>
@@ -571,7 +593,6 @@ where
 	E: Environment<Block> + Send + Sync + 'static,
 	E::Error: std::fmt::Debug,
 	E::Proposer: Proposer<Block>,
-	L: JustificationSyncLink<Block>,
 	CIDP: CreateInherentDataProviders<Block, ()>,
 	TxHash: Send + 'static,
 	TxStream: Stream<Item = TxHash> + Send + Unpin + 'static,
@@ -587,13 +608,8 @@ where
 		Arc::new(parking_lot::Mutex::new(None));
 	let (notify_tx, mut notify_rx) = futures::channel::mpsc::channel::<()>(1);
 
-	let worker = MiningHandle::new(
-		client.clone(),
-		block_import,
-		justification_sync_link,
-		pending_rebuild.clone(),
-		notify_tx.clone(),
-	);
+	let worker =
+		MiningHandle::new(client.clone(), block_import, pending_rebuild.clone(), notify_tx.clone());
 	let worker_ret = worker.clone();
 
 	// Task 1: Convert triggers into rebuild requests
