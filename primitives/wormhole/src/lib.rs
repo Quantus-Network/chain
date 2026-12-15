@@ -73,6 +73,19 @@ pub fn account_id(id: u64) -> sp_core::crypto::AccountId32 {
 pub const MINTING_ACCOUNT: sp_core::crypto::AccountId32 =
 	sp_core::crypto::AccountId32::new([3u8; 32]);
 
+/// `InvalidTransaction::Custom` code the wormhole pallet returns from `validate_unsigned` when an
+/// exit proof passes the cheap admission checks but fails the ZK verify.
+///
+/// The verify is stateless and every node runs it before admitting, and so before relaying, an
+/// exit proof. A peer that gossips a proof failing it is therefore at fault, and the node
+/// penalises that peer far more heavily than for an ordinary invalid transaction (see
+/// `UNVERIFIABLE_PROOF` in `sc-network-transactions`). Rejections that depend on chain state,
+/// such as a proof bound to a block this node does not have, must never use this code: an honest
+/// peer on another fork can relay those.
+///
+/// Distinct from the runtime's transaction-extension codes (`1..=5`).
+pub const EXIT_PROOF_VERIFICATION_FAILED: u8 = 200;
+
 /// Trait giving other pallets a handle into the wormhole pallet's bookkeeping, without taking a
 /// hard dependency on `pallet-wormhole` itself.
 pub trait TransferProofRecorder<AccountId, AssetId, Balance> {

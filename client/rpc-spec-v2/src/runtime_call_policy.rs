@@ -28,10 +28,12 @@ use sc_rpc::DenyUnsafe;
 /// offchain runtime-call RPC surface.
 ///
 /// Everything not on this list (block building, execution, genesis
-/// construction, offchain worker, …) is refused for untrusted callers.
-/// `TaggedTransactionQueue_validate_transaction` is included because public
-/// submission (`transaction_v1_broadcast`) already runs that admission work,
-/// and RPC-v2 clients call it before they broadcast.
+/// construction, offchain worker, transaction validation, …) is refused for
+/// untrusted callers. `TaggedTransactionQueue_validate_transaction` stays off
+/// this list: wormhole pool admission runs the full ZK verify, and these RPC
+/// surfaces do not enter the pool, so the same proof bytes are verified again
+/// on every call with no peer to ban. Public submission is
+/// `transaction_v1_broadcast`, which does enter the pool.
 pub const PUBLIC_RUNTIME_CALL_ALLOWLIST: &[&str] = &[
 	"Core_version",
 	"Metadata_metadata",
@@ -46,7 +48,6 @@ pub const PUBLIC_RUNTIME_CALL_ALLOWLIST: &[&str] = &[
 	"TransactionPaymentCallApi_query_call_fee_details",
 	"TransactionPaymentCallApi_query_weight_to_fee",
 	"TransactionPaymentCallApi_query_length_to_fee",
-	"TaggedTransactionQueue_validate_transaction",
 ];
 
 /// `chainHead_v1_call` also serves this. The follow subscription only pins
@@ -77,7 +78,6 @@ pub const PUBLIC_EXTRINSIC_INPUT_CALLS: &[&str] = &[
 	"TransactionPaymentApi_query_fee_details",
 	"TransactionPaymentCallApi_query_call_info",
 	"TransactionPaymentCallApi_query_call_fee_details",
-	"TaggedTransactionQueue_validate_transaction",
 ];
 
 /// Whether an untrusted (public) caller may invoke `method` as an offchain
@@ -181,6 +181,7 @@ mod tests {
 		"Core_execute_block",
 		"BlockBuilder_check_inherents",
 		"OffchainWorkerApi_offchain_worker",
+		"TaggedTransactionQueue_validate_transaction",
 	];
 
 	fn ext_with(deny_unsafe: Option<DenyUnsafe>) -> Extensions {
@@ -206,12 +207,14 @@ mod tests {
 	}
 
 	#[test]
-	fn validate_transaction_is_public_and_input_capped() {
+	fn validate_transaction_is_denied_to_untrusted_callers() {
 		let method = "TaggedTransactionQueue_validate_transaction";
-		assert!(is_public_runtime_call_allowed(method));
-		assert!(PUBLIC_EXTRINSIC_INPUT_CALLS.contains(&method));
-		assert!(is_public_runtime_call_input_allowed(method, MAX_PUBLIC_FEE_QUERY_INPUT_LEN));
-		assert!(!is_public_runtime_call_input_allowed(method, MAX_PUBLIC_FEE_QUERY_INPUT_LEN + 1));
+		let untrusted = ext_with(Some(DenyUnsafe::Yes));
+		let trusted = ext_with(Some(DenyUnsafe::No));
+		assert!(!is_public_runtime_call_allowed(method));
+		assert!(!is_runtime_call_allowed(&untrusted, method));
+		assert!(!is_chain_head_runtime_call_allowed(&untrusted, method));
+		assert!(is_runtime_call_allowed(&trusted, method));
 	}
 
 	#[test]
