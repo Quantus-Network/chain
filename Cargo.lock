@@ -9217,6 +9217,7 @@ dependencies = [
  "parity-scale-codec",
  "parking_lot",
  "pin-project",
+ "qp-wormhole",
  "rand 0.8.6",
  "sc-chain-spec",
  "sc-client-api",

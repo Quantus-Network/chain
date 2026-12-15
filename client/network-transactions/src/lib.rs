@@ -102,6 +102,14 @@ mod rep {
 	pub const GOOD_TRANSACTION: Rep = Rep::new(1 << 7, "Good transaction");
 	/// Reputation change when a peer sends us a bad transaction.
 	pub const BAD_TRANSACTION: Rep = Rep::new(-(1 << 12), "Bad transaction");
+	/// Reputation change when a peer sends us a transaction whose proof fails a stateless
+	/// verification that every node runs before relaying it.
+	///
+	/// Each such transaction costs a full proof verification, and `BAD_TRANSACTION` would let
+	/// one peer force several hundred thousand of them before `BANNED_THRESHOLD` (about
+	/// -1.52e9) is reached. Three of these cross it. Same magnitude sync uses for a block that
+	/// fails verification.
+	pub const UNVERIFIABLE_PROOF: Rep = Rep::new(-(1 << 29), "Unverifiable proof");
 }
 
 struct Metrics {
@@ -482,6 +490,8 @@ where
 				self.network.report_peer(who, rep::ANY_TRANSACTION_REFUND),
 			TransactionImport::NewGood => self.network.report_peer(who, rep::GOOD_TRANSACTION),
 			TransactionImport::Bad => self.network.report_peer(who, rep::BAD_TRANSACTION),
+			TransactionImport::UnverifiableProof =>
+				self.network.report_peer(who, rep::UNVERIFIABLE_PROOF),
 			TransactionImport::None => {},
 		}
 	}
@@ -606,8 +616,10 @@ where
 mod tests {
 	use super::*;
 	use sc_network::{
-		config::MultiaddrWithPeerId, service::traits::MessageSink, Event, Multiaddr,
-		ReputationChange,
+		config::MultiaddrWithPeerId,
+		peer_store::{PeerStore, PeerStoreHandle},
+		service::traits::MessageSink,
+		Event, Multiaddr, ReputationChange,
 	};
 	use sp_runtime::testing::{Block as RawBlock, MockCallU64, TestXt};
 	use std::{
@@ -697,8 +709,17 @@ mod tests {
 		}
 	}
 
+	/// Forwards reputation reports to a real peer store, so tests can observe bans.
 	#[derive(Debug)]
-	struct TestNetwork;
+	struct TestNetwork {
+		peer_store: PeerStoreHandle,
+	}
+
+	impl TestNetwork {
+		fn new() -> Self {
+			Self { peer_store: PeerStore::new(Vec::new(), None).handle() }
+		}
+	}
 
 	#[async_trait::async_trait]
 	impl NetworkPeers for TestNetwork {
@@ -714,7 +735,9 @@ mod tests {
 			unimplemented!();
 		}
 
-		fn report_peer(&self, _peer_id: PeerId, _cost_benefit: ReputationChange) {}
+		fn report_peer(&self, peer_id: PeerId, cost_benefit: ReputationChange) {
+			self.peer_store.report_peer(peer_id, cost_benefit);
+		}
 
 		fn peer_reputation(&self, _peer_id: &PeerId) -> i32 {
 			unimplemented!();
@@ -870,7 +893,7 @@ mod tests {
 				.fuse(),
 			pending_transactions: FuturesUnordered::new(),
 			pending_transactions_peers: HashMap::new(),
-			network: TestNetwork,
+			network: TestNetwork::new(),
 			sync: TestSync,
 			sync_event_stream: (Box::pin(stream::pending::<SyncEvent>())
 				as Pin<Box<dyn Stream<Item = SyncEvent> + Send>>)
@@ -952,6 +975,36 @@ mod tests {
 		let state = harness.sink_state.lock().unwrap();
 		assert_eq!(state.clogged_sends, 0);
 		assert_eq!(state.total_sent as u64, pool_size);
+	}
+
+	/// Every proof a peer relays that fails verification costs this node a full verify. The
+	/// ordinary bad-transaction penalty would need hundreds of thousands of them to reach the
+	/// ban threshold, so the peer must instead be banned after a few.
+	#[test]
+	fn unverifiable_proofs_ban_the_sender_on_the_third_failure() {
+		let mut harness = test_harness(1);
+		let peer_store = harness.handler.network.peer_store.clone();
+
+		let flooder = PeerId::random();
+		for _ in 0..2 {
+			harness
+				.handler
+				.on_handle_transaction_import(flooder, TransactionImport::UnverifiableProof);
+		}
+		assert!(!peer_store.is_banned(&flooder), "two failures must not ban yet");
+
+		harness
+			.handler
+			.on_handle_transaction_import(flooder, TransactionImport::UnverifiableProof);
+		assert!(peer_store.is_banned(&flooder), "the third failure must ban the sender");
+
+		// An ordinary invalid transaction keeps the ordinary penalty.
+		let other = PeerId::random();
+		for _ in 0..3 {
+			harness.handler.on_handle_transaction_import(other, TransactionImport::Bad);
+		}
+		assert!(!peer_store.is_banned(&other));
+		assert_eq!(peer_store.peer_reputation(&other), 3 * rep::BAD_TRANSACTION.value);
 	}
 
 	#[test]
