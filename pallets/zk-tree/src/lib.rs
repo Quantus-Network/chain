@@ -327,7 +327,7 @@ pub mod pallet {
 		/// - the first and last leaves prove against `Root`, which ties `Leaves`, `Nodes` and
 		///   `Root` together along both edges of the tree.
 		///
-		/// Deliberately does not rehash the whole tree: that is linear in the number of leaves.
+		/// Walks every leaf key but deliberately does not rehash the whole tree.
 		pub fn do_try_state() -> Result<(), sp_runtime::TryRuntimeError> {
 			use sp_runtime::DispatchError::Other;
 
@@ -347,10 +347,13 @@ pub mod pallet {
 				depth == 0 || tree::capacity_at_depth(depth - 1) < leaf_count,
 				Other("tree is deeper than the leaf count requires")
 			);
-			ensure!(
-				!Leaves::<T>::contains_key(leaf_count),
-				Other("leaf stored at or beyond LeafCount")
-			);
+
+			let mut stored_leaves = 0u64;
+			for leaf_index in Leaves::<T>::iter_keys() {
+				ensure!(leaf_index < leaf_count, Other("leaf stored at or beyond LeafCount"));
+				stored_leaves += 1;
+			}
+			ensure!(stored_leaves == leaf_count, Other("leaf missing below LeafCount"));
 
 			if leaf_count == 0 {
 				ensure!(Root::<T>::get() == tree::empty_hash(), Other("empty tree has a root"));
@@ -359,7 +362,7 @@ pub mod pallet {
 
 			for leaf_index in [0, leaf_count - 1] {
 				let leaf =
-					Leaves::<T>::get(leaf_index).ok_or(Other("leaf missing below LeafCount"))?;
+					Leaves::<T>::get(leaf_index).ok_or(Other("stored leaf does not decode"))?;
 				let proof = Self::get_merkle_proof(leaf_index)
 					.map_err(|_| Other("no merkle proof for a settled leaf"))?;
 				ensure!(
