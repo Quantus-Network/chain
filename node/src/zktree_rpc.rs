@@ -200,14 +200,16 @@ pub const ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL: &str = "ZkTreeApi_get_merkle_pro
 ///   sc-rpc-spec-v2's `archive_v1_call`), so `check_if_safe` cannot close this; the check has to
 ///   happen here, before the executor loads state. This exception is why the gate does not call
 ///   [`is_runtime_call_allowed`] first: that helper does not allow the proof.
-/// * Other APIs on the shared allowlist, including `TaggedTransactionQueue_validate_transaction`,
-///   run at the caller's chosen block. Calls that decode a caller-supplied extrinsic or call are
-///   refused above [`sc_rpc_spec_v2::runtime_call_policy::MAX_PUBLIC_FEE_QUERY_INPUT_LEN`] (error
-///   9010), the payment RPC's pre-decode cap: the JSON-RPC request-body limit alone admits inputs
-///   larger than any block can include.
+/// * Other APIs on the shared allowlist run at the caller's chosen block.
+///   `TaggedTransactionQueue_validate_transaction` is not among them: wormhole admission runs the
+///   full ZK verify, and this path does not enter the pool. Calls that decode a caller-supplied
+///   extrinsic or call are refused above
+///   [`sc_rpc_spec_v2::runtime_call_policy::MAX_PUBLIC_FEE_QUERY_INPUT_LEN`] (error 9010), the
+///   payment RPC's pre-decode cap: the JSON-RPC request-body limit alone admits inputs larger than
+///   any block can include.
 /// * Every other runtime API is rejected, which closes the unauthenticated griefing/DoS vector:
-///   heavy unmetered APIs such as `GenesisBuilder_build_state` and `BlockBuilder_apply_extrinsic`
-///   are no longer reachable by the public.
+///   heavy unmetered APIs such as `GenesisBuilder_build_state`, `BlockBuilder_apply_extrinsic`, and
+///   `TaggedTransactionQueue_validate_transaction` are no longer reachable by the public.
 ///
 /// The RPC-v2 `chainHead_v1_call` reaches the same executor only at blocks the
 /// follow subscription has pinned. It applies the same allowlist and also
@@ -787,7 +789,7 @@ mod tests {
 	/// The core of the fail-closed policy: an untrusted caller may not invoke a
 	/// runtime API that is neither the windowed merkle proof nor on the
 	/// allowlist. These are the heavy, unmetered APIs (genesis build, block
-	/// apply/execute, offchain worker) that make `state_call` a remote DoS
+	/// apply/execute, offchain worker, transaction validation) that make `state_call` a remote DoS
 	/// when forwarded to an unauthenticated caller.
 	#[test]
 	fn state_call_rejects_non_allowlisted_methods_for_untrusted_callers() {
@@ -800,6 +802,7 @@ mod tests {
 			"Core_execute_block",
 			"BlockBuilder_check_inherents",
 			"OffchainWorkerApi_offchain_worker",
+			"TaggedTransactionQueue_validate_transaction",
 		] {
 			let err = resolve_runtime_call_block(&chain, method, 0, None, &caller(false))
 				.expect_err("untrusted caller must not reach a non-allowlisted runtime API");
