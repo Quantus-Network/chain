@@ -152,18 +152,19 @@ turns the node into a public-batch aggregator (`node/src/public_batch_aggregator
 It hooks the transaction pool's submission path: every bare
 `verify_private_batch` received over gossip or RPC is first run through the
 same checks a block author would apply — the runtime's `validate_transaction`,
-a `UsedNullifiers` lookup for each nullifier, and a full plonky2 verification
-in `ProofPool::push`. Proofs that pass are *claimed*: they never enter the
-transaction pool, so this node neither propagates nor authors them, and a
-claimed proof stays claimed however often it is resubmitted. Proofs that fail
-any check fall through to the normal pool untouched.
+a full plonky2 verification in `ProofPool::push`, and a `UsedNullifiers` lookup
+for each nullifier at the node's best block. Proofs that pass are *claimed*:
+they never enter the transaction pool, so this node neither propagates nor
+authors them, and a claimed proof stays claimed however often it is
+resubmitted. Proofs that fail any check fall through to the normal pool
+untouched.
 
 Claimed proofs are bucketed by `(block_hash, asset_id, volume_fee_bps)`, which
 is what a public batch requires of its inner proofs. A bucket is proved when it
 is full, or once it holds at least `--public-batch-min-proofs` proofs and its
-oldest proof is older than `--public-batch-max-wait` seconds. The resulting
-`verify_public_batch` is submitted locally with the configured aggregator
-address bound into the proof.
+oldest proof is older than `--public-batch-max-wait` seconds. One bucket is
+proved at a time, longest-waiting first. The resulting `verify_public_batch` is
+submitted locally with the configured aggregator address bound into the proof.
 
 Buckets are kept in sync with the chain: on each new best block, proofs with a
 nullifier its state records in `UsedNullifiers` are evicted, proofs older than
@@ -172,6 +173,10 @@ dropped, and buckets anchored to a block the runtime no longer accepts (it
 left the canonical chain or the block-hash window) are discarded and never
 proved. Before submitting, the aggregator re-checks each segment's nullifiers
 and skips the submission if nothing is left to settle.
+
+Custody is held in memory, and a claimed proof is never handed back to the
+transaction pool. A proof that is evicted without settling, or that is pooled
+when the node restarts, is dropped, and its submitter has to resubmit it.
 
 Watched submissions (`author_submitAndWatchExtrinsic`, which is what subxt and
 `quantus-cli` use) are not intercepted: those clients look up the extrinsic

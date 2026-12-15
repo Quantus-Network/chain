@@ -16,10 +16,16 @@
 //!
 //! 1. the runtime's own `validate_transaction` (structural checks, canonical encoding, asset / fee
 //!    / block binding, mintability);
-//! 2. a `UsedNullifiers` read for every nullifier at the submission block — valid proofs from chain
-//!    history would otherwise occupy pool slots that nothing could ever evict;
-//! 3. [`ProofPool::push`]: full ZK verification (budgeted), pool-wide nullifier dedupe, capacity
-//!    limits.
+//! 2. [`ProofPool::push`]: full ZK verification (budgeted), pool-wide nullifier dedupe, capacity
+//!    limits;
+//! 3. a `UsedNullifiers` read for every nullifier at the node's best block — valid proofs from
+//!    chain history would otherwise be pooled, and could be proved, until the next best block
+//!    evicts them.
+//!
+//! The reads come last so that only a proof verified within the pool's budget
+//! costs any. They run under the custody lock, against the block eviction
+//! reconciles with, so a proof spent on the current best block cannot be
+//! claimed behind an eviction pass.
 //!
 //! Anything that fails falls through to the normal transaction pool, so an
 //! honest proof the aggregator cannot batch still settles as a private batch.
@@ -40,12 +46,19 @@
 //! block (it left the canonical chain or the `BlockHashCount` window), or when
 //! they outlive [`AggregatorConfig::proof_expiry`].
 //!
+//! Custody is held in memory and never handed back to the transaction pool: a
+//! proof that is evicted unsettled, or pooled when the node stops, is gone, and
+//! its client has to resubmit it.
+//!
 //! # Policy
 //!
 //! One public batch is proved at a time. A bucket is eligible once it is full,
 //! or once it holds at least `min_proofs` and its oldest proof has waited
-//! `max_wait`. A bucket whose batch was already snapshot for proving is left
-//! alone for `reprove_after`, giving the submitted batch time to settle.
+//! `max_wait`. Of the eligible buckets, the one whose oldest proof has waited
+//! longest is proved first, so a claimed proof waits for what was pooled before
+//! it and not for what arrives after it. A bucket whose batch was already
+//! snapshot for proving is left alone for `reprove_after`, giving the submitted
+//! batch time to settle.
 
 mod custody;
 mod interceptor;

@@ -43,17 +43,30 @@ impl Custody {
 	}
 
 	/// Take custody of `proof`, whose bytes hash to `proof_hash` and which
-	/// spends `nullifiers`. A proof already in custody stays claimed.
+	/// spends `nullifiers`, unless `settled` finds one of them spent. A proof
+	/// already in custody stays claimed.
 	pub fn claim(
 		&mut self,
 		proof_hash: H256,
 		proof: Proof,
 		nullifiers: Vec<BytesDigest>,
+		settled: impl FnOnce(&[BytesDigest]) -> Result<bool, String>,
 	) -> Result<(), String> {
 		if self.claims.contains_key(&proof_hash) {
 			return Ok(());
 		}
 		let bucket = self.pool.push(proof).map_err(|e| format!("{e:#}"))?;
+		// `settled` reads chain state, so it is asked only about a proof the
+		// pool has verified within its budget.
+		let refusal = match settled(&nullifiers) {
+			Ok(false) => None,
+			Ok(true) => Some("a nullifier is already settled".to_string()),
+			Err(e) => Some(e),
+		};
+		if let Some(reason) = refusal {
+			self.pool.evict_settled(&nullifiers.iter().copied().collect());
+			return Err(reason);
+		}
 		self.claims
 			.insert(proof_hash, Claim { nullifiers, bucket, claimed_at: Instant::now() });
 		Ok(())
@@ -84,7 +97,9 @@ mod tests {
 	use super::*;
 	use crate::public_batch_aggregator::interceptor::parse_private_batch_inputs;
 	use pallet_wormhole::{circuit_config, embedded_artifacts};
+	use plonky2::field::types::Field;
 	use qp_wormhole_aggregator::{common::utils::load_verifier_data_from_bytes, pool::PoolLimits};
+	use qp_zk_circuits_common::circuit::F;
 
 	const PRIVATE_BATCH_PROOF_HEX: &str =
 		include_str!("../../../pallets/wormhole/test-data/private_batch.hex");
@@ -111,15 +126,23 @@ mod tests {
 		(Custody::new(pool), proof, nullifiers)
 	}
 
+	fn unspent(_: &[BytesDigest]) -> Result<bool, String> {
+		Ok(false)
+	}
+
+	fn never_asked(_: &[BytesDigest]) -> Result<bool, String> {
+		panic!("settlement must not be looked up for this submission")
+	}
+
 	#[test]
 	fn resubmitted_proof_stays_claimed() {
 		let (mut custody, proof, nullifiers) = custody_and_proof();
 		let proof_hash = H256::repeat_byte(1);
 
 		custody
-			.claim(proof_hash, proof.clone(), nullifiers.clone())
+			.claim(proof_hash, proof.clone(), nullifiers.clone(), unspent)
 			.expect("first submission");
-		custody.claim(proof_hash, proof, nullifiers).expect("resubmission");
+		custody.claim(proof_hash, proof, nullifiers, never_asked).expect("resubmission");
 		assert_eq!(custody.pool().len(), 1);
 	}
 
@@ -128,10 +151,39 @@ mod tests {
 		let (mut custody, proof, nullifiers) = custody_and_proof();
 
 		custody
-			.claim(H256::repeat_byte(1), proof.clone(), nullifiers.clone())
+			.claim(H256::repeat_byte(1), proof.clone(), nullifiers.clone(), unspent)
 			.expect("claimed");
-		assert!(custody.claim(H256::repeat_byte(2), proof, nullifiers).is_err());
+		assert!(custody.claim(H256::repeat_byte(2), proof, nullifiers, never_asked).is_err());
 		assert_eq!(custody.pool().len(), 1);
+	}
+
+	#[test]
+	fn settled_proof_is_refused() {
+		let (mut custody, proof, nullifiers) = custody_and_proof();
+		let proof_hash = H256::repeat_byte(1);
+
+		assert!(custody
+			.claim(proof_hash, proof.clone(), nullifiers.clone(), |_| Ok(true))
+			.is_err());
+		assert!(custody
+			.claim(proof_hash, proof.clone(), nullifiers.clone(), |_| Err("unreadable".into()))
+			.is_err());
+		assert!(custody.pool().is_empty());
+
+		// A refusal that left the proof pooled or claimed would not pool it now.
+		custody.claim(proof_hash, proof, nullifiers, unspent).expect("claimed");
+		assert_eq!(custody.pool().len(), 1);
+	}
+
+	#[test]
+	fn invalid_proof_costs_no_settlement_lookup() {
+		let (mut custody, mut proof, nullifiers) = custody_and_proof();
+		*proof.public_inputs.last_mut().expect("fixture has public inputs") += F::ONE;
+
+		let refusal = custody
+			.claim(H256::repeat_byte(1), proof, nullifiers, never_asked)
+			.expect_err("tampered proof is refused");
+		assert!(refusal.contains("verification failed"), "got: {refusal}");
 	}
 
 	#[test]
@@ -139,14 +191,16 @@ mod tests {
 		let (mut custody, proof, nullifiers) = custody_and_proof();
 		let proof_hash = H256::repeat_byte(1);
 		let spent = nullifiers[0];
-		custody.claim(proof_hash, proof.clone(), nullifiers.clone()).expect("claimed");
+		custody
+			.claim(proof_hash, proof.clone(), nullifiers.clone(), unspent)
+			.expect("claimed");
 
 		assert_eq!(custody.evict(|_| false), 0);
 		assert_eq!(custody.evict(|claim| claim.nullifiers.contains(&spent)), 1);
 		assert!(custody.pool().is_empty());
 
 		// A claim that outlived its proof would answer this without pooling anything.
-		custody.claim(proof_hash, proof, nullifiers).expect("claimed again");
+		custody.claim(proof_hash, proof, nullifiers, unspent).expect("claimed again");
 		assert_eq!(custody.pool().len(), 1);
 	}
 }

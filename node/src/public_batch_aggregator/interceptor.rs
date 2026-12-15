@@ -8,6 +8,7 @@ use quantus_runtime::{opaque::Block, RuntimeCall, UncheckedExtrinsic};
 use sc_transaction_pool::{Interception, SubmissionInterceptor};
 use sc_transaction_pool_api::TransactionSource;
 use sp_api::ProvideRuntimeApi;
+use sp_blockchain::HeaderBackend;
 use sp_core::H256;
 use sp_runtime::{generic::Preamble, traits::Block as BlockT};
 use sp_transaction_pool::runtime_api::TaggedTransactionQueue;
@@ -81,7 +82,6 @@ impl SubmissionInterceptor<Block> for PrivateBatchInterceptor {
 			Err(e) => return self.decline(&format!("validate_transaction failed: {e}")),
 		}
 
-		// 2. Nullifiers must be unspent; the pool only dedupes against itself.
 		let proof = match Proof::from_bytes(proof_bytes, &self.aggregator.private_batch_common) {
 			Ok(proof) => proof,
 			Err(e) => return self.decline(&format!("proof does not deserialize: {e}")),
@@ -90,19 +90,20 @@ impl SubmissionInterceptor<Block> for PrivateBatchInterceptor {
 			Ok(inputs) => inputs,
 			Err(e) => return self.decline(&e),
 		};
-		match any_nullifier_used(&self.client, at, &inputs.nullifiers) {
-			Ok(false) => {},
-			Ok(true) => return self.decline("a nullifier is already settled"),
-			Err(e) => return self.decline(&e),
-		}
 
-		// 3. Verify and pool. Recursive verification is ~10-20ms, so keep it
-		// off the async executor.
+		// 2. Verify and pool, 3. unless a nullifier is spent. Recursive
+		// verification is ~10-20ms, so keep it off the async executor.
 		let aggregator = self.aggregator.clone();
+		let client = self.client.clone();
 		let nullifiers = inputs.nullifiers.clone();
 		let claimed = tokio::task::spawn_blocking(move || {
 			let mut custody = aggregator.custody.lock();
-			let result = custody.claim(proof_hash, proof, nullifiers);
+			// The best block is read under the lock, like `on_new_best` does, so
+			// the proof is checked against a block no older than the one the
+			// pool was last reconciled with.
+			let result = custody.claim(proof_hash, proof, nullifiers, |nullifiers| {
+				any_nullifier_used(&client, client.info().best_hash, nullifiers)
+			});
 			aggregator.update_pool_gauges(custody.pool());
 			result
 		})

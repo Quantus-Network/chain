@@ -193,7 +193,8 @@ fn eligible(stats: &BucketStats, cfg: &AggregatorConfig) -> bool {
 	stats.is_full() || (stats.num_proofs >= cfg.min_proofs && stats.oldest_age >= cfg.max_wait)
 }
 
-/// Pick the most valuable eligible bucket and prove it on a blocking task.
+/// Pick the eligible bucket that has waited longest and prove it on a
+/// blocking task.
 fn maybe_prove(
 	aggregator: &Arc<Aggregator>,
 	client: &Arc<FullClient>,
@@ -215,7 +216,7 @@ fn maybe_prove(
 			.filter(|stats| {
 				eligible(stats, &aggregator.config) && anchor_accepted(client, best, &stats.key)
 			})
-			.max_by_key(|stats| (stats.is_full(), stats.total_volume, stats.oldest_age));
+			.max_by_key(|stats| stats.oldest_age);
 		candidate.and_then(|stats| custody.snapshot_batch(&stats.key).map(|proofs| (stats, proofs)))
 	};
 	let Some((stats, proofs)) = snapshot else {
