@@ -50,10 +50,6 @@ features = ["derive"]
 package = "parity-scale-codec"
 version = "3.7.5"
 
-[dependencies.fork-tree]
-default-features = true
-version = "13.0.1"
-
 [dependencies.futures]
 version = "0.3.31"
 

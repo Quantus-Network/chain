@@ -462,6 +462,7 @@ where
 	W: Fn(&K) -> Vec<u8>,
 {
 	let file_path = file.as_ref();
+	warn_secret_file_permissions(file_path);
 	std::fs::read(file_path)
 		.and_then(|mut sk_bytes| {
 			parse(&mut sk_bytes).map_err(|e| {
@@ -484,6 +485,31 @@ where
 			}
 		})
 }
+
+/// Warns when an existing secret key file is readable by group or others.
+///
+/// A key file written by an older release, restored from a backup or copied by hand can be
+/// readable by other users. The mode is left as the operator set it.
+#[cfg(unix)]
+fn warn_secret_file_permissions(path: &Path) {
+	use std::os::unix::fs::PermissionsExt;
+
+	let Ok(metadata) = fs::metadata(path) else { return };
+	let mode = metadata.permissions().mode() & 0o777;
+	if !metadata.is_file() || mode & 0o077 == 0 {
+		return;
+	}
+
+	log::warn!(
+		target: "sub-libp2p",
+		"Secret key file {} has mode {:04o}; it should be 0600",
+		path.display(),
+		mode,
+	);
+}
+
+#[cfg(not(unix))]
+fn warn_secret_file_permissions(_path: &Path) {}
 
 /// Write secret bytes to a file.
 fn write_secret_file<P>(path: P, sk_bytes: &[u8]) -> io::Result<()>
@@ -591,9 +617,6 @@ pub struct NetworkConfiguration {
 	/// Maximum number of blocks per request.
 	pub max_blocks_per_request: u32,
 
-	/// Number of peers that need to be connected before warp sync is started.
-	pub min_peers_to_start_warp_sync: Option<usize>,
-
 	/// Initial syncing mode.
 	pub sync_mode: SyncMode,
 
@@ -650,7 +673,6 @@ impl NetworkConfiguration {
 			idle_connection_timeout: DEFAULT_IDLE_CONNECTION_TIMEOUT,
 			max_parallel_downloads: 5,
 			max_blocks_per_request: 64,
-			min_peers_to_start_warp_sync: None,
 			sync_mode: SyncMode::Full,
 			enable_dht_random_walk: true,
 			allow_non_globals_in_dht: false,
@@ -915,6 +937,24 @@ mod tests {
 		let kp1 = NodeKeyConfig::Dilithium(Secret::File(file.clone())).into_keypair().unwrap();
 		let kp2 = NodeKeyConfig::Dilithium(Secret::File(file.clone())).into_keypair().unwrap();
 		assert!(file.is_file() && secret_bytes(&kp1) == secret_bytes(&kp2))
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn existing_secret_file_keeps_its_permissions() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+		let tmp = tempdir_with_prefix("x");
+		let file = tmp.path().join("x");
+
+		let kp1 = NodeKeyConfig::Dilithium(Secret::File(file.clone())).into_keypair().unwrap();
+		assert_eq!(mode(&file), 0o600);
+
+		fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+		let kp2 = NodeKeyConfig::Dilithium(Secret::File(file.clone())).into_keypair().unwrap();
+		assert_eq!(mode(&file), 0o644);
+		assert_eq!(secret_bytes(&kp1), secret_bytes(&kp2));
 	}
 
 	#[test]

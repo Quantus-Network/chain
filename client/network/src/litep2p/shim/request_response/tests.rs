@@ -43,26 +43,46 @@ use std::{collections::HashMap, sync::Arc, task::Poll};
 
 /// Create `litep2p` for testing.
 async fn make_litep2p() -> (Litep2p, RequestResponseHandle) {
+	make_litep2p_with_timeout(std::time::Duration::from_secs(5)).await
+}
+
+/// Create `litep2p` for testing with a request timeout of `timeout`.
+async fn make_litep2p_with_timeout(
+	timeout: std::time::Duration,
+) -> (Litep2p, RequestResponseHandle) {
 	let (config, handle) = ConfigBuilder::new(litep2p::ProtocolName::from("/protocol/1"))
 		.with_max_size(1024)
+		.with_timeout(timeout)
 		.build();
+	(make_litep2p_with_config(config), handle)
+}
 
-	(
-		Litep2p::new(
-			Litep2pConfigBuilder::new()
-				.with_request_response_protocol(config)
-				.with_tcp(TcpConfig {
-					listen_addresses: vec![
-						"/ip4/0.0.0.0/tcp/0".parse().unwrap(),
-						"/ip6/::/tcp/0".parse().unwrap(),
-					],
-					..Default::default()
-				})
-				.build(),
-		)
-		.unwrap(),
-		handle,
+/// Create `litep2p` for testing with a tighter request limit than the codec's.
+async fn make_litep2p_with_request_limit(
+	max_size: usize,
+	max_request_size: usize,
+) -> (Litep2p, RequestResponseHandle) {
+	let (config, handle) = ConfigBuilder::new(litep2p::ProtocolName::from("/protocol/1"))
+		.with_max_size(max_size)
+		.with_max_request_size(max_request_size)
+		.build();
+	(make_litep2p_with_config(config), handle)
+}
+
+fn make_litep2p_with_config(config: litep2p::protocol::request_response::Config) -> Litep2p {
+	Litep2p::new(
+		Litep2pConfigBuilder::new()
+			.with_request_response_protocol(config)
+			.with_tcp(TcpConfig {
+				listen_addresses: vec![
+					"/ip4/0.0.0.0/tcp/0".parse().unwrap(),
+					"/ip6/::/tcp/0".parse().unwrap(),
+				],
+				..Default::default()
+			})
+			.build(),
 	)
+	.unwrap()
 }
 
 // connect two `litep2p` instances together
@@ -300,6 +320,62 @@ async fn too_many_inbound_requests() {
 }
 
 #[tokio::test]
+async fn request_above_the_request_limit_is_rejected_before_it_is_read() {
+	// The codec allows 1 KiB in either direction, but the server only accepts
+	// requests up to 16 bytes.
+	let (mut litep2p1, handle1) = make_litep2p_with_request_limit(1024, 16).await;
+	let (mut litep2p2, mut handle2) = make_litep2p().await;
+	let peer1 = *litep2p1.local_peer_id();
+
+	connect_peers(&mut litep2p1, &mut litep2p2).await;
+
+	let (outbound_tx, outbound_rx) = tracing_unbounded("outbound-request", 1000);
+	let senders = HashMap::from_iter([(ProtocolName::from("/protocol/1"), outbound_tx)]);
+	let (tx, rx) = async_channel::bounded(4);
+
+	let protocol = RequestResponseProtocol::new(
+		ProtocolName::from("/protocol/1"),
+		handle1,
+		Arc::new(peerstore_handle_test()),
+		Some(tx),
+		outbound_rx,
+		senders,
+		None,
+	);
+
+	tokio::spawn(protocol.run());
+	tokio::spawn(async move { while let Some(_) = litep2p1.next_event().await {} });
+	tokio::spawn(async move { while let Some(_) = litep2p2.next_event().await {} });
+
+	// A 17-byte request is within the codec limit but above the request limit.
+	let oversized = handle2.send_request(peer1, vec![0u8; 17], DialOptions::Reject).await.unwrap();
+
+	match handle2.next().await {
+		Some(RequestResponseEvent::RequestFailed { peer, request_id, error }) => {
+			assert_eq!(peer, peer1);
+			assert_eq!(request_id, oversized);
+			assert_eq!(
+				error,
+				RequestResponseError::Rejected(
+					litep2p::protocol::request_response::RejectReason::SubstreamClosed
+				)
+			);
+		},
+		event => panic!("invalid event: {event:?}"),
+	}
+	assert!(rx.try_recv().is_err(), "oversized request must not reach the handler");
+
+	// A request at the limit is delivered to the handler.
+	handle2.send_request(peer1, vec![0u8; 16], DialOptions::Reject).await.unwrap();
+
+	let request = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+		.await
+		.expect("request at the limit to be delivered")
+		.unwrap();
+	assert_eq!(request.payload, vec![0u8; 16]);
+}
+
+#[tokio::test]
 async fn feedback_works() {
 	let (mut litep2p1, handle1) = make_litep2p().await;
 	let (mut litep2p2, mut handle2) = make_litep2p().await;
@@ -364,6 +440,83 @@ async fn feedback_works() {
 		},
 		event => panic!("invalid event: {event:?}"),
 	}
+}
+
+/// When litep2p gives up on an inbound request before the handler answers, the
+/// handler's response channel is cancelled so it can skip the request instead of
+/// producing a response nobody will receive.
+#[tokio::test]
+async fn expired_inbound_request_cancels_the_handlers_response_channel() {
+	let timeout = std::time::Duration::from_millis(200);
+	let (mut litep2p1, handle1) = make_litep2p_with_timeout(timeout).await;
+	let (mut litep2p2, mut handle2) = make_litep2p_with_timeout(timeout).await;
+
+	let peer1 = *litep2p1.local_peer_id();
+	let peer2 = *litep2p2.local_peer_id();
+
+	connect_peers(&mut litep2p1, &mut litep2p2).await;
+
+	let (outbound_tx, outbound_rx) = tracing_unbounded("outbound-request", 1000);
+	let senders = HashMap::from_iter([(ProtocolName::from("/protocol/1"), outbound_tx)]);
+	let (tx, rx) = async_channel::bounded(4);
+
+	let protocol = RequestResponseProtocol::new(
+		ProtocolName::from("/protocol/1"),
+		handle1,
+		Arc::new(peerstore_handle_test()),
+		Some(tx),
+		outbound_rx,
+		senders,
+		None,
+	);
+
+	tokio::spawn(protocol.run());
+	tokio::spawn(async move { while let Some(_) = litep2p1.next_event().await {} });
+	tokio::spawn(async move { while let Some(_) = litep2p2.next_event().await {} });
+
+	let request_id = handle2
+		.send_request(peer1, vec![1, 2, 3, 4], DialOptions::Reject)
+		.await
+		.unwrap();
+
+	// The handler takes the request off the queue but does not answer it.
+	let pending_response = match rx.recv().await {
+		Ok(IncomingRequest { peer, payload, pending_response }) => {
+			assert_eq!(peer, peer2.into());
+			assert_eq!(payload, vec![1, 2, 3, 4]);
+			assert!(!pending_response.is_canceled());
+			pending_response
+		},
+		event => panic!("invalid event: {event:?}"),
+	};
+
+	// The requester gives up on the request after the timeout.
+	match handle2.next().await {
+		Some(RequestResponseEvent::RequestFailed { peer, request_id: failed, error }) => {
+			assert_eq!(peer, peer1);
+			assert_eq!(request_id, failed);
+			assert_eq!(error, RequestResponseError::Timeout);
+		},
+		event => panic!("invalid event: {event:?}"),
+	}
+
+	// So does the responder, which tells the handler by dropping its channel.
+	tokio::time::timeout(std::time::Duration::from_secs(5), async {
+		while !pending_response.is_canceled() {
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("the handler's response channel is cancelled once the request expired");
+
+	// A late answer is dropped.
+	assert!(pending_response
+		.send(OutgoingResponse {
+			result: Ok(vec![5, 6, 7, 8]),
+			reputation_changes: Vec::new(),
+			sent_feedback: None,
+		})
+		.is_err());
 }
 
 #[tokio::test]

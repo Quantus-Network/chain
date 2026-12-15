@@ -20,14 +20,14 @@
 
 use crate::{
 	addresses::PublicAddresses,
-	crypto::dilithium::Keypair,
+	crypto::noise::AuthenticKeypair,
 	error::ImmediateDialError,
 	executor::Executor,
 	protocol::ProtocolSet,
 	transport::manager::{
 		address::AddressRecord,
 		peer_state::StateDialResult,
-		types::{PeerContext, SupportedTransport},
+		types::{evict_idle_peers, limit_idle_peers, PeerContext, SupportedTransport},
 		ProtocolContext, TransportManagerEvent, LOG_TARGET,
 	},
 	types::{protocol::ProtocolName, ConnectionId},
@@ -223,13 +223,56 @@ impl TransportManagerHandle {
 
 	/// Add one or more known addresses for peer.
 	///
-	/// If peer doesn't exist, it will be added to known peers.
+	/// If peer doesn't exist, it will be added to known peers. Only a bounded number of such
+	/// peers is remembered while they are neither connected nor being dialed, so the peer may be
+	/// forgotten again. Use [`Self::add_pinned_address`] for peers that must stay dialable.
 	///
 	/// Returns the number of added addresses after non-supported transports were filtered out.
 	pub fn add_known_address(
 		&mut self,
 		peer: &PeerId,
 		addresses: impl Iterator<Item = Multiaddr>,
+	) -> usize {
+		self.add_addresses(peer, addresses, false)
+	}
+
+	/// Add one or more known addresses for peer and pin the peer.
+	///
+	/// A pinned peer is never evicted, so this must only be used for peers chosen by the local
+	/// node (reserved and boot nodes), never for addresses learned from the network.
+	///
+	/// Returns the number of added addresses after non-supported transports were filtered out.
+	pub fn add_pinned_address(
+		&mut self,
+		peer: &PeerId,
+		addresses: impl Iterator<Item = Multiaddr>,
+	) -> usize {
+		self.add_addresses(peer, addresses, true)
+	}
+
+	/// Pin the peer, whether or not an address is known for it.
+	///
+	/// Addresses that are learned for the peer later are then kept as well. As with
+	/// [`Self::add_pinned_address`], this must only be used for peers chosen by the local node.
+	pub fn pin_peer(&mut self, peer: &PeerId) {
+		self.peers.write().entry(*peer).or_default().pinned = true;
+	}
+
+	/// Unpin the peer, after which it is only remembered within the idle peer limit.
+	pub fn unpin_peer(&mut self, peer: &PeerId) {
+		let mut peers = self.peers.write();
+
+		if let Some(context) = peers.get_mut(peer) {
+			context.pinned = false;
+			limit_idle_peers(&mut peers, peer);
+		}
+	}
+
+	fn add_addresses(
+		&mut self,
+		peer: &PeerId,
+		addresses: impl Iterator<Item = Multiaddr>,
+		pinned: bool,
 	) -> usize {
 		let mut peer_addresses = HashSet::new();
 
@@ -273,8 +316,19 @@ impl TransportManagerHandle {
 			"add known addresses",
 		);
 
+		// Nothing dialable was provided, so there is no reason to start tracking the peer.
+		if peer_addresses.is_empty() {
+			return 0;
+		}
+
 		let mut peers = self.peers.write();
+
+		if !pinned && !peers.contains_key(peer) {
+			evict_idle_peers(&mut peers);
+		}
+
 		let entry = peers.entry(*peer).or_default();
+		entry.pinned |= pinned;
 
 		// All addresses should be valid at this point, since the peer ID was either added or
 		// double checked.
@@ -295,7 +349,7 @@ impl TransportManagerHandle {
 
 		{
 			let peers = self.peers.read();
-			let Some(PeerContext { state, addresses }) = peers.get(peer) else {
+			let Some(PeerContext { state, addresses, .. }) = peers.get(peer) else {
 				return Err(ImmediateDialError::NoAddressAvailable);
 			};
 
@@ -361,7 +415,7 @@ impl TransportManagerHandle {
 }
 
 pub struct TransportHandle {
-	pub keypair: Keypair,
+	pub authentic_keypair: Arc<AuthenticKeypair>,
 	pub tx: Sender<TransportManagerEvent>,
 	pub protocols: HashMap<ProtocolName, ProtocolContext>,
 	pub next_connection_id: Arc<AtomicUsize>,
@@ -610,6 +664,7 @@ mod tests {
 							.with(Protocol::P2p(peer.into()))]
 						.into_iter(),
 					),
+					pinned: false,
 				},
 			);
 			drop(peers);
@@ -652,6 +707,7 @@ mod tests {
 							.with(Protocol::P2p(peer.into()))]
 						.into_iter(),
 					),
+					pinned: false,
 				},
 			);
 			drop(peers);
@@ -679,6 +735,7 @@ mod tests {
 				PeerContext {
 					state: PeerState::Disconnected { dial_record: None },
 					addresses: AddressStore::new(),
+					pinned: false,
 				},
 			);
 			drop(peers);
@@ -720,6 +777,7 @@ mod tests {
 							.with(Protocol::P2p(peer.into()))]
 						.into_iter(),
 					),
+					pinned: false,
 				},
 			);
 			drop(peers);

@@ -29,8 +29,13 @@ pub enum Error {
 	/// The provided block hash is invalid.
 	#[error("Invalid block hash")]
 	InvalidBlock,
-	/// The follow subscription was started with `withRuntime` set to `false`.
-	#[error("The `chainHead_follow` subscription was started with `withRuntime` set to `false`")]
+	/// A `chainHead_v1_call` was refused. The string is the client-visible reason.
+	///
+	/// Code `-32802` is the spec error for a follow subscription started with
+	/// `withRuntime` set to `false`. That path supplies that sentence. The
+	/// public allowlist uses [`Error::InvalidParam`] (`-32602`) so a client does
+	/// not read an allowlist refusal as "re-follow with withRuntime".
+	#[error("{0}")]
 	InvalidRuntimeCall(String),
 	/// Wait-for-continue event not generated.
 	#[error("Wait for continue event was not generated for the subscription")]
@@ -90,5 +95,28 @@ impl From<Error> for ErrorObject<'static> {
 			Error::InternalError(_) =>
 				ErrorObject::owned(json_rpc_spec::INTERNAL_ERROR, msg, None::<()>),
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn invalid_runtime_call_keeps_the_supplied_reason() {
+		let denied = Error::InvalidRuntimeCall(
+			"runtime API `GenesisBuilder_build_state` is not available to untrusted callers"
+				.to_string(),
+		);
+		let object = ErrorObject::from(denied);
+		assert_eq!(object.code(), rpc_spec_v2::INVALID_RUNTIME_CALL);
+		assert!(object.message().contains("untrusted callers"));
+
+		let without_runtime = Error::InvalidRuntimeCall(
+			"The `chainHead_follow` subscription was started with `withRuntime` set to `false`"
+				.to_string(),
+		);
+		let object = ErrorObject::from(without_runtime);
+		assert!(object.message().contains("withRuntime"));
 	}
 }
