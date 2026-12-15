@@ -752,6 +752,10 @@ where
 	/// Maintenance validates what the mempool holds on the shared validation workers, before
 	/// the view that block building waits for exists. A transaction submitted over RPC must
 	/// therefore have passed a validation on the RPC workers by the time it is stored.
+	///
+	/// As a submission to the views does, it passes if any active view accepts it. The views
+	/// are tried one after another until one does. Without an active view it is validated at
+	/// `at`.
 	async fn validate_rpc_submission(
 		&self,
 		at: Block::Hash,
@@ -761,21 +765,44 @@ where
 		if !is_rpc_submission() {
 			return Ok(());
 		}
-		let validity = self
-			.api
-			.validate_transaction(at, source, xt.clone(), ValidateTransactionPriority::Submitted)
-			.await;
-		match validity {
-			Ok(Ok(_)) => Ok(()),
-			Ok(Err(TransactionValidityError::Invalid(error))) =>
-				Err(TxPoolApiError::InvalidTransaction(error)),
-			Ok(Err(TransactionValidityError::Unknown(error))) =>
-				Err(TxPoolApiError::UnknownTransaction(error)),
-			Err(error) => {
-				debug!(target: LOG_TARGET, ?at, %error, "fatp::validate_rpc_submission failed");
-				Err(TxPoolApiError::UnknownTransaction(UnknownTransaction::CannotLookup))
-			},
+		let validate_at = |block| async move {
+			let validity = self
+				.api
+				.validate_transaction(
+					block,
+					source,
+					xt.clone(),
+					ValidateTransactionPriority::Submitted,
+				)
+				.await;
+			match validity {
+				Ok(Ok(_)) => Ok(()),
+				Ok(Err(TransactionValidityError::Invalid(error))) =>
+					Err(TxPoolApiError::InvalidTransaction(error)),
+				Ok(Err(TransactionValidityError::Unknown(error))) =>
+					Err(TxPoolApiError::UnknownTransaction(error)),
+				Err(error) => {
+					debug!(target: LOG_TARGET, ?block, %error, "fatp::validate_rpc_submission failed");
+					Err(TxPoolApiError::UnknownTransaction(UnknownTransaction::CannotLookup))
+				},
+			}
+		};
+		let mut views = self
+			.view_store
+			.active_views
+			.read()
+			.keys()
+			.copied()
+			.collect::<Vec<_>>()
+			.into_iter();
+		let mut validity = validate_at(views.next().unwrap_or(at)).await;
+		for view in views {
+			if validity.is_ok() {
+				break;
+			}
+			validity = validate_at(view).await;
 		}
+		validity
 	}
 
 	/// Refer to [`Self::submit_and_watch`]
@@ -2339,7 +2366,7 @@ mod tests {
 	use super::*;
 	use crate::{
 		common::{
-			mock_api::{xt, MockChainApi, TestBlock, INVALID_CALL_THRESHOLD},
+			mock_api::{signed_xt, xt, MockChainApi, TestBlock, INVALID_CALL_THRESHOLD},
 			pool_scenarios,
 		},
 		rpc_submission, ValidationBudget,
@@ -2512,6 +2539,49 @@ mod tests {
 		assert!(pool.submit_one(genesis, source, invalid).await.is_ok());
 		assert_eq!(pool.mempool_len().await, (1, 0));
 		assert_eq!(api.validation_count(), 2);
+	}
+
+	/// A fork has included transactions that provide three tags, so others that provide them are
+	/// stale there, as one is whose nonce the fork has used. Another fork has not. Submitted
+	/// over RPC at the fork where they are stale, they still enter the pool for the other fork.
+	/// One that no fork accepts has been validated at each of them when it is rejected.
+	#[tokio::test]
+	async fn rpc_submission_is_admitted_if_any_active_view_accepts_it() {
+		let (pool, api) = test_pool();
+		let genesis = H256::zero();
+		let source = TransactionSource::External;
+		let [stale_fork, other_fork] = [1, 2].map(H256::from_low_u64_be);
+		api.add_block(stale_fork, genesis, [1, 2, 3].map(|tag| signed_xt(tag, 1)).to_vec());
+		api.add_block(other_fork, genesis, vec![]);
+		// The other fork comes first, or its view would take in the transactions that the
+		// retracted stale fork has included.
+		for fork in [other_fork, stale_fork] {
+			pool.maintain(ChainEvent::NewBestBlock { hash: fork, tree_route: None }).await;
+		}
+		assert_eq!(pool.active_views_count(), 2);
+		let validations = api.validation_count();
+
+		rpc_submission(async {
+			pool.submit_one(stale_fork, source, xt(1))
+				.await
+				.expect("valid at the other fork");
+			let batch = pool.submit_at(stale_fork, source, vec![xt(2)]).await;
+			assert!(batch.expect("submit_at succeeds")[0].is_ok());
+			assert!(pool.submit_and_watch(stale_fork, source, xt(3)).await.is_ok());
+		})
+		.await;
+		for submitted in [1, 2, 3].map(xt) {
+			let hash = pool.hash_of(&submitted);
+			assert!(pool.ready_at(other_fork).await.any(|ready| ready.hash == hash));
+			assert!(!pool.ready_at(stale_fork).await.any(|ready| ready.hash == hash));
+		}
+		assert_eq!(api.rpc_validation_count(), api.validation_count() - validations);
+
+		let validations = api.validation_count();
+		let invalid = xt(INVALID_CALL_THRESHOLD);
+		assert!(rpc_submission(pool.submit_one(other_fork, source, invalid)).await.is_err());
+		assert_eq!(api.validation_count() - validations, 2);
+		assert_eq!(pool.mempool_len().await, (2, 1));
 	}
 
 	#[tokio::test]

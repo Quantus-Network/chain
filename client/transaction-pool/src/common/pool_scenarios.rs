@@ -85,8 +85,7 @@ pub(crate) async fn replaced_transaction_ends_invalid<P: TestPool>(pool: &P, api
 	api.add_block(block, GENESIS, vec![signed_xt(1, 2)]);
 	api.add_block(finalized_block, block, vec![]);
 
-	let watcher = watch(pool, replaced.clone()).await;
-	api.invalidate(pool.hash_of(&replaced));
+	let watcher = watch(pool, replaced).await;
 
 	pool.maintain(new_best_block(block)).await;
 	pool.maintain(finalized(finalized_block)).await;

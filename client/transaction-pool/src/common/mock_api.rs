@@ -40,7 +40,7 @@ use sp_runtime::{
 	},
 };
 use std::{
-	collections::{HashMap, HashSet},
+	collections::HashMap,
 	sync::atomic::{AtomicUsize, Ordering},
 	time::Duration,
 };
@@ -68,7 +68,8 @@ pub(crate) fn signed_xt(value: u64, signer: u64) -> Extrinsic {
 }
 
 /// Minimal `ChainApi` mock: treats every block id as existing and validates transactions
-/// based on their call value only.
+/// based on their call value. A transaction is `Stale` at a block that includes one with its
+/// call value, which provides the same tag, and at the descendants of that block.
 #[derive(Default)]
 pub(crate) struct MockChainApi {
 	/// Number of performed `validate_transaction` calls.
@@ -83,8 +84,6 @@ pub(crate) struct MockChainApi {
 	most_validations_at_once: AtomicUsize,
 	/// Optional artificial delay applied inside `validate_transaction`.
 	validation_delay: Option<Duration>,
-	/// Transactions that fail validation as `Stale`.
-	invalidated: Mutex<HashSet<H256>>,
 	/// Known blocks: hash to parent hash and body.
 	blocks: Mutex<HashMap<H256, (H256, Vec<Extrinsic>)>>,
 }
@@ -113,11 +112,6 @@ impl MockChainApi {
 	/// Returns the highest number of `validate_transaction` calls that ran at the same time.
 	pub(crate) fn most_validations_at_once(&self) -> usize {
 		self.most_validations_at_once.load(Ordering::Relaxed)
-	}
-
-	/// Makes every later validation of the transaction fail as `Stale`.
-	pub(crate) fn invalidate(&self, hash: H256) {
-		self.invalidated.lock().insert(hash);
 	}
 
 	/// Registers a block so `block_body` and `block_header` know it.
@@ -152,7 +146,7 @@ impl graph::ChainApi for MockChainApi {
 
 	async fn validate_transaction(
 		&self,
-		_at: <Self::Block as BlockT>::Hash,
+		at: <Self::Block as BlockT>::Hash,
 		_source: TransactionSource,
 		uxt: ExtrinsicFor<Self>,
 		_priority: ValidateTransactionPriority,
@@ -169,7 +163,13 @@ impl graph::ChainApi for MockChainApi {
 		self.running_validations.fetch_sub(1, Ordering::Relaxed);
 		self.validation_count.fetch_add(1, Ordering::Relaxed);
 		let value = uxt.function.0;
-		let validity = if self.invalidated.lock().contains(&self.hash_and_length(&uxt).0) {
+		let tag_is_included = {
+			let blocks = self.blocks.lock();
+			std::iter::successors(blocks.get(&at), |(parent, _)| blocks.get(parent))
+				.flat_map(|(_, body)| body)
+				.any(|included| included.function == uxt.function)
+		};
+		let validity = if tag_is_included {
 			Err(InvalidTransaction::Stale.into())
 		} else if value >= INVALID_CALL_THRESHOLD {
 			Err(InvalidTransaction::Custom(0).into())
