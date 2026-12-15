@@ -56,15 +56,12 @@ struct Allowance {
 }
 
 impl Allowance {
-	/// Charges one validation to the bucket whose charges so far are paid for at `paid_until`.
-	/// Unless `overdraw`, only while it fits in the burst.
-	fn charge(&self, paid_until: &mut Instant, now: Instant, overdraw: bool) -> bool {
+	/// When one more validation is paid for in the bucket whose charges so far are paid for at
+	/// `paid_until`. `None` if it does not fit in the burst, unless `overdraw`.
+	fn charged(&self, paid_until: Instant, now: Instant, overdraw: bool) -> Option<Instant> {
 		let unpaid = paid_until.saturating_duration_since(now).saturating_add(self.refill_interval);
-		let charged = overdraw || unpaid <= self.refill_interval.saturating_mul(self.burst);
-		if charged {
-			*paid_until = now + unpaid;
-		}
-		charged
+		(overdraw || unpaid <= self.refill_interval.saturating_mul(self.burst))
+			.then(|| now + unpaid)
 	}
 }
 
@@ -140,23 +137,28 @@ impl ValidationBudget {
 			.then(|| SUBMISSION.scope(admitted, submission))
 	}
 
-	/// Charges one validation to the allowance of `caller` and to the budget. Unless
-	/// `overdraw`, to each only while it fits in the burst, and to the budget only if the
-	/// allowance was charged.
+	/// Charges one validation to the budget and to the allowance of `caller`. Unless
+	/// `overdraw`, only if it fits in the burst of both.
 	fn charge(&self, caller: Option<IpAddr>, now: Instant, overdraw: bool) -> bool {
-		let within_allowance = caller.is_none_or(|caller| {
+		let mut paid_until = self.paid_until.lock();
+		let Some(charged) = self.allowance.charged(*paid_until, now, overdraw) else {
+			return false;
+		};
+		if let Some(caller) = caller {
 			let mut callers = self.callers.lock();
-			let paid_until = &mut callers.paid_until;
-			// A full map forgets the callers that owe nothing and makes room for as many as
-			// it keeps, so it does this once per that many new callers.
-			if paid_until.len() == paid_until.capacity() {
-				paid_until.retain(|_, paid_until| *paid_until > now);
-				paid_until.reserve(paid_until.len().saturating_add(1));
-			}
-			self.caller_allowance
-				.charge(paid_until.entry(caller).or_insert(now), now, overdraw)
-		});
-		within_allowance && self.allowance.charge(&mut self.paid_until.lock(), now, overdraw)
+			// The callers that owe nothing are forgotten. Each of the others was charged to
+			// the budget, which so bounds their number.
+			callers.paid_until.retain(|_, paid_until| *paid_until > now);
+			let caller_paid_until = callers.paid_until.entry(caller).or_insert(now);
+			let Some(caller_charged) =
+				self.caller_allowance.charged(*caller_paid_until, now, overdraw)
+			else {
+				return false;
+			};
+			*caller_paid_until = caller_charged;
+		}
+		*paid_until = charged;
+		true
 	}
 
 	/// Waits for the turn of a validation that an admitted submission schedules, and charges
@@ -263,6 +265,23 @@ mod tests {
 	}
 
 	#[test]
+	fn submission_that_the_budget_drops_costs_its_caller_nothing() {
+		let (budget, start) = budget(2);
+		let budget = budget.with_caller_allowance(2, 100 * REFILL_INTERVAL);
+
+		assert!(budget.charge(caller(1), start, false));
+		assert!(budget.charge(caller(1), start, false));
+		for _ in 0..3 {
+			assert!(!budget.charge(caller(2), start, false), "the budget is spent");
+		}
+		assert_eq!(budget.callers.lock().paid_until.len(), 1);
+
+		let regained = start + 2 * REFILL_INTERVAL;
+		assert!(budget.charge(caller(2), regained, false));
+		assert!(budget.charge(caller(2), regained, false));
+	}
+
+	#[test]
 	fn overdrawn_validations_are_charged_to_their_caller() {
 		let (budget, start) = budget(100);
 		let budget = budget.with_caller_allowance(2, REFILL_INTERVAL);
@@ -287,10 +306,10 @@ mod tests {
 		for number in 0..1_000 {
 			budget.charge(caller(number), start, true);
 		}
-		for number in 1_000..11_000 {
+		for number in 1_000..1_010 {
 			budget.charge(caller(number), start + Duration::from_secs(3600), true);
 		}
-		assert_eq!(budget.callers.lock().paid_until.len(), 10_000);
+		assert_eq!(budget.callers.lock().paid_until.len(), 10);
 	}
 
 	#[test]
