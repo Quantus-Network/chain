@@ -8571,6 +8571,7 @@ dependencies = [
  "futures-timer",
  "hex",
  "itertools 0.11.0",
+ "libc",
  "litep2p",
  "log",
  "names",

@@ -615,17 +615,20 @@ where
 		xts: &[ExtrinsicFor<ChainApi>],
 	) -> Vec<Result<InsertionInfo<ExtrinsicHash<ChainApi>>, sc_transaction_pool_api::error::Error>>
 	{
-		let insert_futures = xts.into_iter().map(|xt| {
-			let api = self.api.clone();
-			let xt = xt.clone();
-			async move {
-				let (hash, length) = api.hash_and_length(&xt);
-				self.try_insert(hash, TxInMemPool::new_unwatched(source, xt, length, validated_at))
-					.await
-			}
-		});
+		join_all(xts.iter().map(|xt| self.push_unwatched(source, validated_at, xt.clone()))).await
+	}
 
-		join_all(insert_futures).await
+	/// Adds a new unwatched transaction to the memory pool if it does not exceed the maximum
+	/// allowed transaction count.
+	pub(super) async fn push_unwatched(
+		&self,
+		source: TransactionSource,
+		validated_at: u64,
+		xt: ExtrinsicFor<ChainApi>,
+	) -> Result<InsertionInfo<ExtrinsicHash<ChainApi>>, sc_transaction_pool_api::error::Error> {
+		let (hash, length) = self.api.hash_and_length(&xt);
+		self.try_insert(hash, TxInMemPool::new_unwatched(source, xt, length, validated_at))
+			.await
 	}
 
 	/// Adds a new watched transaction to the memory pool if it does not exceed the maximum allowed

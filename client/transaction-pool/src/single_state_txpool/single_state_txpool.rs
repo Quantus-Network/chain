@@ -486,9 +486,11 @@ where
 		is_validator: IsValidator,
 		prometheus: Option<&PrometheusRegistry>,
 		spawner: impl SpawnEssentialNamed,
+		rpc_spawner: impl SpawnEssentialNamed,
 		client: Arc<Client>,
 	) -> Self {
-		let pool_api = Arc::new(FullChainApi::new(client.clone(), prometheus, &spawner));
+		let pool_api =
+			Arc::new(FullChainApi::new(client.clone(), prometheus, &spawner, &rpc_spawner));
 		let pool = Self::with_revalidation_type(
 			options,
 			is_validator,
@@ -976,5 +978,11 @@ mod tests {
 	async fn block_transactions_report_body_positions() {
 		let (pool, api) = test_pool(Default::default());
 		pool_scenarios::block_transactions_report_body_positions(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn only_rpc_submissions_are_validated_as_such() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::only_rpc_submissions_are_validated_as_such(&pool, &api).await;
 	}
 }

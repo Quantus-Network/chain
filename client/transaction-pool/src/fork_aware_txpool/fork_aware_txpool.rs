@@ -44,8 +44,8 @@ use crate::{
 		base_pool::{TimedTransactionSource, Transaction},
 		BlockHash, ExtrinsicFor, ExtrinsicHash, IsValidator, Options, RawExtrinsicFor,
 	},
-	insert_and_log_throttled, ReadyIteratorFor, ValidateTransactionPriority, LOG_TARGET,
-	LOG_TARGET_STAT,
+	insert_and_log_throttled, is_rpc_submission, ReadyIteratorFor, ValidateTransactionPriority,
+	LOG_TARGET, LOG_TARGET_STAT,
 };
 use async_trait::async_trait;
 use futures::{
@@ -66,7 +66,9 @@ use sp_core::traits::SpawnEssentialNamed;
 use sp_runtime::{
 	generic::BlockId,
 	traits::{Block as BlockT, NumberFor},
-	transaction_validity::{TransactionTag as Tag, TransactionValidityError, ValidTransaction},
+	transaction_validity::{
+		TransactionTag as Tag, TransactionValidityError, UnknownTransaction, ValidTransaction,
+	},
 	Saturating,
 };
 use std::{
@@ -745,6 +747,37 @@ where
 		(false, pending)
 	}
 
+	/// Validates an [RPC submission](crate::rpc_submission) before it is stored in the mempool.
+	///
+	/// Maintenance validates what the mempool holds on the shared validation workers, before
+	/// the view that block building waits for exists. A transaction submitted over RPC must
+	/// therefore have passed a validation on the RPC workers by the time it is stored.
+	async fn validate_rpc_submission(
+		&self,
+		at: Block::Hash,
+		source: TransactionSource,
+		xt: &ExtrinsicFor<ChainApi>,
+	) -> Result<(), TxPoolApiError> {
+		if !is_rpc_submission() {
+			return Ok(());
+		}
+		let validity = self
+			.api
+			.validate_transaction(at, source, xt.clone(), ValidateTransactionPriority::Submitted)
+			.await;
+		match validity {
+			Ok(Ok(_)) => Ok(()),
+			Ok(Err(TransactionValidityError::Invalid(error))) =>
+				Err(TxPoolApiError::InvalidTransaction(error)),
+			Ok(Err(TransactionValidityError::Unknown(error))) =>
+				Err(TxPoolApiError::UnknownTransaction(error)),
+			Err(error) => {
+				debug!(target: LOG_TARGET, ?at, %error, "fatp::validate_rpc_submission failed");
+				Err(TxPoolApiError::UnknownTransaction(UnknownTransaction::CannotLookup))
+			},
+		}
+	}
+
 	/// Refer to [`Self::submit_and_watch`]
 	async fn submit_and_watch_inner(
 		&self,
@@ -762,6 +795,8 @@ where
 			.unwrap_or_default()
 			.into()
 			.as_u64();
+
+		self.validate_rpc_submission(at, source, &xt).await?;
 
 		let insertion = match self.mempool.push_watched(source, at_number, xt.clone()).await {
 			Ok(result) => result,
@@ -811,7 +846,11 @@ where
 			.as_u64();
 		let view_store = self.view_store.clone();
 		let xts = xts.into_iter().map(Arc::from).collect::<Vec<_>>();
-		let mempool_results = self.mempool.extend_unwatched(source, at_number, &xts).await;
+		let mempool_results = future::join_all(xts.iter().map(|xt| async move {
+			self.validate_rpc_submission(at, source, xt).await?;
+			self.mempool.push_unwatched(source, at_number, xt.clone()).await
+		}))
+		.await;
 
 		if view_store.is_empty() {
 			return Ok(mempool_results
@@ -2127,9 +2166,11 @@ where
 		is_validator: IsValidator,
 		prometheus: Option<&PrometheusRegistry>,
 		spawner: impl SpawnEssentialNamed,
+		rpc_spawner: impl SpawnEssentialNamed,
 		client: Arc<Client>,
 	) -> Self {
-		let pool_api = Arc::new(FullChainApi::new(client.clone(), prometheus, &spawner));
+		let pool_api =
+			Arc::new(FullChainApi::new(client.clone(), prometheus, &spawner, &rpc_spawner));
 		let pool = Self::new_with_background_worker(
 			options,
 			is_validator,
@@ -2301,7 +2342,7 @@ mod tests {
 			mock_api::{xt, MockChainApi, TestBlock, INVALID_CALL_THRESHOLD},
 			pool_scenarios,
 		},
-		ValidationBudget,
+		rpc_submission, ValidationBudget,
 	};
 	use sp_core::H256;
 
@@ -2442,6 +2483,35 @@ mod tests {
 	async fn admitted_submissions_are_validated_within_their_budget() {
 		let (pool, api) = test_pool();
 		pool_scenarios::admitted_submissions_are_validated_within_their_budget(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn only_rpc_submissions_are_validated_as_such() {
+		let (pool, api) = test_pool();
+		pool_scenarios::only_rpc_submissions_are_validated_as_such(&pool, &api).await;
+	}
+
+	/// Without a view a submission is stored unvalidated, for maintenance to validate on the
+	/// shared workers. An RPC submission is validated first, so maintenance never meets a
+	/// transaction that the RPC workers have not validated.
+	#[tokio::test]
+	async fn rpc_submission_is_validated_before_it_enters_the_mempool() {
+		let (pool, api) = test_pool();
+		let genesis = H256::zero();
+		let source = TransactionSource::External;
+		let invalid = xt(INVALID_CALL_THRESHOLD);
+		pool.view_store.active_views.write().clear();
+
+		assert!(rpc_submission(pool.submit_one(genesis, source, invalid.clone())).await.is_err());
+		assert!(rpc_submission(pool.submit_and_watch(genesis, source, invalid.clone()))
+			.await
+			.is_err());
+		assert_eq!(pool.mempool_len().await, (0, 0));
+		assert_eq!((api.rpc_validation_count(), api.validation_count()), (2, 2));
+
+		assert!(pool.submit_one(genesis, source, invalid).await.is_ok());
+		assert_eq!(pool.mempool_len().await, (1, 0));
+		assert_eq!(api.validation_count(), 2);
 	}
 
 	#[tokio::test]

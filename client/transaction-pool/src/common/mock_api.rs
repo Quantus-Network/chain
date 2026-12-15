@@ -20,6 +20,7 @@
 //! runtime (not available in this vendored crate).
 
 use crate::{
+	api::is_rpc_submission,
 	common::validation_budget,
 	graph::{self, ExtrinsicFor, ExtrinsicHash, RawExtrinsicFor},
 	ValidateTransactionPriority,
@@ -74,6 +75,8 @@ pub(crate) struct MockChainApi {
 	validation_count: AtomicUsize,
 	/// Number of performed `validate_transaction` calls that took a turn of a validation budget.
 	budgeted_validation_count: AtomicUsize,
+	/// Number of performed `validate_transaction` calls that an RPC submission made.
+	rpc_validation_count: AtomicUsize,
 	/// Number of `validate_transaction` calls running now.
 	running_validations: AtomicUsize,
 	/// Highest number of `validate_transaction` calls that ran at the same time.
@@ -100,6 +103,11 @@ impl MockChainApi {
 	/// Returns the number of `validate_transaction` calls that took a turn of a validation budget.
 	pub(crate) fn budgeted_validation_count(&self) -> usize {
 		self.budgeted_validation_count.load(Ordering::Relaxed)
+	}
+
+	/// Returns the number of `validate_transaction` calls that an RPC submission made.
+	pub(crate) fn rpc_validation_count(&self) -> usize {
+		self.rpc_validation_count.load(Ordering::Relaxed)
 	}
 
 	/// Returns the highest number of `validate_transaction` calls that ran at the same time.
@@ -151,6 +159,8 @@ impl graph::ChainApi for MockChainApi {
 	) -> Result<TransactionValidity, Self::Error> {
 		let mut turn = validation_budget::ValidationBudget::turn().await;
 		self.budgeted_validation_count.fetch_add(turn.iter().count(), Ordering::Relaxed);
+		self.rpc_validation_count
+			.fetch_add(is_rpc_submission().into(), Ordering::Relaxed);
 		let running = self.running_validations.fetch_add(1, Ordering::Relaxed) + 1;
 		self.most_validations_at_once.fetch_max(running, Ordering::Relaxed);
 		if let Some(delay) = self.validation_delay {

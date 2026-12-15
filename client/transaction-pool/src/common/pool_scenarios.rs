@@ -19,7 +19,9 @@
 //! End-to-end scenarios shared by the single-state and fork-aware pool tests.
 
 use super::mock_api::{signed_xt, xt, Extrinsic, MockChainApi, TestBlock, INVALID_CALL_THRESHOLD};
-use crate::{fork_aware_txpool::TXMEMPOOL_REVALIDATION_PERIOD, ValidationBudget};
+use crate::{
+	api::rpc_submission, fork_aware_txpool::TXMEMPOOL_REVALIDATION_PERIOD, ValidationBudget,
+};
 use futures::{Stream, StreamExt};
 use sc_transaction_pool_api::{
 	ChainEvent, InPoolTransaction, MaintainedTransactionPool, TransactionSource, TransactionStatus,
@@ -128,6 +130,28 @@ pub(crate) async fn admitted_submissions_are_validated_within_their_budget<P: Te
 	pool.submit_one(GENESIS, source, xt(4)).await.expect("submit_one succeeds");
 	assert_eq!(api.budgeted_validation_count(), 6);
 	assert_eq!(api.validation_count(), 7);
+}
+
+/// Whichever way a transaction is submitted, the pool validates it as an RPC submission exactly
+/// when it is one.
+pub(crate) async fn only_rpc_submissions_are_validated_as_such<P: TestPool>(
+	pool: &P,
+	api: &MockChainApi,
+) {
+	let source = TransactionSource::External;
+	let submit_with_each_method = |first: u64| async move {
+		assert!(pool.submit_one(GENESIS, source, xt(first)).await.is_ok());
+		assert!(pool.submit_at(GENESIS, source, vec![xt(first + 1)]).await.is_ok());
+		assert!(pool.submit_and_watch(GENESIS, source, xt(first + 2)).await.is_ok());
+	};
+
+	submit_with_each_method(1).await;
+	let other_validations = api.validation_count();
+	assert_eq!(api.rpc_validation_count(), 0);
+
+	rpc_submission(submit_with_each_method(4)).await;
+	assert_ne!(api.rpc_validation_count(), 0);
+	assert_eq!(api.rpc_validation_count(), api.validation_count() - other_validations);
 }
 
 /// Transactions from retracted blocks are resubmitted in execution order (common ancestor towards

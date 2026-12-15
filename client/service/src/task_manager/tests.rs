@@ -89,6 +89,37 @@ fn new_task_manager(tokio_handle: tokio::runtime::Handle) -> TaskManager {
 }
 
 #[test]
+fn on_runtime_spawns_on_the_given_runtime() {
+	const OTHER_THREAD: &str = "other-runtime";
+	let runtime = tokio::runtime::Runtime::new().unwrap();
+	let other_runtime = tokio::runtime::Builder::new_multi_thread()
+		.thread_name(OTHER_THREAD)
+		.enable_all()
+		.build()
+		.unwrap();
+	let task_manager = new_task_manager(runtime.handle().clone());
+	let spawn_handle = task_manager.spawn_handle().on_runtime(other_runtime.handle().clone());
+	let spawn_essential_handle =
+		task_manager.spawn_essential_handle().on_runtime(other_runtime.handle().clone());
+
+	let (thread_names, spawned_on) = std::sync::mpsc::channel();
+	let report_thread = || {
+		let thread_names = thread_names.clone();
+		async move {
+			let _ = thread_names.send(std::thread::current().name().map(str::to_owned));
+		}
+	};
+	spawn_handle.spawn("task", None, report_thread());
+	spawn_handle.spawn_blocking("blocking-task", None, report_thread());
+	spawn_essential_handle.spawn("essential-task", None, report_thread());
+	spawn_essential_handle.spawn_blocking("essential-blocking-task", None, report_thread());
+
+	for _ in 0..4 {
+		assert_eq!(spawned_on.recv().unwrap().as_deref(), Some(OTHER_THREAD));
+	}
+}
+
+#[test]
 fn ensure_tasks_are_awaited_on_shutdown() {
 	let drop_tester = DropTester::new();
 	{

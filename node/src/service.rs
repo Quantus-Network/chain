@@ -767,6 +767,9 @@ pub fn new_partial_with_aggregator(
 	// via `Configuration::transaction_pool`. Builder logs the selected type at create time.
 	let mut pool_builder = sc_transaction_pool::Builder::new(
 		task_manager.spawn_essential_handle(),
+		task_manager
+			.spawn_essential_handle()
+			.on_runtime(config.rpc.tokio_handle.clone()),
 		client.clone(),
 		config.role.is_authority().into(),
 	)
