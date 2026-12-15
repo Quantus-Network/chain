@@ -505,7 +505,7 @@ mod validation_lane_tests {
 		let (finish, may_finish) = std::sync::mpsc::channel::<()>();
 		let cancelled = tokio::spawn(
 			budget
-				.admit({
+				.admit(None, {
 					let lane = lane.clone();
 					async move {
 						run_on_validation_worker(&lane, move || {
@@ -522,7 +522,9 @@ mod validation_lane_tests {
 		assert!(cancelled.await.expect_err("the submission is cancelled").is_cancelled());
 
 		let mut next = Box::pin(
-			budget.admit(run_on_validation_worker(&lane, || ())).expect("within the burst"),
+			budget
+				.admit(None, run_on_validation_worker(&lane, || ()))
+				.expect("within the burst"),
 		);
 		assert!(futures::poll!(&mut next).is_pending());
 

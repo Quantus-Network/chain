@@ -2372,7 +2372,7 @@ mod tests {
 
 		let budget = Arc::new(ValidationBudget::new(2, Duration::from_secs(3600)));
 		let budgeted = budget
-			.admit(submit(1))
+			.admit(None, submit(1))
 			.expect("the burst covers a validation")
 			.await
 			.expect("the transaction is valid");
@@ -2381,10 +2381,45 @@ mod tests {
 		for fork in forks {
 			assert!(pool.ready_at(fork).await.any(|ready| ready.hash == budgeted));
 		}
-		assert!(budget.admit(submit(2)).is_none(), "the validation in each view is charged");
+		assert!(budget.admit(None, submit(2)).is_none(), "the validation in each view is charged");
 
 		submit(2).await.expect("the transaction is valid");
 		assert_eq!(api.most_validations_at_once(), 2, "the views validate at the same time");
+	}
+
+	/// Two views validate a submission, which so spends its caller's allowance of two
+	/// validations. Another caller still has its own.
+	#[tokio::test]
+	async fn caller_is_charged_for_the_validation_in_every_view() {
+		let api = Arc::new(MockChainApi::default());
+		let genesis = H256::zero();
+		let (pool, [combined_task, _mempool_task]) =
+			ForkAwareTxPool::new_test(api.clone(), genesis, genesis, None);
+		tokio::spawn(combined_task);
+		for fork in [1, 2].map(H256::from_low_u64_be) {
+			api.add_block(fork, genesis, vec![]);
+			pool.maintain(ChainEvent::NewBestBlock { hash: fork, tree_route: None }).await;
+		}
+		assert_eq!(pool.active_views_count(), 2);
+		let submit = |value| pool.submit_one(genesis, TransactionSource::External, xt(value));
+
+		let hour = Duration::from_secs(3600);
+		let budget = Arc::new(ValidationBudget::new(8, hour).with_caller_allowance(2, hour));
+		let [spender, other] = ["10.0.0.1", "10.0.0.2"].map(|caller| caller.parse().ok());
+
+		budget
+			.admit(spender, submit(1))
+			.expect("the allowance covers a validation")
+			.await
+			.expect("the transaction is valid");
+		assert!(budget.admit(spender, submit(2)).is_none());
+
+		budget
+			.admit(other, submit(3))
+			.expect("the allowance covers a validation")
+			.await
+			.expect("the transaction is valid");
+		assert_eq!(api.budgeted_validation_count(), 4);
 	}
 
 	#[tokio::test]

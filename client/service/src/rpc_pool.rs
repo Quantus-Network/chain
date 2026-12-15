@@ -30,15 +30,14 @@
 //! schedules for them: the jobs are rate limited and run one at a time, so one of the pool's two
 //! validation workers stays free. Signed transactions and P2P gossip are not throttled.
 //!
-//! An RPC caller may spend only its own allowance of that budget ([`CallerAllowances`]), so that
-//! no single caller has the bare submissions of the others dropped. Callers are told apart by
-//! the address the RPC server sees, which behind a reverse proxy is the proxy's unless the
-//! server trusts its headers. Enough addresses together still spend the whole budget.
+//! An RPC caller may spend only its own allowance of that budget, so that no single caller has
+//! the bare submissions of the others dropped. Callers are told apart by the address the RPC
+//! server sees, which behind a reverse proxy is the proxy's unless the server trusts its
+//! headers. Enough addresses together still spend the whole budget.
 
 use async_trait::async_trait;
 use codec::{Compact, Decode, Encode, Output};
 use futures::{future::BoxFuture, FutureExt};
-use parking_lot::Mutex;
 use sc_transaction_pool::ValidationBudget;
 use sc_transaction_pool_api::{
 	error::Error as PoolError, ImportNotificationStream, PoolStatus, ReadyTransactions,
@@ -47,14 +46,7 @@ use sc_transaction_pool_api::{
 };
 use sp_core::traits::SpawnNamed;
 use sp_runtime::traits::Block as BlockT;
-use std::{
-	collections::HashMap,
-	future::Future,
-	net::{IpAddr, Ipv6Addr},
-	pin::Pin,
-	sync::Arc,
-	time::{Duration, Instant},
-};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 /// Burst capacity (tokens) for bare (unsigned) RPC extrinsic validations.
 ///
@@ -69,52 +61,14 @@ pub const DEFAULT_UNSIGNED_RPC_BURST: u32 = 8;
 /// permitting up to ~48 batch proofs per 12-second block for legitimate exit traffic.
 pub const DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Burst that one RPC caller may spend of [`DEFAULT_UNSIGNED_RPC_BURST`]: a quarter.
+/// Burst of validations that one RPC caller may spend of [`DEFAULT_UNSIGNED_RPC_BURST`]: a
+/// quarter. The pool validates a submission once per active view, so with two views or more a
+/// caller has to wait between its submissions.
 pub const DEFAULT_UNSIGNED_RPC_BURST_PER_CALLER: u32 = 2;
 
 /// Refill interval per token of one RPC caller: a quarter of the rate of
 /// [`DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL`].
 pub const DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL_PER_CALLER: Duration = Duration::from_secs(1);
-
-/// A token bucket for each RPC caller.
-///
-/// A caller is the IPv4 address of a client or its IPv6 /64, which one host has to itself.
-pub struct CallerAllowances {
-	burst: u32,
-	refill_interval: Duration,
-	/// When the charges of each caller are paid for, at one per `refill_interval`.
-	paid_until: Mutex<HashMap<IpAddr, Instant>>,
-}
-
-impl CallerAllowances {
-	/// Allows each caller `burst` charges and one more every `refill_interval`.
-	pub fn new(burst: u32, refill_interval: Duration) -> Self {
-		Self { burst, refill_interval, paid_until: Mutex::new(HashMap::new()) }
-	}
-
-	/// Charges `caller` if that fits in its burst.
-	fn charge(&self, caller: IpAddr, now: Instant) -> bool {
-		let caller = match caller.to_canonical() {
-			IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits() >> 64 << 64).into(),
-			address => address,
-		};
-		let mut paid_until = self.paid_until.lock();
-		// A full map forgets the callers that owe nothing and makes room for as many as it
-		// keeps, so it does this once per that many new callers.
-		if paid_until.len() == paid_until.capacity() {
-			paid_until.retain(|_, paid_until| *paid_until > now);
-			let kept = paid_until.len();
-			paid_until.reserve(kept.saturating_add(1));
-		}
-		let paid_until = paid_until.entry(caller).or_insert(now);
-		let unpaid = paid_until.saturating_duration_since(now).saturating_add(self.refill_interval);
-		let charged = unpaid <= self.refill_interval.saturating_mul(self.burst);
-		if charged {
-			*paid_until = now + unpaid;
-		}
-		charged
-	}
-}
 
 /// Spawner for RPC handlers. The tasks of an RPC call keep serving its
 /// [`caller`](sc_rpc_server::caller).
@@ -210,23 +164,17 @@ pub fn is_bare_extrinsic<Ex: Encode>(xt: &Ex) -> bool {
 pub struct RpcTransactionPool<P> {
 	inner: Arc<P>,
 	unsigned_budget: Arc<ValidationBudget>,
-	caller_allowances: CallerAllowances,
 }
 
 impl<P> RpcTransactionPool<P> {
-	/// Wrap `inner` with a shared budget for the validations of bare extrinsics, of which each
-	/// RPC caller may spend its allowance.
-	pub fn new(
-		inner: Arc<P>,
-		unsigned_budget: Arc<ValidationBudget>,
-		caller_allowances: CallerAllowances,
-	) -> Self {
-		Self { inner, unsigned_budget, caller_allowances }
+	/// Wrap `inner` with a shared budget for the validations of bare extrinsics.
+	pub fn new(inner: Arc<P>, unsigned_budget: Arc<ValidationBudget>) -> Self {
+		Self { inner, unsigned_budget }
 	}
 
-	/// Runs `submission`. That of a bare extrinsic is dropped unless its caller's allowance
-	/// covers it and the budget admits it. A submission without a caller, which is one from
-	/// inside the node, needs no allowance.
+	/// Runs `submission`. That of a bare extrinsic is dropped unless the budget admits it for
+	/// its caller. A submission without a caller, which is one from inside the node, needs no
+	/// allowance.
 	///
 	/// An admitted submission runs on a task of its own, to its end even if the caller goes
 	/// away. The pool takes a transaction in before it validates it and takes a rejected one
@@ -244,10 +192,9 @@ impl<P> RpcTransactionPool<P> {
 		if !is_bare {
 			return submission.await;
 		}
-		let admitted = sc_rpc_server::caller()
-			.is_none_or(|caller| self.caller_allowances.charge(caller, Instant::now()))
-			.then(|| self.unsigned_budget.admit(submission))
-			.flatten()
+		let admitted = self
+			.unsigned_budget
+			.admit(sc_rpc_server::caller(), submission)
 			.ok_or(PoolError::ImmediatelyDropped)?;
 		// The task ends without a result only if it panics or the runtime shuts down.
 		tokio::spawn(admitted)
@@ -432,10 +379,6 @@ mod tests {
 		let uxt = TestUncheckedExtrinsic::new_bare(vec![tag; 64]);
 		OpaqueExtrinsic::try_from_encoded_extrinsic(&uxt.encode())
 			.expect("valid opaque bare extrinsic")
-	}
-
-	fn caller_allowances(burst: u32) -> CallerAllowances {
-		CallerAllowances::new(burst, Duration::from_secs(60))
 	}
 
 	fn signed_opaque_xt(tag: u8) -> OpaqueExtrinsic {
@@ -822,8 +765,7 @@ mod tests {
 		let (inner, entered, _release) = CountingPool::with_gate();
 		let inner = Arc::new(inner);
 		let budget = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
-		let rpc_pool =
-			Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget, caller_allowances(1)));
+		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
 
 		// Start one bare submission, then abort it while the inner pool is still working on it.
 		let pool_bg = Arc::clone(&rpc_pool);
@@ -859,8 +801,7 @@ mod tests {
 		// A mixed batch lets signed entries through and enforces the remaining bare token in order.
 		let inner_no_gate = Arc::new(CountingPool::new());
 		let budget2 = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
-		let rpc_pool2 =
-			RpcTransactionPool::new(Arc::clone(&inner_no_gate), budget2, caller_allowances(1));
+		let rpc_pool2 = RpcTransactionPool::new(Arc::clone(&inner_no_gate), budget2);
 
 		let mixed = rpc_pool2
 			.submit_at(
@@ -889,8 +830,7 @@ mod tests {
 		// Watched bare submissions spend the same budget.
 		let inner_watch = Arc::new(CountingPool::new());
 		let budget_watch = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
-		let rpc_pool_watch =
-			RpcTransactionPool::new(Arc::clone(&inner_watch), budget_watch, caller_allowances(1));
+		let rpc_pool_watch = RpcTransactionPool::new(Arc::clone(&inner_watch), budget_watch);
 		let _open_stream = rpc_pool_watch
 			.submit_and_watch(H256::zero(), TransactionSource::External, bare_opaque_xt(5))
 			.await
@@ -912,7 +852,7 @@ mod tests {
 		let (inner, entered, release) = CountingPool::with_gate();
 		let inner = Arc::new(inner);
 		let budget = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
-		let rpc_pool = RpcTransactionPool::new(Arc::clone(&inner), budget, caller_allowances(1));
+		let rpc_pool = RpcTransactionPool::new(Arc::clone(&inner), budget);
 
 		let caller = tokio::spawn(async move {
 			rpc_pool
@@ -929,53 +869,14 @@ mod tests {
 			.expect("the submission runs to its end");
 	}
 
-	#[test]
-	fn caller_is_an_ipv4_address_or_an_ipv6_64() {
-		let allowances = caller_allowances(1);
-		let now = Instant::now();
-		let charge = |caller: &str| allowances.charge(caller.parse().unwrap(), now);
-
-		assert!(charge("10.0.0.1"));
-		assert!(!charge("::ffff:10.0.0.1"));
-		assert!(charge("10.0.0.2"));
-
-		assert!(charge("2001:db8::1"));
-		assert!(!charge("2001:db8::ffff:ffff:ffff:ffff"));
-		assert!(charge("2001:db8:0:1::1"));
-	}
-
-	#[test]
-	fn allowance_regains_one_charge_per_interval_and_forgets_callers_that_owe_nothing() {
-		let allowances = CallerAllowances::new(2, Duration::from_secs(1));
-		let start = Instant::now();
-		let caller = |number: u32| IpAddr::from(number.to_be_bytes());
-
-		assert!(allowances.charge(caller(0), start));
-		assert!(allowances.charge(caller(0), start));
-		assert!(!allowances.charge(caller(0), start));
-		assert!(!allowances.charge(caller(0), start + Duration::from_millis(999)));
-		assert!(allowances.charge(caller(0), start + Duration::from_secs(1)));
-		assert!(!allowances.charge(caller(0), start + Duration::from_secs(1)));
-
-		for number in 1..1_000 {
-			assert!(allowances.charge(caller(number), start));
-		}
-		for number in 1_000..11_000 {
-			assert!(allowances.charge(caller(number), start + Duration::from_secs(3600)));
-		}
-		assert_eq!(allowances.paid_until.lock().len(), 10_000);
-	}
-
 	/// The budget covers three validations and an allowance two. A caller that submits beyond
 	/// its allowance does not spend what the budget has left for the others.
 	#[tokio::test]
 	async fn caller_beyond_its_allowance_leaves_the_budget_to_the_others() {
 		let inner = Arc::new(CountingPool::new());
-		let rpc_pool = RpcTransactionPool::new(
-			Arc::clone(&inner),
-			Arc::new(ValidationBudget::new(3, Duration::from_secs(60))),
-			caller_allowances(2),
-		);
+		let budget = ValidationBudget::new(3, Duration::from_secs(60))
+			.with_caller_allowance(2, Duration::from_secs(60));
+		let rpc_pool = RpcTransactionPool::new(Arc::clone(&inner), Arc::new(budget));
 		let submit = |caller: &str, tag| {
 			sc_rpc_server::with_caller(
 				caller.parse().unwrap(),
@@ -1001,11 +902,9 @@ mod tests {
 	#[tokio::test]
 	async fn every_public_rpc_submission_method_charges_the_allowance_of_its_caller() {
 		let inner = Arc::new(CountingPool::new());
-		let rpc_pool = Arc::new(RpcTransactionPool::new(
-			Arc::clone(&inner),
-			Arc::new(ValidationBudget::new(100, Duration::from_secs(60))),
-			caller_allowances(1),
-		));
+		let budget = ValidationBudget::new(100, Duration::from_secs(60))
+			.with_caller_allowance(1, Duration::from_secs(60));
+		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), Arc::new(budget)));
 		let server = sc_rpc_server::start_server(sc_rpc_server::Config {
 			endpoints: vec![RpcEndpoint {
 				listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -1086,8 +985,7 @@ mod tests {
 	async fn all_public_rpc_submission_methods_share_unsigned_budget() {
 		let inner = Arc::new(CountingPool::new());
 		let budget = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
-		let rpc_pool =
-			Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget, caller_allowances(1)));
+		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
 
 		let mut module = submission_rpc_module(rpc_pool, Arc::new(TokioSpawner));
 		module.extensions_mut().insert(ConnectionId(1));

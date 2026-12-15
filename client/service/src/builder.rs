@@ -857,13 +857,15 @@ where
 	// knows the caller of a submission and charges its allowance.
 	let rpc_transaction_pool = Arc::new(crate::rpc_pool::RpcTransactionPool::new(
 		transaction_pool,
-		Arc::new(sc_transaction_pool::ValidationBudget::new(
-			crate::rpc_pool::DEFAULT_UNSIGNED_RPC_BURST,
-			crate::rpc_pool::DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL,
-		)),
-		crate::rpc_pool::CallerAllowances::new(
-			crate::rpc_pool::DEFAULT_UNSIGNED_RPC_BURST_PER_CALLER,
-			crate::rpc_pool::DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL_PER_CALLER,
+		Arc::new(
+			sc_transaction_pool::ValidationBudget::new(
+				crate::rpc_pool::DEFAULT_UNSIGNED_RPC_BURST,
+				crate::rpc_pool::DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL,
+			)
+			.with_caller_allowance(
+				crate::rpc_pool::DEFAULT_UNSIGNED_RPC_BURST_PER_CALLER,
+				crate::rpc_pool::DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL_PER_CALLER,
+			),
 		),
 	));
 

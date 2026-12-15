@@ -21,7 +21,9 @@
 use parking_lot::Mutex;
 use std::{
 	cell::Cell,
+	collections::{HashMap, HashSet},
 	future::Future,
+	net::{IpAddr, Ipv6Addr},
 	sync::Arc,
 	time::{Duration, Instant},
 };
@@ -33,34 +35,86 @@ tokio::task_local! {
 
 struct AdmittedSubmission {
 	budget: Arc<ValidationBudget>,
+	caller: Option<IpAddr>,
 	/// Whether the validation charged at admission is yet to be scheduled.
 	prepaid: Cell<bool>,
+}
+
+impl Drop for AdmittedSubmission {
+	fn drop(&mut self) {
+		if let Some(caller) = self.caller {
+			self.budget.callers.lock().submitting.remove(&caller);
+		}
+	}
+}
+
+/// A token bucket of `burst` validations that regains one every `refill_interval`.
+#[derive(Clone, Copy)]
+struct Allowance {
+	burst: u32,
+	refill_interval: Duration,
+}
+
+impl Allowance {
+	/// Charges one validation to the bucket whose charges so far are paid for at `paid_until`.
+	/// Unless `overdraw`, only while it fits in the burst.
+	fn charge(&self, paid_until: &mut Instant, now: Instant, overdraw: bool) -> bool {
+		let unpaid = paid_until.saturating_duration_since(now).saturating_add(self.refill_interval);
+		let charged = overdraw || unpaid <= self.refill_interval.saturating_mul(self.burst);
+		if charged {
+			*paid_until = now + unpaid;
+		}
+		charged
+	}
+}
+
+#[derive(Default)]
+struct Callers {
+	/// When the validations charged to each caller are paid for.
+	paid_until: HashMap<IpAddr, Instant>,
+	/// The callers that have a submission admitted.
+	submitting: HashSet<IpAddr>,
 }
 
 /// Limits the validation work caused by the submissions admitted to it.
 ///
 /// Each of their validations is charged to a token bucket, and they run one at a time, which
 /// leaves one of the two validation workers to every other transaction.
+///
+/// A submission may come from a caller: an IPv4 address or an IPv6 /64, which one host has to
+/// itself. Every validation is charged to a token bucket of its caller as well, and a caller
+/// that has spent more than its allowance is not admitted until that is paid for. A caller has
+/// one submission admitted at a time, so that what it has spent is known when it submits again.
 pub struct ValidationBudget {
-	burst: u32,
-	refill_interval: Duration,
-	/// When the validations charged so far are paid for, at one per `refill_interval`.
+	allowance: Allowance,
+	/// When the validations charged so far are paid for.
 	paid_until: Mutex<Instant>,
+	caller_allowance: Allowance,
+	callers: Mutex<Callers>,
 	turn: Arc<Semaphore>,
 }
 
 impl ValidationBudget {
-	/// Creates a budget of `burst` validations that regains one every `refill_interval`.
+	/// Creates a budget of `burst` validations that regains one every `refill_interval`, all of
+	/// which one caller may spend.
 	pub fn new(burst: u32, refill_interval: Duration) -> Self {
+		let allowance = Allowance { burst, refill_interval };
 		Self {
-			burst,
-			refill_interval,
+			allowance,
 			paid_until: Mutex::new(Instant::now()),
+			caller_allowance: allowance,
+			callers: Mutex::default(),
 			turn: Arc::new(Semaphore::new(1)),
 		}
 	}
 
-	/// Admits `submission` if the budget covers a validation, which is charged at once.
+	/// Allows each caller `burst` validations and one more every `refill_interval`.
+	pub fn with_caller_allowance(self, burst: u32, refill_interval: Duration) -> Self {
+		Self { caller_allowance: Allowance { burst, refill_interval }, ..self }
+	}
+
+	/// Admits `submission` if the budget and the allowance of `caller` cover a validation, which
+	/// is charged at once, and `caller` has no other submission admitted.
 	///
 	/// The pool validates a submission once per active view. Those validations take turns with
 	/// the ones of all other admitted submissions, and each beyond the first is charged when it
@@ -70,25 +124,39 @@ impl ValidationBudget {
 	/// keeps its turn until it finishes.
 	pub fn admit<Submission: Future>(
 		self: &Arc<Self>,
+		caller: Option<IpAddr>,
 		submission: Submission,
 	) -> Option<impl Future<Output = Submission::Output>> {
-		self.charge(Instant::now(), false).then(|| {
-			SUBMISSION.scope(
-				AdmittedSubmission { budget: self.clone(), prepaid: Cell::new(true) },
-				submission,
-			)
-		})
+		let caller = caller.map(|caller| match caller.to_canonical() {
+			IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits() >> 64 << 64).into(),
+			address => address,
+		});
+		if caller.is_some_and(|caller| !self.callers.lock().submitting.insert(caller)) {
+			return None;
+		}
+		let admitted =
+			AdmittedSubmission { budget: self.clone(), caller, prepaid: Cell::new(true) };
+		self.charge(caller, Instant::now(), false)
+			.then(|| SUBMISSION.scope(admitted, submission))
 	}
 
-	/// Charges one validation. Unless `overdraw`, only while it fits in the burst.
-	fn charge(&self, now: Instant, overdraw: bool) -> bool {
-		let mut paid_until = self.paid_until.lock();
-		let unpaid = paid_until.saturating_duration_since(now).saturating_add(self.refill_interval);
-		let charged = overdraw || unpaid <= self.refill_interval.saturating_mul(self.burst);
-		if charged {
-			*paid_until = now + unpaid;
-		}
-		charged
+	/// Charges one validation to the allowance of `caller` and to the budget. Unless
+	/// `overdraw`, to each only while it fits in the burst, and to the budget only if the
+	/// allowance was charged.
+	fn charge(&self, caller: Option<IpAddr>, now: Instant, overdraw: bool) -> bool {
+		let within_allowance = caller.is_none_or(|caller| {
+			let mut callers = self.callers.lock();
+			let paid_until = &mut callers.paid_until;
+			// A full map forgets the callers that owe nothing and makes room for as many as
+			// it keeps, so it does this once per that many new callers.
+			if paid_until.len() == paid_until.capacity() {
+				paid_until.retain(|_, paid_until| *paid_until > now);
+				paid_until.reserve(paid_until.len().saturating_add(1));
+			}
+			self.caller_allowance
+				.charge(paid_until.entry(caller).or_insert(now), now, overdraw)
+		});
+		within_allowance && self.allowance.charge(&mut self.paid_until.lock(), now, overdraw)
 	}
 
 	/// Waits for the turn of a validation that an admitted submission schedules, and charges
@@ -103,7 +171,7 @@ impl ValidationBudget {
 		let budget = SUBMISSION
 			.try_with(|submission| {
 				if !submission.prepaid.replace(false) {
-					submission.budget.charge(Instant::now(), true);
+					submission.budget.charge(submission.caller, Instant::now(), true);
 				}
 				submission.budget.clone()
 			})
@@ -128,26 +196,30 @@ mod tests {
 	fn budget_covers_its_burst_and_regains_one_validation_per_interval() {
 		let (budget, start) = budget(3);
 
-		assert_eq!([(); 4].map(|()| budget.charge(start, false)), [true, true, true, false]);
+		assert_eq!([(); 4].map(|()| budget.charge(None, start, false)), [true, true, true, false]);
 
-		assert!(!budget.charge(start + REFILL_INTERVAL - Duration::from_millis(1), false));
-		assert!(budget.charge(start + REFILL_INTERVAL, false));
-		assert!(!budget.charge(start + REFILL_INTERVAL, false));
+		assert!(!budget.charge(None, start + REFILL_INTERVAL - Duration::from_millis(1), false));
+		assert!(budget.charge(None, start + REFILL_INTERVAL, false));
+		assert!(!budget.charge(None, start + REFILL_INTERVAL, false));
 
 		let idle = start + Duration::from_secs(60);
-		assert_eq!([(); 4].map(|()| budget.charge(idle, false)), [true, true, true, false]);
+		assert_eq!([(); 4].map(|()| budget.charge(None, idle, false)), [true, true, true, false]);
 	}
 
 	#[test]
 	fn overdrawn_validations_are_paid_for_before_the_next_admission() {
 		let (budget, start) = budget(1);
 
-		assert!(budget.charge(start, false));
-		assert!(budget.charge(start, true));
-		assert!(budget.charge(start, true));
+		assert!(budget.charge(None, start, false));
+		assert!(budget.charge(None, start, true));
+		assert!(budget.charge(None, start, true));
 
-		assert!(!budget.charge(start + 3 * REFILL_INTERVAL - Duration::from_millis(1), false));
-		assert!(budget.charge(start + 3 * REFILL_INTERVAL, false));
+		assert!(!budget.charge(
+			None,
+			start + 3 * REFILL_INTERVAL - Duration::from_millis(1),
+			false
+		));
+		assert!(budget.charge(None, start + 3 * REFILL_INTERVAL, false));
 	}
 
 	#[tokio::test]
@@ -157,12 +229,99 @@ mod tests {
 		assert!(ValidationBudget::turn().await.is_none());
 
 		let held = budget
-			.admit(ValidationBudget::turn())
+			.admit(None, ValidationBudget::turn())
 			.expect("the burst covers one validation")
 			.await;
 		assert!(held.is_some());
 		assert_eq!(budget.turn.available_permits(), 0);
 
-		assert!(budget.admit(ValidationBudget::turn()).is_none(), "the burst is spent");
+		assert!(budget.admit(None, ValidationBudget::turn()).is_none(), "the burst is spent");
+	}
+
+	fn caller(number: u32) -> Option<IpAddr> {
+		Some(number.to_be_bytes().into())
+	}
+
+	/// The budget covers three validations and an allowance two. A caller that submits beyond
+	/// its allowance does not spend what the budget has left for the others.
+	#[test]
+	fn caller_beyond_its_allowance_leaves_the_budget_to_the_others() {
+		let (budget, start) = budget(3);
+		let budget = budget.with_caller_allowance(2, 4 * REFILL_INTERVAL);
+		let charge = |number, now| budget.charge(caller(number), now, false);
+
+		assert!(charge(1, start));
+		assert!(charge(1, start));
+		for _ in 0..7 {
+			assert!(!charge(1, start));
+		}
+		assert!(charge(2, start));
+		assert!(!charge(3, start), "the budget is spent");
+
+		assert!(!charge(1, start + 4 * REFILL_INTERVAL - Duration::from_millis(1)));
+		assert!(charge(1, start + 4 * REFILL_INTERVAL));
+	}
+
+	#[test]
+	fn overdrawn_validations_are_charged_to_their_caller() {
+		let (budget, start) = budget(100);
+		let budget = budget.with_caller_allowance(2, REFILL_INTERVAL);
+
+		assert!(budget.charge(caller(1), start, false));
+		assert_eq!([(); 3].map(|()| budget.charge(caller(1), start, true)), [true; 3]);
+		assert!(budget.charge(caller(2), start, false));
+
+		assert!(!budget.charge(
+			caller(1),
+			start + 3 * REFILL_INTERVAL - Duration::from_millis(1),
+			false
+		));
+		assert!(budget.charge(caller(1), start + 3 * REFILL_INTERVAL, false));
+		assert_eq!(*budget.paid_until.lock(), start + 6 * REFILL_INTERVAL);
+	}
+
+	#[test]
+	fn callers_that_owe_nothing_are_forgotten() {
+		let (budget, start) = budget(1);
+
+		for number in 0..1_000 {
+			budget.charge(caller(number), start, true);
+		}
+		for number in 1_000..11_000 {
+			budget.charge(caller(number), start + Duration::from_secs(3600), true);
+		}
+		assert_eq!(budget.callers.lock().paid_until.len(), 10_000);
+	}
+
+	#[test]
+	fn caller_is_an_ipv4_address_or_an_ipv6_64() {
+		let budget = Arc::new(
+			ValidationBudget::new(100, REFILL_INTERVAL)
+				.with_caller_allowance(1, Duration::from_secs(3600)),
+		);
+		let admits = |caller: &str| budget.admit(caller.parse().ok(), async {}).is_some();
+
+		assert!(admits("10.0.0.1"));
+		assert!(!admits("::ffff:10.0.0.1"));
+		assert!(admits("10.0.0.2"));
+
+		assert!(admits("2001:db8::1"));
+		assert!(!admits("2001:db8::ffff:ffff:ffff:ffff"));
+		assert!(admits("2001:db8:0:1::1"));
+	}
+
+	#[test]
+	fn caller_has_one_submission_admitted_at_a_time() {
+		let budget = Arc::new(ValidationBudget::new(2, Duration::from_millis(1)));
+
+		let admitted = budget.admit(caller(1), async {}).expect("within the burst");
+		assert!(budget.admit(caller(1), async {}).is_none());
+		assert!(budget.admit(caller(2), async {}).is_some());
+		assert!(budget.admit(caller(3), async {}).is_none(), "the burst is spent");
+
+		drop(admitted);
+		std::thread::sleep(Duration::from_millis(2));
+		assert!(budget.admit(caller(1), async {}).is_some());
+		assert!(budget.admit(caller(3), async {}).is_some());
 	}
 }
