@@ -16,7 +16,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Shared verification-work budget for unsigned (bare) extrinsics submitted via RPC.
+//! Verification-work budget for unsigned (bare) extrinsics submitted via RPC.
 //!
 //! Unsigned wormhole exit proofs run the full Plonky2 ZK verification (~15–21 ms in Wasm) at pool
 //! admission (`validate_unsigned`). On the P2P gossip path, unverifiable proofs are stopped by the
@@ -25,33 +25,21 @@
 //! `author_submitAndWatchExtrinsic`) bypass `TransactionPoolAdapter::import`, so they have no peer
 //! identity to penalise, and mutated public-input variants evade the pool's tx-hash ban.
 //!
-//! Wrapping the RPC-facing [`TransactionPool`] in [`RpcTransactionPool`] enforces a shared
-//! concurrency and token-bucket rate budget on bare (unsigned) extrinsics **before** they reach
-//! the pool's two shared validation workers, while leaving signed transactions and P2P gossip
-//! completely unthrottled.
+//! Wrapping the RPC-facing [`TransactionPool`] in [`RpcTransactionPool`] admits bare (unsigned)
+//! extrinsics to a shared [`ValidationBudget`], which the pool enforces on each validation job it
+//! schedules for them: the jobs are rate limited and run one at a time, so one of the pool's two
+//! validation workers stays free. Signed transactions and P2P gossip are not throttled.
 
 use async_trait::async_trait;
 use codec::{Compact, Decode, Encode, Output};
-use parking_lot::Mutex;
+use sc_transaction_pool::ValidationBudget;
 use sc_transaction_pool_api::{
 	error::Error as PoolError, ImportNotificationStream, PoolStatus, ReadyTransactions,
 	TransactionFor, TransactionPool, TransactionSource, TransactionStatusStreamFor, TxHash,
 	TxInvalidityReportMap,
 };
 use sp_runtime::traits::Block as BlockT;
-use std::{
-	collections::HashMap,
-	pin::Pin,
-	sync::Arc,
-	time::{Duration, Instant},
-};
-
-/// Maximum number of bare (unsigned) RPC extrinsic validations permitted in flight at once.
-///
-/// The transaction pool runs two shared validation worker tasks (`transaction-pool-task-0` and
-/// `transaction-pool-task-1`), so capping RPC bare-extrinsic validation concurrency to 1 guarantees
-/// that at least one validation worker always remains free for signed transactions and P2P gossip.
-pub const DEFAULT_MAX_CONCURRENT_UNSIGNED_RPC_VALIDATIONS: usize = 1;
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 /// Burst capacity (tokens) for bare (unsigned) RPC extrinsic validations.
 ///
@@ -65,115 +53,6 @@ pub const DEFAULT_UNSIGNED_RPC_BURST: u32 = 8;
 /// consumption on the targeted RPC node is bounded to ~92 ms/sec (<10% of one core), while still
 /// permitting up to ~48 batch proofs per 12-second block for legitimate exit traffic.
 pub const DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL: Duration = Duration::from_millis(250);
-
-struct BudgetState {
-	in_flight: usize,
-	available_tokens: u32,
-	last_refill: Instant,
-}
-
-/// Shared concurrency + token-bucket budget for bare (unsigned) RPC submissions.
-///
-/// Permits are acquired synchronously (`try_acquire`) and fail fast when either the concurrency
-/// slot is occupied or no tokens are available, avoiding unbounded task queuing under floods.
-/// Dropping a permit releases the concurrency slot (cancellation-safe when an RPC caller aborts
-/// or disconnects) without refunding the spent token, so abort-spam cannot bypass the rate limit.
-pub struct RpcUnsignedSubmissionBudget {
-	max_concurrent: usize,
-	burst: u32,
-	refill_interval: Duration,
-	state: Mutex<BudgetState>,
-}
-
-/// RAII concurrency guard returned by [`RpcUnsignedSubmissionBudget::try_acquire`].
-pub struct UnsignedValidationPermit {
-	budget: Arc<RpcUnsignedSubmissionBudget>,
-}
-
-impl Drop for UnsignedValidationPermit {
-	fn drop(&mut self) {
-		let mut state = self.budget.state.lock();
-		state.in_flight = state.in_flight.saturating_sub(1);
-	}
-}
-
-impl Default for RpcUnsignedSubmissionBudget {
-	fn default() -> Self {
-		Self::new(
-			DEFAULT_MAX_CONCURRENT_UNSIGNED_RPC_VALIDATIONS,
-			DEFAULT_UNSIGNED_RPC_BURST,
-			DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL,
-		)
-	}
-}
-
-impl RpcUnsignedSubmissionBudget {
-	/// Create a budget with explicit concurrency, burst, and refill-interval parameters.
-	pub fn new(max_concurrent: usize, burst: u32, refill_interval: Duration) -> Self {
-		Self::new_at(max_concurrent, burst, refill_interval, Instant::now())
-	}
-
-	fn new_at(max_concurrent: usize, burst: u32, refill_interval: Duration, now: Instant) -> Self {
-		Self {
-			max_concurrent,
-			burst,
-			refill_interval,
-			state: Mutex::new(BudgetState {
-				in_flight: 0,
-				available_tokens: burst,
-				last_refill: now,
-			}),
-		}
-	}
-
-	/// Try to acquire one concurrency slot and spend one rate-limit token immediately.
-	pub fn try_acquire(self: &Arc<Self>) -> Option<UnsignedValidationPermit> {
-		self.try_acquire_at(Instant::now())
-	}
-
-	fn try_acquire_at(self: &Arc<Self>, now: Instant) -> Option<UnsignedValidationPermit> {
-		let mut state = self.state.lock();
-		self.refill_locked(&mut state, now);
-
-		if state.in_flight >= self.max_concurrent || state.available_tokens == 0 {
-			return None;
-		}
-
-		state.available_tokens -= 1;
-		state.in_flight += 1;
-		Some(UnsignedValidationPermit { budget: Arc::clone(self) })
-	}
-
-	fn refill_locked(&self, state: &mut BudgetState, now: Instant) {
-		if self.refill_interval.is_zero() {
-			state.available_tokens = self.burst;
-			state.last_refill = now;
-			return;
-		}
-
-		let elapsed = now.saturating_duration_since(state.last_refill);
-		let interval_nanos = self.refill_interval.as_nanos();
-		let gained = elapsed.as_nanos() / interval_nanos;
-		if gained == 0 {
-			return;
-		}
-
-		let gained_u32 = u32::try_from(gained).unwrap_or(u32::MAX);
-		state.available_tokens = state.available_tokens.saturating_add(gained_u32).min(self.burst);
-
-		if state.available_tokens >= self.burst {
-			// Full bucket: reset the anchor to `now` so idle periods never bank past `burst`.
-			state.last_refill = now;
-		} else {
-			// Advance only by the whole refill intervals consumed, preserving sub-interval credit.
-			let consumed_nanos = gained.saturating_mul(interval_nanos);
-			let secs = u64::try_from(consumed_nanos / 1_000_000_000).unwrap_or(u64::MAX);
-			let subsec_nanos = (consumed_nanos % 1_000_000_000) as u32;
-			state.last_refill =
-				state.last_refill.checked_add(Duration::new(secs, subsec_nanos)).unwrap_or(now);
-		}
-	}
-}
 
 /// Stack-only [`codec::Output`] sink that captures the first 6 encoded bytes and total length
 /// without allocating a heap copy of large extrinsics.
@@ -232,17 +111,33 @@ pub fn is_bare_extrinsic<Ex: Encode>(xt: &Ex) -> bool {
 	cursor.first().is_some_and(|preamble| (preamble & 0b1100_0000) == 0)
 }
 
-/// RPC-facing [`TransactionPool`] wrapper that enforces [`RpcUnsignedSubmissionBudget`] on bare
-/// (unsigned) extrinsics across every RPC submission entry point.
+/// RPC-facing [`TransactionPool`] wrapper that admits bare (unsigned) extrinsics to a shared
+/// [`ValidationBudget`] across every RPC submission entry point.
 pub struct RpcTransactionPool<P> {
 	inner: Arc<P>,
-	unsigned_budget: Arc<RpcUnsignedSubmissionBudget>,
+	unsigned_budget: Arc<ValidationBudget>,
 }
 
 impl<P> RpcTransactionPool<P> {
-	/// Wrap `inner` with a shared [`RpcUnsignedSubmissionBudget`].
-	pub fn new(inner: Arc<P>, unsigned_budget: Arc<RpcUnsignedSubmissionBudget>) -> Self {
+	/// Wrap `inner` with a shared budget for the validations of bare extrinsics.
+	pub fn new(inner: Arc<P>, unsigned_budget: Arc<ValidationBudget>) -> Self {
 		Self { inner, unsigned_budget }
+	}
+
+	/// Runs `submission`. That of a bare extrinsic is dropped unless the budget admits it.
+	async fn submit<Submitted, Error: From<PoolError>>(
+		&self,
+		is_bare: bool,
+		submission: impl Future<Output = Result<Submitted, Error>> + Send,
+	) -> Result<Submitted, Error> {
+		if is_bare {
+			self.unsigned_budget
+				.admit(submission)
+				.ok_or(PoolError::ImmediatelyDropped)?
+				.await
+		} else {
+			submission.await
+		}
 	}
 }
 
@@ -293,12 +188,7 @@ where
 		}
 
 		for (idx, xt) in bare_entries {
-			let Some(_permit) = self.unsigned_budget.try_acquire() else {
-				results[idx] = Some(Err(PoolError::ImmediatelyDropped.into()));
-				continue;
-			};
-			let res = self.inner.submit_one(at, source, xt).await;
-			results[idx] = Some(res);
+			results[idx] = Some(self.submit_one(at, source, xt).await);
 		}
 
 		Ok(results
@@ -313,13 +203,7 @@ where
 		source: TransactionSource,
 		xt: TransactionFor<Self>,
 	) -> Result<TxHash<Self>, Self::Error> {
-		let _permit = if is_bare_extrinsic(&xt) {
-			Some(self.unsigned_budget.try_acquire().ok_or(PoolError::ImmediatelyDropped)?)
-		} else {
-			None
-		};
-
-		self.inner.submit_one(at, source, xt).await
+		self.submit(is_bare_extrinsic(&xt), self.inner.submit_one(at, source, xt)).await
 	}
 
 	async fn submit_and_watch(
@@ -328,15 +212,8 @@ where
 		source: TransactionSource,
 		xt: TransactionFor<Self>,
 	) -> Result<Pin<Box<TransactionStatusStreamFor<Self>>>, Self::Error> {
-		let _permit = if is_bare_extrinsic(&xt) {
-			Some(self.unsigned_budget.try_acquire().ok_or(PoolError::ImmediatelyDropped)?)
-		} else {
-			None
-		};
-
-		// `_permit` is held only through submission/validation and released before returning
-		// the long-lived status watcher stream.
-		self.inner.submit_and_watch(at, source, xt).await
+		self.submit(is_bare_extrinsic(&xt), self.inner.submit_and_watch(at, source, xt))
+			.await
 	}
 
 	async fn ready_at(
@@ -768,65 +645,14 @@ mod tests {
 		assert!(!is_bare_extrinsic(&empty));
 	}
 
-	#[test]
-	fn unsigned_budget_caps_burst_and_refills_over_time() {
-		let t0 = Instant::now();
-		let budget =
-			Arc::new(RpcUnsignedSubmissionBudget::new_at(1, 3, Duration::from_millis(250), t0));
-
-		// Initial burst of 3 succeeds sequentially.
-		for _ in 0..3 {
-			let permit = budget.try_acquire_at(t0).expect("within burst");
-			drop(permit);
-		}
-		assert!(budget.try_acquire_at(t0).is_none(), "burst must be exhausted");
-
-		// Not enough elapsed time for one refill interval.
-		assert!(budget.try_acquire_at(t0 + Duration::from_millis(249)).is_none());
-
-		// After one interval, exactly one token refills.
-		let p = budget
-			.try_acquire_at(t0 + Duration::from_millis(250))
-			.expect("one token refilled");
-		drop(p);
-		assert!(budget.try_acquire_at(t0 + Duration::from_millis(250)).is_none());
-
-		// Long idle period refills up to `burst` (3), never beyond it.
-		let t_idle = t0 + Duration::from_secs(60);
-		for _ in 0..3 {
-			let permit = budget.try_acquire_at(t_idle).expect("refilled up to burst");
-			drop(permit);
-		}
-		assert!(budget.try_acquire_at(t_idle).is_none(), "must not accumulate beyond burst");
-	}
-
-	#[test]
-	fn unsigned_budget_enforces_concurrency_and_never_refunds_spent_tokens() {
-		let t0 = Instant::now();
-		let budget =
-			Arc::new(RpcUnsignedSubmissionBudget::new_at(1, 2, Duration::from_secs(10), t0));
-
-		let first = budget.try_acquire_at(t0).expect("first slot acquired");
-		assert!(
-			budget.try_acquire_at(t0).is_none(),
-			"second concurrent submission must be rejected even with tokens remaining"
-		);
-
-		// Dropping (completion or cancellation/abort) frees concurrency, NOT the spent token.
-		drop(first);
-		let second = budget.try_acquire_at(t0).expect("second token available after drop");
-		drop(second);
-		assert!(budget.try_acquire_at(t0).is_none(), "abort/drop must never refund spent tokens");
-	}
-
 	#[tokio::test]
 	async fn rpc_pool_bounds_bare_extrinsics_without_throttling_signed() {
-		let (inner, entered, release) = CountingPool::with_gate();
+		let (inner, entered, _release) = CountingPool::with_gate();
 		let inner = Arc::new(inner);
-		let budget = Arc::new(RpcUnsignedSubmissionBudget::new(1, 2, Duration::from_secs(60)));
+		let budget = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
 		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
 
-		// Start one bare submission and hold it in flight.
+		// Start one bare submission, then abort it while the inner pool is still working on it.
 		let pool_bg = Arc::clone(&rpc_pool);
 		let in_flight = tokio::spawn(async move {
 			pool_bg
@@ -834,16 +660,18 @@ mod tests {
 				.await
 		});
 		entered.notified().await;
+		in_flight.abort();
+		assert!(in_flight.await.unwrap_err().is_cancelled());
 
-		// A second concurrent bare submission fails fast before hitting the inner pool.
+		// The abort refunds nothing: the next bare submission fails fast before the inner pool.
 		let err = rpc_pool
 			.submit_one(H256::zero(), TransactionSource::External, bare_opaque_xt(2))
 			.await
-			.expect_err("concurrent bare submission must be rejected");
+			.expect_err("bare submission beyond the burst must be rejected");
 		assert!(matches!(err, PoolError::ImmediatelyDropped));
 		assert_eq!(inner.submit_one_calls.load(Ordering::SeqCst), 1);
 
-		// Signed submissions bypass the unsigned budget even while a bare validation is in flight.
+		// Signed submissions bypass the unsigned budget even while it is exhausted.
 		let batch_res = rpc_pool
 			.submit_at(
 				H256::zero(),
@@ -855,13 +683,9 @@ mod tests {
 		assert_eq!(batch_res.len(), 2);
 		assert!(batch_res.iter().all(Result::is_ok));
 
-		// Release the first bare submission; 1 token remains in the burst.
-		release.notify_one();
-		in_flight.await.unwrap().expect("first bare submission succeeded");
-
 		// A mixed batch lets signed entries through and enforces the remaining bare token in order.
 		let inner_no_gate = Arc::new(CountingPool::new());
-		let budget2 = Arc::new(RpcUnsignedSubmissionBudget::new(1, 1, Duration::from_secs(60)));
+		let budget2 = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
 		let rpc_pool2 = RpcTransactionPool::new(Arc::clone(&inner_no_gate), budget2);
 
 		let mixed = rpc_pool2
@@ -888,20 +712,21 @@ mod tests {
 		assert_eq!(inner_no_gate.submit_at_calls.load(Ordering::SeqCst), 2);
 		assert_eq!(inner_no_gate.submit_one_calls.load(Ordering::SeqCst), 1);
 
-		// Holding an active `submit_and_watch` status stream must not hold the concurrency slot.
+		// Watched bare submissions spend the same budget.
 		let inner_watch = Arc::new(CountingPool::new());
-		let budget_watch =
-			Arc::new(RpcUnsignedSubmissionBudget::new(1, 2, Duration::from_secs(60)));
+		let budget_watch = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
 		let rpc_pool_watch = RpcTransactionPool::new(Arc::clone(&inner_watch), budget_watch);
 		let _open_stream = rpc_pool_watch
 			.submit_and_watch(H256::zero(), TransactionSource::External, bare_opaque_xt(5))
 			.await
 			.expect("first watched bare submission succeeds");
-		let _second_stream = rpc_pool_watch
+		let err = rpc_pool_watch
 			.submit_and_watch(H256::zero(), TransactionSource::External, bare_opaque_xt(6))
 			.await
-			.expect("concurrency slot must be released once validation finishes");
-		assert_eq!(inner_watch.submit_and_watch_calls.load(Ordering::SeqCst), 2);
+			.err()
+			.expect("watched bare submission beyond the burst must be rejected");
+		assert!(matches!(err, PoolError::ImmediatelyDropped));
+		assert_eq!(inner_watch.submit_and_watch_calls.load(Ordering::SeqCst), 1);
 	}
 
 	/// End-to-end regression test across all four public RPC submission methods sharing one
@@ -917,7 +742,7 @@ mod tests {
 	#[tokio::test]
 	async fn all_public_rpc_submission_methods_share_unsigned_budget() {
 		let inner = Arc::new(CountingPool::new());
-		let budget = Arc::new(RpcUnsignedSubmissionBudget::new(1, 1, Duration::from_secs(60)));
+		let budget = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
 		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
 
 		let client = Arc::new(MockClient::default());

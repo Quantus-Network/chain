@@ -60,7 +60,7 @@ sp-transaction-pool.default-features = true
 sp-transaction-pool.workspace = true
 strum = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-tokio = { features = ["macros", "time"], workspace = true, default-features = true }
+tokio = { features = ["macros", "rt", "sync", "time"], workspace = true, default-features = true }
 tokio-stream = { workspace = true }
 tracing = { workspace = true, default-features = true }
 

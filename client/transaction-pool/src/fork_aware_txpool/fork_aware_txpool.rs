@@ -2296,9 +2296,12 @@ mod reduce_multiview_result_tests {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::common::{
-		mock_api::{xt, MockChainApi, TestBlock, INVALID_CALL_THRESHOLD},
-		pool_scenarios,
+	use crate::{
+		common::{
+			mock_api::{xt, MockChainApi, TestBlock, INVALID_CALL_THRESHOLD},
+			pool_scenarios,
+		},
+		ValidationBudget,
 	};
 	use sp_core::H256;
 
@@ -2348,6 +2351,46 @@ mod tests {
 			.await;
 		assert!(result.is_err());
 		assert_eq!(pool.events_metrics_collector.tracked_txs_count().await, 0);
+	}
+
+	/// Every active view validates a submission. The validations of a budgeted submission take
+	/// turns and are charged one by one.
+	#[tokio::test]
+	async fn budgeted_submission_is_validated_in_one_view_at_a_time() {
+		let api = Arc::new(MockChainApi::with_validation_delay(Duration::from_millis(10)));
+		let genesis = H256::zero();
+		let (pool, [combined_task, _mempool_task]) =
+			ForkAwareTxPool::new_test(api.clone(), genesis, genesis, None);
+		tokio::spawn(combined_task);
+		let forks = [1, 2].map(H256::from_low_u64_be);
+		for fork in forks {
+			api.add_block(fork, genesis, vec![]);
+			pool.maintain(ChainEvent::NewBestBlock { hash: fork, tree_route: None }).await;
+		}
+		assert_eq!(pool.active_views_count(), 2);
+		let submit = |value| pool.submit_one(genesis, TransactionSource::External, xt(value));
+
+		let budget = Arc::new(ValidationBudget::new(2, Duration::from_secs(3600)));
+		let budgeted = budget
+			.admit(submit(1))
+			.expect("the burst covers a validation")
+			.await
+			.expect("the transaction is valid");
+		assert_eq!(api.validation_count(), 2);
+		assert_eq!(api.most_validations_at_once(), 1);
+		for fork in forks {
+			assert!(pool.ready_at(fork).await.any(|ready| ready.hash == budgeted));
+		}
+		assert!(budget.admit(submit(2)).is_none(), "the validation in each view is charged");
+
+		submit(2).await.expect("the transaction is valid");
+		assert_eq!(api.most_validations_at_once(), 2, "the views validate at the same time");
+	}
+
+	#[tokio::test]
+	async fn admitted_submissions_are_validated_within_their_budget() {
+		let (pool, api) = test_pool();
+		pool_scenarios::admitted_submissions_are_validated_within_their_budget(&pool, &api).await;
 	}
 
 	#[tokio::test]

@@ -19,7 +19,7 @@
 //! End-to-end scenarios shared by the single-state and fork-aware pool tests.
 
 use super::mock_api::{signed_xt, xt, Extrinsic, MockChainApi, TestBlock};
-use crate::fork_aware_txpool::TXMEMPOOL_REVALIDATION_PERIOD;
+use crate::{fork_aware_txpool::TXMEMPOOL_REVALIDATION_PERIOD, ValidationBudget};
 use futures::{Stream, StreamExt};
 use sc_transaction_pool_api::{
 	ChainEvent, InPoolTransaction, MaintainedTransactionPool, TransactionSource, TransactionStatus,
@@ -90,6 +90,38 @@ pub(crate) async fn replaced_transaction_ends_invalid<P: TestPool>(pool: &P, api
 	pool.maintain(finalized(finalized_block)).await;
 
 	assert_eq!(remaining_events(watcher).await, vec![TransactionStatus::Invalid]);
+}
+
+/// Whichever way a transaction is submitted, its validation is charged to the budget that the
+/// submission was admitted to.
+pub(crate) async fn admitted_submissions_are_validated_within_their_budget<P: TestPool>(
+	pool: &P,
+	api: &MockChainApi,
+) {
+	let budget = Arc::new(ValidationBudget::new(3, Duration::from_secs(3600)));
+	let source = TransactionSource::External;
+
+	budget
+		.admit(pool.submit_one(GENESIS, source, xt(1)))
+		.expect("within the burst")
+		.await
+		.expect("submit_one succeeds");
+	budget
+		.admit(pool.submit_at(GENESIS, source, vec![xt(2)]))
+		.expect("within the burst")
+		.await
+		.expect("submit_at succeeds");
+	let _watcher = budget
+		.admit(pool.submit_and_watch(GENESIS, source, xt(3)))
+		.expect("within the burst")
+		.await
+		.expect("submit_and_watch succeeds");
+	assert_eq!(api.budgeted_validation_count(), 3);
+	assert!(budget.admit(pool.submit_one(GENESIS, source, xt(4))).is_none());
+
+	pool.submit_one(GENESIS, source, xt(4)).await.expect("submit_one succeeds");
+	assert_eq!(api.budgeted_validation_count(), 3);
+	assert_eq!(api.validation_count(), 4);
 }
 
 /// Transactions from retracted blocks are resubmitted in execution order (common ancestor towards
