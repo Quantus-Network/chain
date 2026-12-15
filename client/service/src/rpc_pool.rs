@@ -27,8 +27,9 @@
 //!
 //! Wrapping the RPC-facing [`TransactionPool`] in [`RpcTransactionPool`] admits bare (unsigned)
 //! extrinsics to a shared [`ValidationBudget`], which the pool enforces on each validation job it
-//! schedules for them: the jobs are rate limited and run one at a time, so one of the pool's two
-//! validation workers stays free. Signed transactions and P2P gossip are not throttled.
+//! schedules for them: the jobs run one at a time, so one of the pool's two validation workers
+//! stays free, and the ones that do not verify their extrinsic are rate limited. A job that
+//! verifies its extrinsic spends nothing. Signed transactions and P2P gossip are not throttled.
 //!
 //! An RPC caller may spend only its own allowance of that budget, so that no single caller has
 //! the bare submissions of the others dropped. Callers are told apart by the address the RPC
@@ -48,22 +49,21 @@ use sp_core::traits::SpawnNamed;
 use sp_runtime::traits::Block as BlockT;
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
-/// Burst capacity (tokens) for bare (unsigned) RPC extrinsic validations.
-///
-/// Each private-batch proof settles up to 14 exits and each public-batch proof up to 742 exits,
-/// so an 8-proof burst accommodates thousands of legitimate exits submitted back-to-back.
+/// Burst capacity (tokens) for bare (unsigned) RPC extrinsic validations that fail, and the
+/// number of such validations that may be waiting or running.
 pub const DEFAULT_UNSIGNED_RPC_BURST: u32 = 8;
 
-/// Refill interval per token for bare (unsigned) RPC extrinsic validations (4 validations/sec).
+/// Refill interval per token for bare (unsigned) RPC extrinsic validations that fail (4 per
+/// second).
 ///
 /// Even under a sustained public RPC flood of ~23 ms public-batch junk proofs, worst-case CPU
-/// consumption on the targeted RPC node is bounded to ~92 ms/sec (<10% of one core), while still
-/// permitting up to ~48 batch proofs per 12-second block for legitimate exit traffic.
+/// consumption on the targeted RPC node is bounded to ~92 ms/sec (<10% of one core). Proofs that
+/// verify are not limited by this rate.
 pub const DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Burst of validations that one RPC caller may spend of [`DEFAULT_UNSIGNED_RPC_BURST`]: a
 /// quarter. The pool validates a submission once per active view, so with two views or more a
-/// caller has to wait between its submissions.
+/// caller whose submission fails in each has to wait before its next one.
 pub const DEFAULT_UNSIGNED_RPC_BURST_PER_CALLER: u32 = 2;
 
 /// Refill interval per token of one RPC caller: a quarter of the rate of
@@ -434,6 +434,8 @@ mod tests {
 		entered: Arc<Notify>,
 		release: Option<Arc<Notify>>,
 		finished: Notify,
+		/// Whether `submit_one` validates the extrinsic and verifies it.
+		verifies: bool,
 	}
 
 	impl CountingPool {
@@ -445,6 +447,7 @@ mod tests {
 				entered: Arc::new(Notify::new()),
 				release: None,
 				finished: Notify::new(),
+				verifies: false,
 			}
 		}
 
@@ -458,6 +461,7 @@ mod tests {
 				entered: Arc::clone(&entered),
 				release: Some(Arc::clone(&release)),
 				finished: Notify::new(),
+				verifies: false,
 			};
 			(pool, entered, release)
 		}
@@ -496,6 +500,12 @@ mod tests {
 			if let Some(release) = &self.release {
 				self.entered.notify_one();
 				release.notified().await;
+			}
+			if self.verifies {
+				ValidationBudget::turn()
+					.await
+					.expect("a bare submission is admitted")
+					.verified();
 			}
 			self.finished.notify_one();
 			Ok(BlakeTwo256::hash_of(&xt))
@@ -893,6 +903,24 @@ mod tests {
 
 		assert!(submit("10.0.0.3", 11).await.is_err(), "the budget is spent");
 		assert_eq!(inner.total_submissions(), 3);
+	}
+
+	/// The budget and the allowance cover one validation that fails. The pool verifies every
+	/// extrinsic, so a caller's submissions spend nothing and are all admitted.
+	#[tokio::test]
+	async fn bare_submissions_that_the_pool_verifies_spend_nothing() {
+		let inner = Arc::new(CountingPool { verifies: true, ..CountingPool::new() });
+		let budget = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
+		let rpc_pool = RpcTransactionPool::new(Arc::clone(&inner), budget);
+
+		for tag in 0..10 {
+			let submitted = sc_rpc_server::with_caller(
+				"10.0.0.1".parse().unwrap(),
+				rpc_pool.submit_one(H256::zero(), TransactionSource::External, bare_opaque_xt(tag)),
+			);
+			assert!(submitted.await.is_ok());
+		}
+		assert_eq!(inner.total_submissions(), 10);
 	}
 
 	/// Serves the four public submission methods on an RPC server, each to a client of its

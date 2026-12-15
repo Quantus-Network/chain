@@ -68,7 +68,7 @@ tracing = { workspace = true, default-features = true }
 assert_matches = { workspace = true }
 criterion = { workspace = true, default-features = true }
 rstest = { workspace = true }
-tokio = { features = ["rt-multi-thread"], workspace = true, default-features = false }
+tokio = { features = ["rt-multi-thread", "test-util"], workspace = true, default-features = false }
 
 [lints]
 workspace = true

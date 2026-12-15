@@ -2354,7 +2354,7 @@ mod tests {
 	}
 
 	/// Every active view validates a submission. The validations of a budgeted submission take
-	/// turns and are charged one by one.
+	/// turns, and each one that fails is spent.
 	#[tokio::test]
 	async fn budgeted_submission_is_validated_in_one_view_at_a_time() {
 		let api = Arc::new(MockChainApi::with_validation_delay(Duration::from_millis(10)));
@@ -2381,16 +2381,25 @@ mod tests {
 		for fork in forks {
 			assert!(pool.ready_at(fork).await.any(|ready| ready.hash == budgeted));
 		}
-		assert!(budget.admit(None, submit(2)).is_none(), "the validation in each view is charged");
+		budget
+			.admit(None, submit(INVALID_CALL_THRESHOLD))
+			.expect("the valid transaction spent nothing")
+			.await
+			.expect_err("the transaction is invalid");
+		assert!(
+			budget.admit(None, submit(2)).is_none(),
+			"the failed validation in each view is spent"
+		);
 
 		submit(2).await.expect("the transaction is valid");
 		assert_eq!(api.most_validations_at_once(), 2, "the views validate at the same time");
 	}
 
-	/// Two views validate a submission, which so spends its caller's allowance of two
-	/// validations. Another caller still has its own.
+	/// Two views validate a submission. One that they both reject so spends its caller's
+	/// allowance of two validations, and one that they verify spends nothing. Another caller
+	/// still has its own allowance.
 	#[tokio::test]
-	async fn caller_is_charged_for_the_validation_in_every_view() {
+	async fn caller_spends_the_failed_validation_in_every_view() {
 		let api = Arc::new(MockChainApi::default());
 		let genesis = H256::zero();
 		let (pool, [combined_task, _mempool_task]) =
@@ -2407,19 +2416,26 @@ mod tests {
 		let budget = Arc::new(ValidationBudget::new(8, hour).with_caller_allowance(2, hour));
 		let [spender, other] = ["10.0.0.1", "10.0.0.2"].map(|caller| caller.parse().ok());
 
+		for valid in [1, 2, 3] {
+			budget
+				.admit(spender, submit(valid))
+				.expect("the allowance covers a validation")
+				.await
+				.expect("the transaction is valid");
+		}
 		budget
-			.admit(spender, submit(1))
+			.admit(spender, submit(INVALID_CALL_THRESHOLD))
 			.expect("the allowance covers a validation")
 			.await
-			.expect("the transaction is valid");
-		assert!(budget.admit(spender, submit(2)).is_none());
+			.expect_err("the transaction is invalid");
+		assert!(budget.admit(spender, submit(4)).is_none());
 
 		budget
-			.admit(other, submit(3))
+			.admit(other, submit(4))
 			.expect("the allowance covers a validation")
 			.await
 			.expect("the transaction is valid");
-		assert_eq!(api.budgeted_validation_count(), 4);
+		assert_eq!(api.budgeted_validation_count(), 10);
 	}
 
 	#[tokio::test]

@@ -77,13 +77,16 @@ impl SubmissionInterceptor<Block> for PrivateBatchInterceptor {
 
 		// The checks below verify the proof up to twice, so they take their turn among the
 		// validations of budgeted submissions.
-		let _turn = sc_transaction_pool::ValidationBudget::turn().await;
+		let mut turn = sc_transaction_pool::ValidationBudget::turn().await;
 
 		// 1. The runtime's own pool-admission checks.
 		match self.client.runtime_api().validate_transaction(at, source, xt.clone(), at) {
 			Ok(Ok(_)) => {},
 			Ok(Err(e)) => return self.decline(&format!("runtime rejected it: {e:?}")),
 			Err(e) => return self.decline(&format!("validate_transaction failed: {e}")),
+		}
+		if let Some(turn) = &mut turn {
+			turn.verified();
 		}
 
 		let proof = match Proof::from_bytes(proof_bytes, &self.aggregator.private_batch_common) {

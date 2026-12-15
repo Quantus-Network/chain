@@ -163,28 +163,31 @@ fn spawn_validation_workers(
 	(sender, sender_maintained)
 }
 
-/// Runs `job` on a validation worker of `lane`.
+/// Runs the validation `job` on a validation worker of `lane`.
 ///
 /// A job that has reached the lane runs to its end even if the caller stops waiting for it, so
-/// the turn of a budgeted one is released by the job and not by the caller.
-async fn run_on_validation_worker<Output: Send + 'static>(
+/// the turn of a budgeted one is ended by the job and not by the caller.
+async fn run_on_validation_worker(
 	lane: &mpsc::Sender<ValidationTask>,
-	job: impl FnOnce() -> Output + Send + 'static,
-) -> Result<Output, Error> {
-	let turn = validation_budget::ValidationBudget::turn().await;
+	job: impl FnOnce() -> Result<TransactionValidity, Error> + Send + 'static,
+) -> Result<TransactionValidity, Error> {
+	let mut turn = validation_budget::ValidationBudget::turn().await;
 	let (tx, rx) = oneshot::channel();
 	lane.send(
 		async move {
-			let output = job();
+			let validity = job();
+			if let (Some(turn), Ok(Ok(_))) = (&mut turn, &validity) {
+				turn.verified();
+			}
 			drop(turn);
-			let _ = tx.send(output);
+			let _ = tx.send(validity);
 		}
 		.boxed(),
 	)
 	.await
 	.map_err(|e| Error::RuntimeApi(format!("Validation pool down: {:?}", e)))?;
 
-	rx.await.map_err(|_| Error::RuntimeApi("Validation was canceled".into()))
+	rx.await.map_err(|_| Error::RuntimeApi("Validation was canceled".into()))?
 }
 
 impl<Client, Block> FullChainApi<Client, Block> {
@@ -288,7 +291,7 @@ where
 			start.elapsed().into()
 		);
 
-		validity?
+		validity
 	}
 
 	/// Validates a transaction by calling into the runtime.
@@ -422,6 +425,7 @@ where
 #[cfg(test)]
 mod validation_lane_tests {
 	use super::*;
+	use sp_runtime::transaction_validity::InvalidTransaction;
 	use std::sync::atomic::{AtomicU8, Ordering};
 
 	/// When both lanes have a ready job, Maintained must always win.
@@ -493,6 +497,10 @@ mod validation_lane_tests {
 		}
 	}
 
+	fn valid() -> Result<TransactionValidity, Error> {
+		Ok(Ok(Default::default()))
+	}
+
 	/// A validation whose submission is cancelled still occupies a worker. The next budgeted
 	/// validation must wait for it, and the other worker must stay free for everything else.
 	#[tokio::test]
@@ -511,6 +519,7 @@ mod validation_lane_tests {
 						run_on_validation_worker(&lane, move || {
 							let _ = started.send(());
 							let _ = may_finish.recv();
+							valid()
 						})
 						.await
 					}
@@ -523,16 +532,17 @@ mod validation_lane_tests {
 
 		let mut next = Box::pin(
 			budget
-				.admit(None, run_on_validation_worker(&lane, || ()))
+				.admit(None, run_on_validation_worker(&lane, valid))
 				.expect("within the burst"),
 		);
 		assert!(futures::poll!(&mut next).is_pending());
 
 		for _ in 0..3 {
-			tokio::time::timeout(Duration::from_secs(10), run_on_validation_worker(&lane, || ()))
+			tokio::time::timeout(Duration::from_secs(10), run_on_validation_worker(&lane, valid))
 				.await
 				.expect("a worker is free for a validation outside of the budget")
-				.expect("the workers are running");
+				.expect("the workers are running")
+				.expect("the transaction is valid");
 		}
 		assert!(
 			futures::poll!(&mut next).is_pending(),
@@ -543,6 +553,28 @@ mod validation_lane_tests {
 		tokio::time::timeout(Duration::from_secs(10), next)
 			.await
 			.expect("the turn is released when the cancelled validation finishes")
-			.expect("the workers are running");
+			.expect("the workers are running")
+			.expect("the transaction is valid");
+	}
+
+	/// The budget covers one validation. Validations that verify their transaction leave it
+	/// whole, and the one that does not spends it.
+	#[tokio::test]
+	async fn validation_on_a_worker_spends_of_its_budget_only_if_it_fails() {
+		let (lane, _maintained_lane) = spawn_validation_workers(&ThreadSpawner);
+		let budget =
+			Arc::new(validation_budget::ValidationBudget::new(1, Duration::from_secs(3600)));
+		let validate = |job: fn() -> Result<TransactionValidity, Error>| {
+			let admitted = budget.admit(None, run_on_validation_worker(&lane, job));
+			async move { Some(admitted?.await.expect("the workers are running")) }
+		};
+
+		for _ in 0..3 {
+			assert!(validate(valid).await.is_some_and(|validity| validity.is_ok()));
+		}
+		assert!(validate(|| Ok(Err(InvalidTransaction::BadProof.into())))
+			.await
+			.is_some_and(|validity| validity.is_err()));
+		assert!(validate(valid).await.is_none(), "the failed validation is spent");
 	}
 }
