@@ -84,7 +84,7 @@ async fn run(
 					return;
 				};
 				if notification.is_new_best {
-					on_new_best(&aggregator, &client, notification.hash);
+					on_new_best(&aggregator, &client);
 				}
 			},
 			_ = ticker.tick().fuse() => {},
@@ -106,11 +106,15 @@ fn build_prover() -> Result<PublicBatchProver, String> {
 	.map_err(|e| format!("{e:#}"))
 }
 
-/// Evict what can no longer settle on top of the new best block `best`:
-/// proofs with a nullifier its state records as used, proofs past their
-/// expiry, and buckets whose block the runtime no longer accepts.
-fn on_new_best(aggregator: &Aggregator, client: &FullClient, best: H256) {
+/// Evict what can no longer settle on top of the client's best block: proofs
+/// with a nullifier its state records as used, proofs past their expiry, and
+/// buckets whose block the runtime no longer accepts.
+fn on_new_best(aggregator: &Aggregator, client: &FullClient) {
 	let mut custody = aggregator.custody.lock();
+	// Read under the lock, and not taken from the import notification: proofs
+	// are admitted against the client's best block, which a queued notification
+	// may already trail.
+	let best = client.info().best_hash;
 
 	// Settlements are read from `best`'s state, not from block events: a reorg
 	// makes blocks canonical that were never best, so their events go unseen.
@@ -202,8 +206,8 @@ fn maybe_prove(
 	}
 
 	let snapshot = {
-		let best = client.info().best_hash;
 		let mut custody = aggregator.custody.lock();
+		let best = client.info().best_hash;
 		let candidate = custody
 			.pool()
 			.bucket_stats()
