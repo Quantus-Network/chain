@@ -17,11 +17,11 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::LOG_TARGET;
-use log::trace;
+use log::{debug, trace};
 use sc_network_common::sync::message;
 use sc_network_types::PeerId;
 use sp_arithmetic::traits::Saturating;
-use sp_runtime::traits::{Block as BlockT, NumberFor, One};
+use sp_runtime::traits::{Block as BlockT, Header as _, NumberFor, One, SaturatedConversion};
 use std::{
 	cmp,
 	collections::{BTreeMap, HashMap},
@@ -82,9 +82,41 @@ impl<B: BlockT> BlockCollection<B> {
 	}
 
 	/// Insert a set of blocks into collection.
-	pub fn insert(&mut self, start: NumberFor<B>, blocks: Vec<message::BlockData<B>>, who: PeerId) {
+	pub fn insert(
+		&mut self,
+		start: NumberFor<B>,
+		mut blocks: Vec<message::BlockData<B>>,
+		who: PeerId,
+	) {
 		if blocks.is_empty() {
 			return
+		}
+
+		let end = start + (blocks.len() as u32).into();
+		match self.blocks.range_mut(..start).next_back() {
+			// A truncated response is the top of its range. Keep downloading only the blocks
+			// below it.
+			Some((&range_start, BlockRangeState::Downloading { len, .. })) => {
+				*len = cmp::min(*len, start - range_start);
+			},
+			Some((&range_start, range)) if range_start + range.len() >= end => {
+				trace!(target: LOG_TARGET, "Ignored block data already downloaded: {}", start);
+				return
+			},
+			_ => (),
+		}
+		// A response to a request made before its range was split reaches into the ranges
+		// above. Those still being downloaded give way to it; a complete one ends it.
+		while let Some((&next_start, next)) = self.blocks.range(start + One::one()..end).next() {
+			match next {
+				BlockRangeState::Downloading { len, .. } if next_start + *len <= end => {
+					self.blocks.remove(&next_start);
+				},
+				_ => {
+					blocks.truncate((next_start - start).saturated_into());
+					break
+				},
+			}
 		}
 
 		match self.blocks.get(&start) {
@@ -124,7 +156,7 @@ impl<B: BlockT> BlockCollection<B> {
 		// First block number that we need to download
 		let first_different = common + <NumberFor<B>>::one();
 		let count = (count as u32).into();
-		let (mut range, downloading) = {
+		let (mut range, mut downloading) = {
 			// Iterate through the ranges in `self.blocks` looking for a range to download
 			let mut downloading_iter = self.blocks.iter().peekable();
 			let mut prev: Option<(&NumberFor<B>, &BlockRangeState<B>)> = None;
@@ -192,6 +224,18 @@ impl<B: BlockT> BlockCollection<B> {
 			return None
 		}
 
+		// A range already being downloaded in a bigger request is split: its top `count` blocks
+		// become this peer's own range, the rest stays with the peers downloading it.
+		if downloading > 0 && range.end - range.start > count {
+			if let Some(BlockRangeState::Downloading { len, .. }) =
+				self.blocks.get_mut(&range.start)
+			{
+				*len = range.end - count - range.start;
+			}
+			range.start = range.end - count;
+			downloading = 0;
+		}
+
 		self.peer_requests.insert(who, range.start);
 		self.blocks.insert(
 			range.start,
@@ -205,25 +249,47 @@ impl<B: BlockT> BlockCollection<B> {
 
 	/// Get a valid chain of blocks ordered in descending order and ready for importing into
 	/// the blockchain.
-	/// `from` is the maximum block number for the start of the range that we are interested in.
+	/// `from` is the maximum block number for the start of the range that we are interested in,
+	/// and `is_known` tells whether we have a block, in the chain or queued for import.
+	///
+	/// A range is drained only if its lowest block extends the range drained before it or a
+	/// block we have. The first range that extends neither is removed instead, and the peer
+	/// that sent it is returned with the blocks drained below it. Nothing above it is drained.
+	///
 	/// The function will return empty Vec if the first block ready is higher than `from`.
 	/// For each returned block hash `clear_queued` must be called at some later stage.
-	pub fn ready_blocks(&mut self, from: NumberFor<B>) -> Vec<BlockData<B>> {
+	pub fn ready_blocks(
+		&mut self,
+		from: NumberFor<B>,
+		is_known: impl Fn(&B::Hash) -> bool,
+	) -> (Vec<BlockData<B>>, Option<PeerId>) {
 		let mut ready = Vec::new();
 
 		let mut prev = from;
+		let mut prev_hash = None;
+		let mut disconnected = None;
 		for (&start, range_data) in &mut self.blocks {
 			if start > prev {
 				break
 			}
 			let len = match range_data {
 				BlockRangeState::Complete(blocks) => {
+					let parent_hash = blocks
+						.first()
+						.and_then(|b| b.block.header.as_ref())
+						.map(|header| header.parent_hash());
+					if parent_hash.is_some_and(|parent_hash| {
+						Some(parent_hash) != prev_hash.as_ref() && !is_known(parent_hash)
+					}) {
+						disconnected = Some(start);
+						break
+					}
 					let len = (blocks.len() as u32).into();
 					prev = start + len;
 					if let Some(BlockData { block, .. }) = blocks.first() {
-						self.queued_blocks
-							.insert(block.hash, (start, start + (blocks.len() as u32).into()));
+						self.queued_blocks.insert(block.hash, (start, prev));
 					}
+					prev_hash = blocks.last().map(|b| b.block.hash);
 					// Remove all elements from `blocks` and add them to `ready`
 					ready.append(blocks);
 					len
@@ -233,8 +299,16 @@ impl<B: BlockT> BlockCollection<B> {
 			};
 			*range_data = BlockRangeState::Queued { len };
 		}
+		let disconnected_peer = disconnected.and_then(|start| match self.blocks.remove(&start) {
+			Some(BlockRangeState::Complete(blocks)) => {
+				let peer = blocks.first().and_then(|b| b.origin);
+				debug!(target: LOG_TARGET, "Blocks from #{start} sent by {peer:?} connect to nothing we have");
+				peer
+			},
+			_ => None,
+		});
 		trace!(target: LOG_TARGET, "{} blocks ready for import", ready.len());
-		ready
+		(ready, disconnected_peer)
 	}
 
 	pub fn clear_queued(&mut self, hash: &B::Hash) {
@@ -270,6 +344,7 @@ impl<B: BlockT> BlockCollection<B> {
 #[cfg(test)]
 mod test {
 	use super::{BlockCollection, BlockData, BlockRangeState};
+	use crate::strategy::chain_sync::security_tests::chained_blocks;
 	use sc_network_common::sync::message;
 	use sc_network_types::PeerId;
 	use sp_core::H256;
@@ -321,14 +396,14 @@ mod test {
 
 		bc.clear_peer_download(&peer1);
 		bc.insert(41, blocks[41..81].to_vec(), peer1);
-		assert_eq!(bc.ready_blocks(1), vec![]);
+		assert_eq!(bc.ready_blocks(1, |_| false).0, vec![]);
 		assert_eq!(bc.needed_blocks(peer1, 40, 150, 0, 1, 200), Some(121..151));
 		bc.clear_peer_download(&peer0);
 		bc.insert(1, blocks[1..11].to_vec(), peer0);
 
 		assert_eq!(bc.needed_blocks(peer0, 40, 150, 0, 1, 200), Some(11..41));
 		assert_eq!(
-			bc.ready_blocks(1),
+			bc.ready_blocks(1, |_| false).0,
 			blocks[1..11]
 				.iter()
 				.map(|b| BlockData { block: b.clone(), origin: Some(peer0) })
@@ -338,7 +413,7 @@ mod test {
 		bc.clear_peer_download(&peer0);
 		bc.insert(11, blocks[11..41].to_vec(), peer0);
 
-		let ready = bc.ready_blocks(12);
+		let ready = bc.ready_blocks(12, |_| false).0;
 		assert_eq!(
 			ready[..30],
 			blocks[11..41]
@@ -361,8 +436,8 @@ mod test {
 		bc.clear_peer_download(&peer1);
 		bc.insert(121, blocks[121..150].to_vec(), peer1);
 
-		assert_eq!(bc.ready_blocks(80), vec![]);
-		let ready = bc.ready_blocks(81);
+		assert_eq!(bc.ready_blocks(80, |_| false).0, vec![]);
+		let ready = bc.ready_blocks(81, |_| false).0;
 		assert_eq!(
 			ready[..40],
 			blocks[81..121]
@@ -414,7 +489,7 @@ mod test {
 		bc.insert(40, blocks[..5].to_vec(), peer);
 
 		// our "node" started on a fork, with its current best = 47, which is > common
-		let ready = bc.ready_blocks(48);
+		let ready = bc.ready_blocks(48, |_| false).0;
 		assert_eq!(
 			ready,
 			blocks[..5]
@@ -443,7 +518,7 @@ mod test {
 		bc.insert(40, blocks.to_vec(), peer);
 
 		// request any blocks starting from 1000 or lower.
-		let ready = bc.ready_blocks(1000);
+		let ready = bc.ready_blocks(1000, |_| false).0;
 		assert_eq!(
 			ready,
 			blocks
@@ -663,5 +738,198 @@ mod test {
 		// A peer advertising the maximum possible best block number must not overflow when
 		// cropping the request range to the peer's best, nor produce an empty range.
 		assert_eq!(bc.needed_blocks(peer, 40, u64::MAX, 0, 1, 200), Some(1..41));
+	}
+
+	fn ready_hashes(bc: &mut BlockCollection<Block>, from: u64) -> Vec<H256> {
+		bc.ready_blocks(from, |_| false).0.iter().map(|b| b.block.hash).collect()
+	}
+
+	fn hashes(blocks: &[message::BlockData<Block>]) -> Vec<H256> {
+		blocks.iter().map(|b| b.hash).collect()
+	}
+
+	#[test]
+	fn range_connecting_to_nothing_we_have_is_dropped_and_its_sender_returned() {
+		let mut bc = BlockCollection::<Block>::new();
+		let peer = PeerId::random();
+		let _ = bc.needed_blocks(peer, 10, 100, 0, 1, 200);
+		bc.clear_peer_download(&peer);
+		bc.insert(1, chained_blocks(H256::random(), 10, 10), peer);
+
+		assert_eq!(bc.ready_blocks(1, |_| false), (vec![], Some(peer)));
+		assert!(is_empty(&bc));
+		assert_eq!(bc.needed_blocks(peer, 10, 100, 0, 1, 200), Some(1..11));
+	}
+
+	#[test]
+	fn range_extending_a_block_we_have_is_drained() {
+		let mut bc = BlockCollection::<Block>::new();
+		let peer = PeerId::random();
+		let parent = H256::random();
+		bc.insert(1, chained_blocks(parent, 10, 10), peer);
+
+		let (ready, disconnected) = bc.ready_blocks(1, |hash| *hash == parent);
+		assert_eq!((ready.len(), disconnected), (10, None));
+	}
+
+	#[test]
+	fn range_not_extending_the_range_below_it_is_dropped_after_that_range_is_drained() {
+		let mut bc = BlockCollection::<Block>::new();
+		let honest = PeerId::random();
+		let forger = PeerId::random();
+		let best = H256::random();
+		let lower = chained_blocks(best, 10, 10);
+		bc.insert(1, lower.clone(), honest);
+		bc.insert(11, chained_blocks(H256::random(), 20, 10), forger);
+
+		let (ready, disconnected) = bc.ready_blocks(1, |hash| *hash == best);
+		assert!(ready.iter().map(|b| b.block.hash).eq(hashes(&lower)));
+		assert_eq!(disconnected, Some(forger));
+		assert_eq!(bc.needed_blocks(forger, 10, 100, 10, 1, 200), Some(11..21));
+	}
+
+	/// Several peers download the same range. A copy arriving after the range was queued
+	/// replaces it, so it is checked like any other range rather than trusted for being low.
+	#[test]
+	fn late_copy_of_a_queued_range_is_checked() {
+		let mut bc = BlockCollection::<Block>::new();
+		let honest = PeerId::random();
+		let forger = PeerId::random();
+		let best = H256::random();
+		let _ = bc.needed_blocks(honest, 10, 100, 0, 5, 200);
+		let _ = bc.needed_blocks(forger, 10, 100, 0, 5, 200);
+		let lower = chained_blocks(best, 10, 10);
+		bc.clear_peer_download(&honest);
+		bc.insert(1, lower.clone(), honest);
+		assert_eq!(bc.ready_blocks(1, |hash| *hash == best).0.len(), 10);
+
+		bc.clear_peer_download(&forger);
+		bc.insert(1, chained_blocks(H256::random(), 10, 10), forger);
+		let known = hashes(&lower);
+		assert_eq!(bc.ready_blocks(11, |hash| known.contains(hash)), (vec![], Some(forger)));
+	}
+
+	/// Blocks 1 to 64 are downloaded from two peers, and `peer0` could only fit the top 57 in its
+	/// response.
+	fn shared_range_truncated_by_peer0(
+	) -> (BlockCollection<Block>, Vec<message::BlockData<Block>>, PeerId, PeerId) {
+		let mut bc = BlockCollection::new();
+		let (peer0, peer1) = (PeerId::random(), PeerId::random());
+		let blocks = generate_blocks(65);
+
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 0, 5, 200), Some(1..65));
+		assert_eq!(bc.needed_blocks(peer1, 64, 1000, 0, 5, 200), Some(1..65));
+		bc.clear_peer_download(&peer0);
+		bc.insert(8, blocks[8..65].to_vec(), peer0);
+
+		(bc, blocks, peer0, peer1)
+	}
+
+	#[test]
+	fn truncated_response_shrinks_a_shared_range_to_the_missing_blocks() {
+		let (mut bc, blocks, peer0, peer1) = shared_range_truncated_by_peer0();
+		let peer2 = PeerId::random();
+
+		assert_eq!(bc.ready_blocks(1, |_| false).0, vec![]);
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 0, 5, 200), Some(1..8));
+		assert_eq!(bc.needed_blocks(peer2, 64, 1000, 0, 5, 200), Some(1..8));
+
+		// The in-flight request of `peer1` for the whole range gets the same truncated response.
+		bc.clear_peer_download(&peer1);
+		bc.insert(8, blocks[8..65].to_vec(), peer1);
+		assert_eq!(bc.needed_blocks(peer1, 64, 1000, 0, 5, 200), Some(1..8));
+
+		bc.clear_peer_download(&peer2);
+		bc.insert(1, blocks[1..8].to_vec(), peer2);
+		assert_eq!(ready_hashes(&mut bc, 1), hashes(&blocks[1..65]));
+
+		// The other holders of the missing blocks have nothing left to release.
+		bc.clear_peer_download(&peer0);
+		bc.clear_peer_download(&peer1);
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 64, 5, 200), Some(65..129));
+	}
+
+	#[test]
+	fn response_truncated_again_shrinks_the_range_further() {
+		let (mut bc, blocks, peer0, _) = shared_range_truncated_by_peer0();
+
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 0, 5, 200), Some(1..8));
+		bc.clear_peer_download(&peer0);
+		bc.insert(5, blocks[5..8].to_vec(), peer0);
+
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 0, 5, 200), Some(1..5));
+		bc.clear_peer_download(&peer0);
+		bc.insert(1, blocks[1..5].to_vec(), peer0);
+		assert_eq!(ready_hashes(&mut bc, 1), hashes(&blocks[1..65]));
+	}
+
+	#[test]
+	fn shrunk_range_is_released_with_its_last_holder() {
+		let (mut bc, _, peer0, peer1) = shared_range_truncated_by_peer0();
+
+		// With one download per range the missing blocks stay reserved for `peer1`.
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 0, 1, 200), Some(65..129));
+		bc.clear_peer_download(&peer1);
+		assert_eq!(bc.needed_blocks(peer1, 64, 1000, 0, 1, 200), Some(1..8));
+	}
+
+	#[test]
+	fn truncated_response_from_the_only_holder_leaves_other_ranges_alone() {
+		let mut bc = BlockCollection::<Block>::new();
+		let (peer0, peer1) = (PeerId::random(), PeerId::random());
+		let blocks = generate_blocks(129);
+
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 0, 1, 200), Some(1..65));
+		assert_eq!(bc.needed_blocks(peer1, 64, 1000, 0, 1, 200), Some(65..129));
+		bc.clear_peer_download(&peer1);
+		bc.insert(72, blocks[72..129].to_vec(), peer1);
+
+		assert_eq!(bc.needed_blocks(peer1, 64, 1000, 0, 1, 200), Some(65..72));
+		assert_eq!(bc.needed_blocks(PeerId::random(), 64, 1000, 0, 2, 200), Some(1..65));
+	}
+
+	/// Blocks 1 to 64 are being downloaded by `peer0` when `peer1`, asking for 32 blocks,
+	/// takes the top half of that range as its own.
+	fn range_split_by_a_smaller_request(
+	) -> (BlockCollection<Block>, Vec<message::BlockData<Block>>, PeerId, PeerId) {
+		let mut bc = BlockCollection::new();
+		let (peer0, peer1) = (PeerId::random(), PeerId::random());
+		let blocks = generate_blocks(65);
+
+		assert_eq!(bc.needed_blocks(peer0, 64, 1000, 0, 5, 200), Some(1..65));
+		assert_eq!(bc.needed_blocks(peer1, 32, 1000, 0, 5, 200), Some(33..65));
+		assert_eq!(bc.needed_blocks(PeerId::random(), 32, 1000, 0, 5, 200), Some(1..33));
+
+		(bc, blocks, peer0, peer1)
+	}
+
+	/// `peer0` answers its whole request first: the split-off range is still outstanding, so
+	/// the response fills it and `peer1`'s later answer has nothing to add.
+	#[test]
+	fn full_response_fills_a_split_off_range_still_being_downloaded() {
+		let (mut bc, blocks, peer0, peer1) = range_split_by_a_smaller_request();
+
+		bc.clear_peer_download(&peer0);
+		bc.insert(1, blocks[1..65].to_vec(), peer0);
+		assert_eq!(ready_hashes(&mut bc, 1), hashes(&blocks[1..65]));
+
+		bc.clear_peer_download(&peer1);
+		bc.insert(33, blocks[33..65].to_vec(), peer1);
+		assert_eq!(ready_hashes(&mut bc, 65), vec![]);
+		assert_eq!(bc.needed_blocks(peer1, 64, 1000, 64, 5, 200), Some(65..129));
+	}
+
+	/// `peer1` answers first: `peer0`'s response then stops below the complete range.
+	#[test]
+	fn full_response_stops_below_a_split_off_range_already_complete() {
+		let (mut bc, blocks, peer0, peer1) = range_split_by_a_smaller_request();
+
+		bc.clear_peer_download(&peer1);
+		bc.insert(33, blocks[33..65].to_vec(), peer1);
+		assert_eq!(ready_hashes(&mut bc, 1), vec![]);
+
+		bc.clear_peer_download(&peer0);
+		bc.insert(1, blocks[1..65].to_vec(), peer0);
+		assert_eq!(ready_hashes(&mut bc, 1), hashes(&blocks[1..65]));
 	}
 }

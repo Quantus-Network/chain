@@ -364,6 +364,22 @@ service and must never be reachable from the open internet.
 | `--name` | Node display name | Auto-generated |
 | `--base-path` | Data directory | `~/.local/share/quantus-node` |
 
+### Public-Batch Aggregator (opt-in)
+
+A node can aggregate the wormhole private-batch proofs it hears about into
+public-batch proofs, earning the aggregator share of the fee for each batch it
+settles. See `docs/wormhole-zk.md` for how admission and eviction work.
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `--public-batch-aggregator` | Enable public-batch aggregation | off |
+| `--public-batch-aggregator-address` | SS58 address bound into every public batch (required when enabled) | — |
+| `--public-batch-min-proofs` | Minimum pooled proofs before a partial batch is proved | `1` |
+| `--public-batch-max-wait` | Seconds a partial batch may wait before being proved | `60` |
+| `--public-batch-reprove-after` | Seconds before a bucket already sent to the prover may be proved again | `120` |
+| `--public-batch-proof-expiry` | Seconds a pooled proof is kept before being dropped | block-hash acceptance window |
+| `--public-batch-pool-max-proofs` | Maximum proofs held across all buckets | `1024` |
+
 
 
 ## Monitoring Your Node
@@ -569,7 +585,14 @@ The node delegates the mining task (finding a valid nonce) to external miner ser
 - **Miners** act as QUIC clients, connecting to the node
 - Single bidirectional stream per miner connection
 - Connection persists across multiple mining jobs
-- Multiple miners can connect simultaneously
+- Multiple miners can connect simultaneously. Only the *pre-auth* window is
+  bounded: the node keeps at most 32 handshakes that have not yet sent a valid
+  `Ready`, each for at most 10 seconds, and admits a newcomer beyond that by
+  dropping the oldest in-flight handshake rather than refusing the newcomer.
+  Already-authenticated miners are not affected. Every connect also costs one
+  extra round-trip, because the node answers the first Initial with a QUIC
+  Retry to validate the source address. A miner whose handshake is dropped
+  should simply retry.
 - **Miners must send QUIC keep-alives** (e.g. every 5–15 seconds). The node
   sends no keep-alives and enforces a 60-second idle timeout; job traffic is
   event-driven, so on a quiet or high-difficulty chain a mining round can

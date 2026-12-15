@@ -28,6 +28,7 @@ use crate::{
 	litep2p::{
 		discovery::{Discovery, DiscoveryEvent},
 		peerstore::Peerstore,
+		pinned::PinnedPeers,
 		service::{Litep2pNetworkService, NetworkServiceCommand},
 		shim::{
 			bitswap::BitswapServer,
@@ -96,6 +97,7 @@ use std::{
 
 mod discovery;
 mod peerstore;
+mod pinned;
 mod service;
 pub mod shim;
 
@@ -175,6 +177,9 @@ pub struct Litep2pNetworkBackend {
 	/// `Peerset` handles to notification protocols.
 	peerset_handles: HashMap<ProtocolName, ProtocolControlHandle>,
 
+	/// Peers that are pinned in `litep2p`.
+	pinned_peers: PinnedPeers,
+
 	/// Pending Kademlia queries.
 	pending_queries: HashMap<QueryId, KadQuery>,
 
@@ -239,12 +244,16 @@ impl Litep2pNetworkBackend {
 		Self::parse_addresses(peers.into_iter())
 			.into_iter()
 			.filter_map(|(peer, addresses)| {
-				// `peers` contained multiaddress in the form `/p2p/<peer ID>`
+				// `peers` contained multiaddress in the form `/p2p/<peer ID>`, pin the peer so
+				// that its address is kept once it is learned from the network
 				if addresses.is_empty() {
+					self.litep2p.pin_peer(peer.into());
 					return Some(peer)
 				}
 
-				if self.litep2p.add_known_address(peer.into(), addresses.clone().into_iter()) == 0 {
+				// Reserved peers are chosen locally and must stay dialable, so pin them.
+				if self.litep2p.add_pinned_address(peer.into(), addresses.clone().into_iter()) == 0
+				{
 					log::warn!(
 						target: LOG_TARGET,
 						"couldn't add any addresses for {peer:?} and it won't be added as reserved peer",
@@ -256,6 +265,13 @@ impl Litep2pNetworkBackend {
 				Some(peer)
 			})
 			.collect()
+	}
+
+	/// Unpin peers that are no longer reserved on any protocol.
+	fn unpin_peers(&mut self, peers: Vec<PeerId>) {
+		for peer in peers {
+			self.litep2p.unpin_peer(peer.into());
+		}
 	}
 }
 
@@ -413,6 +429,13 @@ impl<B: BlockT + 'static, H: ExHashT> NetworkBackend<B, H> for Litep2pNetworkBac
 		// to the protocol's `Peerset` together with the protocol name to allow other subsystems
 		// of Polkadot SDK to control connectivity of the notification protocol
 		let block_announce_protocol = params.block_announce_config.protocol_name().clone();
+		let reserved_peers = |config: &NotificationProtocolConfig| {
+			config.set_config().reserved_nodes.iter().map(|node| node.peer_id).collect()
+		};
+		let mut reserved = HashMap::from_iter([(
+			block_announce_protocol.clone(),
+			reserved_peers(&params.block_announce_config),
+		)]);
 		let mut notif_protocols = HashMap::from_iter([(
 			params.block_announce_config.protocol_name().clone(),
 			params.block_announce_config.handle,
@@ -423,6 +446,7 @@ impl<B: BlockT + 'static, H: ExHashT> NetworkBackend<B, H> for Litep2pNetworkBac
 			.into_iter()
 			.fold(config_builder, |config_builder, mut config| {
 				config.config.set_handshake(Roles::from(&params.role).encode());
+				reserved.insert(config.protocol_name.clone(), reserved_peers(&config));
 				notif_protocols.insert(config.protocol_name, config.handle);
 
 				config_builder.with_notification_protocol(config.config)
@@ -458,6 +482,11 @@ impl<B: BlockT + 'static, H: ExHashT> NetworkBackend<B, H> for Litep2pNetworkBac
 					Litep2pProtocolName::from(config.protocol_name.clone()),
 				)
 				.with_max_size(cmp::max(config.max_request_size, config.max_response_size) as usize)
+				// The codec limit above covers both directions; the per-direction limits
+				// keep a peer from sending requests as large as the responses it may
+				// receive (16 MiB vs 1 MiB for block and state requests).
+				.with_max_request_size(config.max_request_size as usize)
+				.with_max_response_size(config.max_response_size as usize)
 				.with_fallback_names(config.fallback_names.into_iter().map(From::from).collect())
 				.with_timeout(config.request_timeout)
 				.build();
@@ -529,6 +558,9 @@ impl<B: BlockT + 'static, H: ExHashT> NetworkBackend<B, H> for Litep2pNetworkBac
 					))
 					.max_incoming_connections_per_ip(Some(
 						crate::MAX_CONNECTIONS_INCOMING_PER_IP as usize,
+					))
+					.max_pending_incoming_connections_per_ip(Some(
+						crate::MAX_CONNECTIONS_PENDING_INCOMING_PER_IP as usize,
 					)),
 			)
 			// This has the same effect as `libp2p::Swarm::with_idle_connection_timeout` which is
@@ -544,8 +576,18 @@ impl<B: BlockT + 'static, H: ExHashT> NetworkBackend<B, H> for Litep2pNetworkBac
 			config_builder = config_builder.with_libp2p_bitswap(config);
 		}
 
-		let litep2p =
+		let mut litep2p =
 			Litep2p::new(config_builder.build()).map_err(|error| Error::Litep2p(error))?;
+
+		// Peers that were configured with a dialable address are already pinned through the known
+		// addresses, the rest of them is pinned here.
+		let pinned_peers = PinnedPeers::new(
+			network_config.boot_nodes.iter().map(|node| node.peer_id).collect(),
+			reserved,
+		);
+		for peer in pinned_peers.peers() {
+			litep2p.pin_peer(peer.into());
+		}
 
 		litep2p.listen_addresses().for_each(|address| {
 			log::debug!(target: LOG_TARGET, "listening on: {address}");
@@ -589,6 +631,7 @@ impl<B: BlockT + 'static, H: ExHashT> NetworkBackend<B, H> for Litep2pNetworkBac
 			cmd_rx,
 			metrics,
 			peerset_handles: notif_protocols,
+			pinned_peers,
 			num_connected,
 			discovery,
 			pending_queries: HashMap::new(),
@@ -724,14 +767,16 @@ impl<B: BlockT + 'static, H: ExHashT> NetworkBackend<B, H> for Litep2pNetworkBac
 							protocol,
 							peers,
 						} => {
-							let peers = self.add_addresses(peers.into_iter().map(Into::into));
-
-							match self.peerset_handles.get(&protocol) {
-								Some(handle) => {
-									let _ = handle.tx.unbounded_send(PeersetCommand::AddReservedPeers { peers });
-								}
-								None => log::warn!(target: LOG_TARGET, "protocol {protocol} doens't exist"),
+							let Some(handle) = self.peerset_handles.get(&protocol) else {
+								log::warn!(target: LOG_TARGET, "protocol {protocol} doens't exist");
+								continue
 							};
+							let tx = handle.tx.clone();
+
+							let peers = self.add_addresses(peers.into_iter().map(Into::into));
+							self.pinned_peers.add_reserved(protocol, &peers);
+
+							let _ = tx.unbounded_send(PeersetCommand::AddReservedPeers { peers });
 						}
 						NetworkServiceCommand::AddKnownAddress { peer, address } => {
 							let mut address: Multiaddr = address.into();
@@ -753,15 +798,17 @@ impl<B: BlockT + 'static, H: ExHashT> NetworkBackend<B, H> for Litep2pNetworkBac
 							}
 						},
 						NetworkServiceCommand::SetReservedPeers { protocol, peers } => {
+							let Some(handle) = self.peerset_handles.get(&protocol) else {
+								log::warn!(target: LOG_TARGET, "protocol {protocol} doens't exist");
+								continue
+							};
+							let tx = handle.tx.clone();
+
 							let peers = self.add_addresses(peers.into_iter().map(Into::into));
+							let unpinned = self.pinned_peers.set_reserved(protocol, peers.clone());
+							self.unpin_peers(unpinned);
 
-							match self.peerset_handles.get(&protocol) {
-								Some(handle) => {
-									let _ = handle.tx.unbounded_send(PeersetCommand::SetReservedPeers { peers });
-								}
-								None => log::warn!(target: LOG_TARGET, "protocol {protocol} doens't exist"),
-							}
-
+							let _ = tx.unbounded_send(PeersetCommand::SetReservedPeers { peers });
 						},
 						NetworkServiceCommand::DisconnectPeer {
 							protocol,
@@ -793,8 +840,12 @@ impl<B: BlockT + 'static, H: ExHashT> NetworkBackend<B, H> for Litep2pNetworkBac
 								log::warn!(target: LOG_TARGET, "protocol {protocol} doens't exist");
 								continue
 							};
+							let tx = handle.tx.clone();
 
-							let _ = handle.tx.unbounded_send(PeersetCommand::RemoveReservedPeers { peers });
+							let unpinned = self.pinned_peers.remove_reserved(&protocol, &peers);
+							self.unpin_peers(unpinned);
+
+							let _ = tx.unbounded_send(PeersetCommand::RemoveReservedPeers { peers });
 						}
 					}
 				},

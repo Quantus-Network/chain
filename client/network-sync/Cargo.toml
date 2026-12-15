@@ -50,10 +50,6 @@ features = ["derive"]
 package = "parity-scale-codec"
 version = "3.7.5"
 
-[dependencies.fork-tree]
-default-features = true
-version = "13.0.1"
-
 [dependencies.futures]
 version = "0.3.31"
 
@@ -114,6 +110,10 @@ version = "43.0.0"
 [dependencies.sp-consensus]
 default-features = true
 version = "0.46.0"
+
+[dependencies.sp-consensus-qpow]
+default-features = true
+path = "../../primitives/consensus/qpow"
 
 [dependencies.sp-core]
 default-features = true

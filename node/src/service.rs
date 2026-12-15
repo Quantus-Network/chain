@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
 	miner_server::{MinerServer, MinerServerConfig, DEFAULT_MINER_AUTH_TOKEN_FILENAME},
 	prometheus::BusinessMetrics,
+	public_batch_aggregator::{Aggregator, AggregatorConfig, PrivateBatchInterceptor},
 };
 use codec::Encode;
 use jsonrpsee::tokio;
@@ -165,12 +166,7 @@ enum ExternalMiningOutcome {
 async fn handle_external_mining(
 	server: &Arc<MinerServer>,
 	client: &Arc<FullClient>,
-	worker_handle: &MiningHandle<
-		Block,
-		FullClient,
-		Arc<sc_network_sync::SyncingService<Block>>,
-		(),
-	>,
+	worker_handle: &MiningHandle<Block, FullClient, ()>,
 	cancellation_token: &CancellationToken,
 	job_counter: &mut u64,
 	mining_start_time: &mut std::time::Instant,
@@ -280,12 +276,7 @@ async fn handle_external_mining(
 /// With Poseidon2 hashing this takes ~50-100ms, keeping the node responsive.
 async fn handle_local_mining(
 	client: &Arc<FullClient>,
-	worker_handle: &MiningHandle<
-		Block,
-		FullClient,
-		Arc<sc_network_sync::SyncingService<Block>>,
-		(),
-	>,
+	worker_handle: &MiningHandle<Block, FullClient, ()>,
 ) -> Option<Vec<u8>> {
 	// Read the template version BEFORE snapshotting metadata so any concurrent
 	// rebuild between the two reads is caught by the post-search check below.
@@ -328,12 +319,7 @@ async fn handle_local_mining(
 ///
 /// Returns `true` if submission was successful, `false` otherwise.
 async fn submit_mined_block(
-	worker_handle: &MiningHandle<
-		Block,
-		FullClient,
-		Arc<sc_network_sync::SyncingService<Block>>,
-		(),
-	>,
+	worker_handle: &MiningHandle<Block, FullClient, ()>,
 	seal: Vec<u8>,
 	mining_start_time: &mut std::time::Instant,
 	source: &str,
@@ -359,12 +345,7 @@ async fn submit_mined_block(
 /// from being handed stale work. Repeated pauses while already disabled are
 /// no-ops so the 5s retry loop does not log a clear every iteration.
 async fn pause_authoring(
-	worker_handle: &MiningHandle<
-		Block,
-		FullClient,
-		Arc<sc_network_sync::SyncingService<Block>>,
-		(),
-	>,
+	worker_handle: &MiningHandle<Block, FullClient, ()>,
 	miner_server: &Option<Arc<MinerServer>>,
 ) {
 	let was_enabled = worker_handle.is_authoring_enabled();
@@ -385,7 +366,7 @@ async fn pause_authoring(
 /// - Falling back to local mining
 async fn mining_loop(
 	client: Arc<FullClient>,
-	worker_handle: MiningHandle<Block, FullClient, Arc<sc_network_sync::SyncingService<Block>>, ()>,
+	worker_handle: MiningHandle<Block, FullClient, ()>,
 	sync_service: Arc<sc_network_sync::SyncingService<Block>>,
 	miner_server: Option<Arc<MinerServer>>,
 	cancellation_token: CancellationToken,
@@ -629,7 +610,6 @@ fn spawn_authority_tasks(
 		Box::new(pow_block_import),
 		client.clone(),
 		proposer,
-		sync_service.clone(),
 		rewards_preimage,
 		inherent_data_providers,
 		tx_stream_for_worker,
@@ -737,6 +717,16 @@ pub type Service = sc_service::PartialComponents<
 
 #[allow(clippy::result_large_err)]
 pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
+	new_partial_with_aggregator(config, None).map(|(service, _)| service)
+}
+
+/// [`new_partial`] that additionally fronts the transaction pool with the
+/// public-batch aggregator's interceptor when `aggregator_config` is set.
+#[allow(clippy::result_large_err)]
+pub fn new_partial_with_aggregator(
+	config: &Configuration,
+	aggregator_config: Option<AggregatorConfig>,
+) -> Result<(Service, Option<Arc<Aggregator>>), ServiceError> {
 	let telemetry = config
 		.telemetry_endpoints
 		.clone()
@@ -768,18 +758,26 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
 		telemetry
 	});
 
+	let aggregator = aggregator_config
+		.map(|cfg| Aggregator::new(cfg, config.prometheus_registry()))
+		.transpose()
+		.map_err(ServiceError::Other)?;
+
 	// Pool type/limits come from CLI (`--pool-type`, `--pool-limit`, `--pool-kbytes`, …)
 	// via `Configuration::transaction_pool`. Builder logs the selected type at create time.
-	let transaction_pool = Arc::from(
-		sc_transaction_pool::Builder::new(
-			task_manager.spawn_essential_handle(),
-			client.clone(),
-			config.role.is_authority().into(),
-		)
-		.with_options(config.transaction_pool.clone())
-		.with_prometheus(config.prometheus_registry())
-		.build(),
-	);
+	let mut pool_builder = sc_transaction_pool::Builder::new(
+		task_manager.spawn_essential_handle(),
+		client.clone(),
+		config.role.is_authority().into(),
+	)
+	.with_options(config.transaction_pool.clone())
+	.with_prometheus(config.prometheus_registry());
+	if let Some(aggregator) = &aggregator {
+		pool_builder = pool_builder.with_submission_interceptor(Arc::new(
+			PrivateBatchInterceptor::new(client.clone(), aggregator.clone()),
+		));
+	}
+	let transaction_pool = Arc::from(pool_builder.build());
 
 	let inherent_data_providers = Box::new(move |_, _| async move {
 		let timestamp = sp_timestamp::InherentDataProvider::from_system_time();
@@ -793,31 +791,36 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
 			>,
 		>;
 
+	let local_wasm_overrides = config.wasm_runtime_overrides.is_some();
 	let pow_block_import = sc_consensus_qpow::PowBlockImport::new(
 		Arc::clone(&client),
 		Arc::clone(&client),
 		0, // check inherents starting at block 0
 		inherent_data_providers,
+		local_wasm_overrides,
 	);
 
 	let import_queue = sc_consensus_qpow::import_queue::<Block, FullClient>(
 		Box::new(pow_block_import.clone()),
-		None,
 		Arc::clone(&client),
+		local_wasm_overrides,
 		&task_manager.spawn_essential_handle(),
 		config.prometheus_registry(),
 	)?;
 
-	Ok(sc_service::PartialComponents {
-		client,
-		backend,
-		task_manager,
-		import_queue,
-		keystore_container,
-		select_chain: (),
-		transaction_pool,
-		other: (pow_block_import, telemetry),
-	})
+	Ok((
+		sc_service::PartialComponents {
+			client,
+			backend,
+			task_manager,
+			import_queue,
+			keystore_container,
+			select_chain: (),
+			transaction_pool,
+			other: (pow_block_import, telemetry),
+		},
+		aggregator,
+	))
 }
 
 /// The runtime's `DbWeight` is priced for ParityDb; a RocksDB node imports DB-heavy
@@ -854,17 +857,21 @@ pub fn new_full<
 	sync_block_request_timeout: u64,
 	allow_mining_without_peers: bool,
 	max_tip_age_secs: u64,
+	public_batch_aggregator: Option<AggregatorConfig>,
 ) -> Result<TaskManager, ServiceError> {
-	let sc_service::PartialComponents {
-		client,
-		backend,
-		mut task_manager,
-		import_queue,
-		keystore_container,
-		select_chain: _,
-		transaction_pool,
-		other: (pow_block_import, mut telemetry),
-	} = new_partial(&config)?;
+	let (
+		sc_service::PartialComponents {
+			client,
+			backend,
+			mut task_manager,
+			import_queue,
+			keystore_container,
+			select_chain: _,
+			transaction_pool,
+			other: (pow_block_import, mut telemetry),
+		},
+		aggregator,
+	) = new_partial_with_aggregator(&config, public_batch_aggregator)?;
 
 	warn_if_rocksdb(&config.database);
 
@@ -892,7 +899,6 @@ pub fn new_full<
 			spawn_handle: task_manager.spawn_handle(),
 			import_queue,
 			block_announce_validator_builder: None,
-			warp_sync_config: None,
 			block_relay: None,
 			metrics,
 		})?;
@@ -952,6 +958,17 @@ pub fn new_full<
 
 	log::info!("🧹 Blocks pruning mode: {:?}", config.blocks_pruning);
 	log::info!("📦 State pruning mode: {:?}", config.state_pruning);
+
+	if let Some(aggregator) = aggregator {
+		log::info!("🧮 Public-batch aggregation enabled");
+		crate::public_batch_aggregator::spawn(
+			aggregator,
+			client.clone(),
+			transaction_pool.clone(),
+			&task_manager,
+			Duration::from_millis(quantus_runtime::TARGET_BLOCK_TIME_MS),
+		);
+	}
 
 	let _rpc_handlers = sc_service::spawn_tasks(sc_service::SpawnTasksParams {
 		network: network.clone(),

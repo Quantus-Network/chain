@@ -50,6 +50,9 @@ pub enum TransactionImport {
 	NewGood,
 	/// Transaction is invalid.
 	Bad,
+	/// Transaction is invalid because a proof it carries failed a stateless verification that
+	/// every node runs before relaying it, so the peer that sent it is at fault.
+	UnverifiableProof,
 	/// Transaction import was not performed.
 	None,
 }

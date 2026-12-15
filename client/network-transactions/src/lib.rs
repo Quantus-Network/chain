@@ -66,6 +66,26 @@ pub mod config;
 /// A set of transactions.
 pub type Transactions<E> = Vec<E>;
 
+/// Decode a transaction notification that carries exactly one transaction.
+///
+/// RFC 56 fixes the wire format at a SCALE-encoded `Vec` of length one (encoded
+/// identically to `(Compact(1), Transaction)`). The compact length is read and
+/// required to be one *before* any element is decoded, so a peer cannot make us
+/// allocate and iterate an arbitrarily long collection from a single
+/// notification. Exactly one transaction is then decoded and trailing bytes are
+/// rejected, pinning one canonical encoding per notification.
+fn decode_single_transaction<E: Decode>(mut input: &[u8]) -> Result<E, codec::Error> {
+	let count = codec::Compact::<u32>::decode(&mut input)?.0;
+	if count != 1 {
+		return Err("transaction notification must contain exactly one transaction".into());
+	}
+	let transaction = E::decode(&mut input)?;
+	if !input.is_empty() {
+		return Err("trailing bytes after the transaction".into());
+	}
+	Ok(transaction)
+}
+
 /// Logging target for the file.
 const LOG_TARGET: &str = "sync";
 
@@ -82,6 +102,14 @@ mod rep {
 	pub const GOOD_TRANSACTION: Rep = Rep::new(1 << 7, "Good transaction");
 	/// Reputation change when a peer sends us a bad transaction.
 	pub const BAD_TRANSACTION: Rep = Rep::new(-(1 << 12), "Bad transaction");
+	/// Reputation change when a peer sends us a transaction whose proof fails a stateless
+	/// verification that every node runs before relaying it.
+	///
+	/// Each such transaction costs a full proof verification, and `BAD_TRANSACTION` would let
+	/// one peer force several hundred thousand of them before `BANNED_THRESHOLD` (about
+	/// -1.52e9) is reached. Three of these cross it. Same magnitude sync uses for a block that
+	/// fails verification.
+	pub const UNVERIFIABLE_PROOF: Rep = Rep::new(-(1 << 29), "Unverifiable proof");
 }
 
 struct Metrics {
@@ -369,16 +397,17 @@ where
 				let _peer = self.peers.remove(&peer);
 				debug_assert!(_peer.is_some());
 			},
-			NotificationEvent::NotificationReceived { peer, notification } => {
-				if let Ok(m) =
-					<Transactions<B::Extrinsic> as Decode>::decode(&mut notification.as_ref())
-				{
-					self.on_transactions(peer, m);
-				} else {
-					warn!(target: "sub-libp2p", "Failed to decode transactions list from peer {peer}");
-					self.network.report_peer(peer, rep::BAD_TRANSACTION);
-				}
-			},
+			NotificationEvent::NotificationReceived { peer, notification } =>
+				match decode_single_transaction::<B::Extrinsic>(notification.as_ref()) {
+					Ok(transaction) => self.on_transactions(peer, vec![transaction]),
+					Err(e) => {
+						warn!(
+							target: "sub-libp2p",
+							"Failed to decode transaction from peer {peer}: {e}"
+						);
+						self.network.report_peer(peer, rep::BAD_TRANSACTION);
+					},
+				},
 		}
 	}
 
@@ -441,7 +470,14 @@ where
 						entry.insert(vec![who]);
 					},
 					Entry::Occupied(mut entry) => {
-						entry.get_mut().push(who);
+						// Store each peer at most once per pending hash. The import result
+						// is replayed to every stored entry, and a peer can repeat a hash
+						// across notifications, so appending unconditionally would let one
+						// peer grow this vector without bound.
+						let peers = entry.get_mut();
+						if !peers.contains(&who) {
+							peers.push(who);
+						}
 					},
 				}
 			}
@@ -454,6 +490,8 @@ where
 				self.network.report_peer(who, rep::ANY_TRANSACTION_REFUND),
 			TransactionImport::NewGood => self.network.report_peer(who, rep::GOOD_TRANSACTION),
 			TransactionImport::Bad => self.network.report_peer(who, rep::BAD_TRANSACTION),
+			TransactionImport::UnverifiableProof =>
+				self.network.report_peer(who, rep::UNVERIFIABLE_PROOF),
 			TransactionImport::None => {},
 		}
 	}
@@ -578,8 +616,10 @@ where
 mod tests {
 	use super::*;
 	use sc_network::{
-		config::MultiaddrWithPeerId, service::traits::MessageSink, Event, Multiaddr,
-		ReputationChange,
+		config::MultiaddrWithPeerId,
+		peer_store::{PeerStore, PeerStoreHandle},
+		service::traits::MessageSink,
+		Event, Multiaddr, ReputationChange,
 	};
 	use sp_runtime::testing::{Block as RawBlock, MockCallU64, TestXt};
 	use std::{
@@ -669,8 +709,17 @@ mod tests {
 		}
 	}
 
+	/// Forwards reputation reports to a real peer store, so tests can observe bans.
 	#[derive(Debug)]
-	struct TestNetwork;
+	struct TestNetwork {
+		peer_store: PeerStoreHandle,
+	}
+
+	impl TestNetwork {
+		fn new() -> Self {
+			Self { peer_store: PeerStore::new(Vec::new(), None).handle() }
+		}
+	}
 
 	#[async_trait::async_trait]
 	impl NetworkPeers for TestNetwork {
@@ -686,7 +735,9 @@ mod tests {
 			unimplemented!();
 		}
 
-		fn report_peer(&self, _peer_id: PeerId, _cost_benefit: ReputationChange) {}
+		fn report_peer(&self, peer_id: PeerId, cost_benefit: ReputationChange) {
+			self.peer_store.report_peer(peer_id, cost_benefit);
+		}
 
 		fn peer_reputation(&self, _peer_id: &PeerId) -> i32 {
 			unimplemented!();
@@ -794,12 +845,18 @@ mod tests {
 			self.0.clone()
 		}
 
-		fn hash_of(&self, _transaction: &Extrinsic) -> u64 {
-			unimplemented!();
+		fn hash_of(&self, transaction: &Extrinsic) -> u64 {
+			// Any deterministic function of the transaction works here; identical
+			// transactions must hash identically so duplicates collide.
+			transaction
+				.encode()
+				.iter()
+				.fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(*b as u64))
 		}
 
 		fn import(&self, _transaction: Extrinsic) -> TransactionImportFuture {
-			unimplemented!();
+			// Never resolves, so imported transactions stay pending for inspection.
+			Box::pin(futures::future::pending::<TransactionImport>())
 		}
 
 		fn on_broadcasted(&self, _propagations: HashMap<u64, Vec<String>>) {}
@@ -836,7 +893,7 @@ mod tests {
 				.fuse(),
 			pending_transactions: FuturesUnordered::new(),
 			pending_transactions_peers: HashMap::new(),
-			network: TestNetwork,
+			network: TestNetwork::new(),
 			sync: TestSync,
 			sync_event_stream: (Box::pin(stream::pending::<SyncEvent>())
 				as Pin<Box<dyn Stream<Item = SyncEvent> + Send>>)
@@ -918,6 +975,80 @@ mod tests {
 		let state = harness.sink_state.lock().unwrap();
 		assert_eq!(state.clogged_sends, 0);
 		assert_eq!(state.total_sent as u64, pool_size);
+	}
+
+	/// Every proof a peer relays that fails verification costs this node a full verify. The
+	/// ordinary bad-transaction penalty would need hundreds of thousands of them to reach the
+	/// ban threshold, so the peer must instead be banned after a few.
+	#[test]
+	fn unverifiable_proofs_ban_the_sender_on_the_third_failure() {
+		let mut harness = test_harness(1);
+		let peer_store = harness.handler.network.peer_store.clone();
+
+		let flooder = PeerId::random();
+		for _ in 0..2 {
+			harness
+				.handler
+				.on_handle_transaction_import(flooder, TransactionImport::UnverifiableProof);
+		}
+		assert!(!peer_store.is_banned(&flooder), "two failures must not ban yet");
+
+		harness
+			.handler
+			.on_handle_transaction_import(flooder, TransactionImport::UnverifiableProof);
+		assert!(peer_store.is_banned(&flooder), "the third failure must ban the sender");
+
+		// An ordinary invalid transaction keeps the ordinary penalty.
+		let other = PeerId::random();
+		for _ in 0..3 {
+			harness.handler.on_handle_transaction_import(other, TransactionImport::Bad);
+		}
+		assert!(!peer_store.is_banned(&other));
+		assert_eq!(peer_store.peer_reputation(&other), 3 * rep::BAD_TRANSACTION.value);
+	}
+
+	#[test]
+	fn single_transaction_notification_decodes() {
+		let encoded = vec![7u32].encode();
+		assert_eq!(decode_single_transaction::<u32>(&encoded).unwrap(), 7);
+	}
+
+	#[test]
+	fn notification_with_other_than_one_transaction_is_rejected() {
+		for count in [0u32, 2, 3, 1000] {
+			let txs: Vec<u32> = (0..count).collect();
+			assert!(decode_single_transaction::<u32>(&txs.encode()).is_err(), "count {count}");
+		}
+	}
+
+	#[test]
+	fn trailing_bytes_after_the_transaction_are_rejected() {
+		let mut encoded = vec![7u32].encode();
+		encoded.push(0xff);
+		assert!(decode_single_transaction::<u32>(&encoded).is_err());
+	}
+
+	#[test]
+	fn an_oversized_count_is_rejected_without_decoding_elements() {
+		// Only a huge compact length, no payload: rejected on the count alone rather
+		// than by attempting to decode that many elements.
+		let encoded = codec::Compact(1_000_000u32).encode();
+		assert!(decode_single_transaction::<u32>(&encoded).is_err());
+	}
+
+	#[test]
+	fn duplicate_transactions_from_one_peer_store_the_peer_once() {
+		let mut harness = test_harness(8);
+		let who = *harness.handler.peers.keys().next().unwrap();
+		let tx = Extrinsic::new_bare(MockCallU64(42));
+
+		for _ in 0..5 {
+			harness.handler.on_transactions(who, vec![tx.clone()]);
+		}
+
+		let hash = harness.handler.transaction_pool.hash_of(&tx);
+		let peers = harness.handler.pending_transactions_peers.get(&hash).unwrap();
+		assert_eq!(peers, &vec![who], "a peer must be stored at most once per pending hash");
 	}
 
 	fn scan(cache: &mut LruHashSet<u32>, transactions: &[(u32, u32)], max_send: usize) -> Vec<u32> {
