@@ -149,7 +149,7 @@ impl graph::ChainApi for MockChainApi {
 		uxt: ExtrinsicFor<Self>,
 		_priority: ValidateTransactionPriority,
 	) -> Result<TransactionValidity, Self::Error> {
-		let turn = validation_budget::turn().await;
+		let turn = validation_budget::ValidationBudget::turn().await;
 		self.budgeted_validation_count.fetch_add(turn.iter().count(), Ordering::Relaxed);
 		let running = self.running_validations.fetch_add(1, Ordering::Relaxed) + 1;
 		self.most_validations_at_once.fetch_max(running, Ordering::Relaxed);

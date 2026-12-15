@@ -29,6 +29,11 @@
 //! extrinsics to a shared [`ValidationBudget`], which the pool enforces on each validation job it
 //! schedules for them: the jobs are rate limited and run one at a time, so one of the pool's two
 //! validation workers stays free. Signed transactions and P2P gossip are not throttled.
+//!
+//! The budget is one for all RPC callers, which have no identity here. A caller that keeps it
+//! spent has the bare submissions of every other caller dropped at this node, so a public RPC
+//! endpoint needs a limit per client in front of it. Other nodes still take those submissions
+//! and gossip them here.
 
 use async_trait::async_trait;
 use codec::{Compact, Decode, Encode, Output};
@@ -125,19 +130,29 @@ impl<P> RpcTransactionPool<P> {
 	}
 
 	/// Runs `submission`. That of a bare extrinsic is dropped unless the budget admits it.
-	async fn submit<Submitted, Error: From<PoolError>>(
+	///
+	/// An admitted submission runs on a task of its own, to its end even if the caller goes
+	/// away. The pool takes a transaction in before it validates it and takes a rejected one
+	/// out when the submission ends. Left in unvalidated, the pool would validate it while it
+	/// follows the chain, outside the budget.
+	async fn submit<Submitted, Error>(
 		&self,
 		is_bare: bool,
-		submission: impl Future<Output = Result<Submitted, Error>> + Send,
-	) -> Result<Submitted, Error> {
-		if is_bare {
-			self.unsigned_budget
-				.admit(submission)
-				.ok_or(PoolError::ImmediatelyDropped)?
-				.await
-		} else {
-			submission.await
+		submission: impl Future<Output = Result<Submitted, Error>> + Send + 'static,
+	) -> Result<Submitted, Error>
+	where
+		Submitted: Send + 'static,
+		Error: From<PoolError> + Send + 'static,
+	{
+		if !is_bare {
+			return submission.await;
 		}
+		let admitted =
+			self.unsigned_budget.admit(submission).ok_or(PoolError::ImmediatelyDropped)?;
+		// The task ends without a result only if it panics or the runtime shuts down.
+		tokio::spawn(admitted)
+			.await
+			.unwrap_or_else(|_| Err(PoolError::ImmediatelyDropped.into()))
 	}
 }
 
@@ -203,7 +218,9 @@ where
 		source: TransactionSource,
 		xt: TransactionFor<Self>,
 	) -> Result<TxHash<Self>, Self::Error> {
-		self.submit(is_bare_extrinsic(&xt), self.inner.submit_one(at, source, xt)).await
+		let inner = self.inner.clone();
+		self.submit(is_bare_extrinsic(&xt), async move { inner.submit_one(at, source, xt).await })
+			.await
 	}
 
 	async fn submit_and_watch(
@@ -212,8 +229,12 @@ where
 		source: TransactionSource,
 		xt: TransactionFor<Self>,
 	) -> Result<Pin<Box<TransactionStatusStreamFor<Self>>>, Self::Error> {
-		self.submit(is_bare_extrinsic(&xt), self.inner.submit_and_watch(at, source, xt))
-			.await
+		let inner = self.inner.clone();
+		self.submit(
+			is_bare_extrinsic(&xt),
+			async move { inner.submit_and_watch(at, source, xt).await },
+		)
+		.await
 	}
 
 	async fn ready_at(
@@ -359,6 +380,7 @@ mod tests {
 		/// Optional gate to pause a submission while in flight (for concurrency testing).
 		entered: Arc<Notify>,
 		release: Option<Arc<Notify>>,
+		finished: Notify,
 	}
 
 	impl CountingPool {
@@ -369,6 +391,7 @@ mod tests {
 				submit_at_calls: AtomicUsize::new(0),
 				entered: Arc::new(Notify::new()),
 				release: None,
+				finished: Notify::new(),
 			}
 		}
 
@@ -381,6 +404,7 @@ mod tests {
 				submit_at_calls: AtomicUsize::new(0),
 				entered: Arc::clone(&entered),
 				release: Some(Arc::clone(&release)),
+				finished: Notify::new(),
 			};
 			(pool, entered, release)
 		}
@@ -420,6 +444,7 @@ mod tests {
 				self.entered.notify_one();
 				release.notified().await;
 			}
+			self.finished.notify_one();
 			Ok(BlakeTwo256::hash_of(&xt))
 		}
 
@@ -727,6 +752,31 @@ mod tests {
 			.expect("watched bare submission beyond the burst must be rejected");
 		assert!(matches!(err, PoolError::ImmediatelyDropped));
 		assert_eq!(inner_watch.submit_and_watch_calls.load(Ordering::SeqCst), 1);
+	}
+
+	/// The caller of a bare submission goes away while the pool works on it, as an HTTP client
+	/// does by closing its connection. The submission still runs to its end, which is where
+	/// the pool takes a rejected transaction out again.
+	#[tokio::test]
+	async fn bare_submission_outlives_its_caller() {
+		let (inner, entered, release) = CountingPool::with_gate();
+		let inner = Arc::new(inner);
+		let budget = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
+		let rpc_pool = RpcTransactionPool::new(Arc::clone(&inner), budget);
+
+		let caller = tokio::spawn(async move {
+			rpc_pool
+				.submit_one(H256::zero(), TransactionSource::External, bare_opaque_xt(1))
+				.await
+		});
+		entered.notified().await;
+		caller.abort();
+		assert!(caller.await.unwrap_err().is_cancelled());
+
+		release.notify_one();
+		tokio::time::timeout(Duration::from_secs(10), inner.finished.notified())
+			.await
+			.expect("the submission runs to its end");
 	}
 
 	/// End-to-end regression test across all four public RPC submission methods sharing one

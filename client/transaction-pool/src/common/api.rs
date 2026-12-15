@@ -171,7 +171,7 @@ async fn run_on_validation_worker<Output: Send + 'static>(
 	lane: &mpsc::Sender<ValidationTask>,
 	job: impl FnOnce() -> Output + Send + 'static,
 ) -> Result<Output, Error> {
-	let turn = validation_budget::turn().await;
+	let turn = validation_budget::ValidationBudget::turn().await;
 	let (tx, rx) = oneshot::channel();
 	lane.send(
 		async move {

@@ -90,22 +90,26 @@ impl ValidationBudget {
 		}
 		charged
 	}
-}
 
-/// Waits for the turn of a validation that an admitted submission schedules, and charges it.
-///
-/// The validation holds its turn for as long as it keeps the returned permit. Any other
-/// validation gets `None` without waiting.
-pub(crate) async fn turn() -> Option<OwnedSemaphorePermit> {
-	let budget = SUBMISSION
-		.try_with(|submission| {
-			if !submission.prepaid.replace(false) {
-				submission.budget.charge(Instant::now(), true);
-			}
-			submission.budget.clone()
-		})
-		.ok()?;
-	budget.turn.clone().acquire_owned().await.ok()
+	/// Waits for the turn of a validation that an admitted submission schedules, and charges
+	/// it.
+	///
+	/// The validation holds its turn for as long as it keeps the returned permit. Any other
+	/// validation gets `None` without waiting.
+	///
+	/// The pool takes a turn for each of its validations. Code that validates a submission
+	/// before it reaches the pool takes one as well.
+	pub async fn turn() -> Option<OwnedSemaphorePermit> {
+		let budget = SUBMISSION
+			.try_with(|submission| {
+				if !submission.prepaid.replace(false) {
+					submission.budget.charge(Instant::now(), true);
+				}
+				submission.budget.clone()
+			})
+			.ok()?;
+		budget.turn.clone().acquire_owned().await.ok()
+	}
 }
 
 #[cfg(test)]
@@ -150,12 +154,15 @@ mod tests {
 	async fn only_validations_of_an_admitted_submission_take_a_turn() {
 		let budget = Arc::new(ValidationBudget::new(1, Duration::from_secs(3600)));
 
-		assert!(turn().await.is_none());
+		assert!(ValidationBudget::turn().await.is_none());
 
-		let held = budget.admit(turn()).expect("the burst covers one validation").await;
+		let held = budget
+			.admit(ValidationBudget::turn())
+			.expect("the burst covers one validation")
+			.await;
 		assert!(held.is_some());
 		assert_eq!(budget.turn.available_permits(), 0);
 
-		assert!(budget.admit(turn()).is_none(), "the burst is spent");
+		assert!(budget.admit(ValidationBudget::turn()).is_none(), "the burst is spent");
 	}
 }
