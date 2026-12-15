@@ -1012,12 +1012,13 @@ fn verify_fri_query_range(
 ///   helper pool, the caller runs its FRI rounds directly on its own thread with zero contention
 ///   and zero oversubscription.
 /// - Zero idle CPU: helpers spin briefly (~15 µs) for back-to-back burst latency, then park on a
-///   `Condvar` with a SeqCst Dekker barrier (provably free of lost wakeups).
+///   per-helper `std::thread::park()` / `Thread::unpark()` with a SeqCst Dekker barrier (provably
+///   free of lost wakeups and free of `Condvar::notify_all()` mutex serialization).
 #[cfg(feature = "std")]
 mod worker_pool {
 	use std::sync::{
-		atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
-		Arc, Condvar, Mutex, OnceLock,
+		atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+		Arc, Mutex, OnceLock,
 	};
 
 	const MAX_HELPERS: usize = 7;
@@ -1032,6 +1033,9 @@ mod worker_pool {
 		}
 	}
 
+	#[repr(align(64))]
+	struct CachePaddedBool(AtomicBool);
+
 	struct Shared {
 		/// Packed `(generation << 8) | active_helpers` so helpers always observe a consistent
 		/// `(generation, active_helpers)` pair in a single atomic load.
@@ -1041,9 +1045,7 @@ mod worker_pool {
 		remaining: AtomicUsize,
 		data_ptr: AtomicPtr<()>,
 		fn_ptr: AtomicPtr<()>,
-		parked_count: AtomicUsize,
-		park_mu: Mutex<()>,
-		park_cv: Condvar,
+		parked: [CachePaddedBool; MAX_HELPERS],
 	}
 
 	// SAFETY: `data_ptr` and `fn_ptr` are only read by helpers while the caller holds
@@ -1053,7 +1055,7 @@ mod worker_pool {
 
 	pub struct FriWorkerPool {
 		dispatch_lock: Mutex<()>,
-		num_helpers: usize,
+		helper_threads: alloc::vec::Vec<std::thread::Thread>,
 		shared: Arc<Shared>,
 	}
 
@@ -1068,26 +1070,23 @@ mod worker_pool {
 				remaining: AtomicUsize::new(0),
 				data_ptr: AtomicPtr::new(core::ptr::null_mut()),
 				fn_ptr: AtomicPtr::new(core::ptr::null_mut()),
-				parked_count: AtomicUsize::new(0),
-				park_mu: Mutex::new(()),
-				park_cv: Condvar::new(),
+				parked: core::array::from_fn(|_| CachePaddedBool(AtomicBool::new(false))),
 			});
 
-			let mut num_helpers = 0usize;
+			let mut helper_threads = alloc::vec::Vec::with_capacity(target_helpers);
 			for helper_id in 0..target_helpers {
 				let sh = Arc::clone(&shared);
-				if std::thread::Builder::new()
+				if let Ok(handle) = std::thread::Builder::new()
 					.name(alloc::format!("wormhole-fri-{helper_id}"))
 					.spawn(move || helper_loop(helper_id, sh))
-					.is_ok()
 				{
-					num_helpers += 1;
+					helper_threads.push(handle.thread().clone());
 				} else {
 					break;
 				}
 			}
 
-			Self { dispatch_lock: Mutex::new(()), num_helpers, shared }
+			Self { dispatch_lock: Mutex::new(()), helper_threads, shared }
 		}
 
 		/// Execute `total_tasks` indexed tasks across up to `max_threads` threads (including
@@ -1099,7 +1098,8 @@ mod worker_pool {
 		where
 			FTask: Fn(usize) + Sync,
 		{
-			if max_threads <= 1 || total_tasks <= 1 || self.num_helpers == 0 {
+			let num_helpers = self.helper_threads.len();
+			if max_threads <= 1 || total_tasks <= 1 || num_helpers == 0 {
 				for t in 0..total_tasks {
 					task(t);
 				}
@@ -1122,7 +1122,7 @@ mod worker_pool {
 				f(task_idx);
 			}
 
-			let active_helpers = (max_threads - 1).min(total_tasks - 1).min(self.num_helpers);
+			let active_helpers = (max_threads - 1).min(total_tasks - 1).min(num_helpers);
 			let f_raw: TaskFn = trampoline::<FTask>;
 
 			self.shared.fn_ptr.store(f_raw as *mut (), Ordering::Relaxed);
@@ -1131,14 +1131,14 @@ mod worker_pool {
 			self.shared.next_task.store(0, Ordering::Relaxed);
 			self.shared.remaining.store(active_helpers, Ordering::Relaxed);
 
-			// Publish `(next_gen << 8) | active_helpers` atomically (SeqCst pairs with
-			// `parked_count`).
+			// Publish `(next_gen << 8) | active_helpers` atomically (SeqCst pairs with per-helper
+			// `parked[i]`). Only unpark the helpers actually needed for this dispatch.
 			let prev_gen = self.shared.state.load(Ordering::Relaxed) >> 8;
 			let next_state = ((prev_gen + 1) << 8) | (active_helpers as u64);
 			self.shared.state.store(next_state, Ordering::SeqCst);
-			if self.shared.parked_count.load(Ordering::SeqCst) > 0 {
-				if let Ok(_pg) = self.shared.park_mu.lock() {
-					self.shared.park_cv.notify_all();
+			for (i, thread) in self.helper_threads[..active_helpers].iter().enumerate() {
+				if self.shared.parked[i].0.load(Ordering::SeqCst) {
+					thread.unpark();
 				}
 			}
 
@@ -1175,22 +1175,15 @@ mod worker_pool {
 				}
 			}
 			if (st >> 8) == seen_gen {
-				let Ok(mut pg) = sh.park_mu.lock() else {
-					return;
-				};
-				sh.parked_count.fetch_add(1, Ordering::SeqCst);
+				sh.parked[helper_id].0.store(true, Ordering::SeqCst);
 				loop {
 					st = sh.state.load(Ordering::SeqCst);
 					if (st >> 8) != seen_gen {
 						break;
 					}
-					let Ok(g) = sh.park_cv.wait(pg) else {
-						sh.parked_count.fetch_sub(1, Ordering::SeqCst);
-						return;
-					};
-					pg = g;
+					std::thread::park();
 				}
-				sh.parked_count.fetch_sub(1, Ordering::SeqCst);
+				sh.parked[helper_id].0.store(false, Ordering::Relaxed);
 			}
 
 			seen_gen = st >> 8;
@@ -1219,6 +1212,27 @@ mod worker_pool {
 	pub fn global_pool() -> &'static FriWorkerPool {
 		static POOL: OnceLock<FriWorkerPool> = OnceLock::new();
 		POOL.get_or_init(FriWorkerPool::new)
+	}
+}
+
+#[cfg(feature = "std")]
+#[inline]
+fn fri_batch_size(max_threads: usize, num_queries: usize) -> usize {
+	// On aarch64 (2-wide NEON), 2-way Poseidon1 is within ~10% of 4-way, so 2-round work stealing
+	// at >= 6 threads smooths heterogeneous P/E-core tail latency. On x86_64 (4-wide AVX2), 2-way
+	// wastes half the YMM register (~2x slower per perm), so keep full 4-query batches.
+	#[cfg(target_arch = "aarch64")]
+	{
+		if max_threads >= 6 && num_queries >= 12 {
+			2
+		} else {
+			4
+		}
+	}
+	#[cfg(not(target_arch = "aarch64"))]
+	{
+		let _ = (max_threads, num_queries);
+		4
 	}
 }
 
@@ -1320,9 +1334,7 @@ fn verify_parsed_fast_inner(
 
 	#[cfg(feature = "std")]
 	if max_threads > 1 && num_queries >= 8 {
-		// Use 2-round fine-grained tasks at high thread counts (>= 6) so dynamic work stealing
-		// balances heterogeneous P-core / E-core systems without straggler stalls.
-		let batch_size = if max_threads >= 6 && num_queries >= 12 { 2 } else { 4 };
+		let batch_size = fri_batch_size(max_threads, num_queries);
 		let num_batches = num_queries.div_ceil(batch_size);
 		let err = std::sync::atomic::AtomicBool::new(false);
 		let betas_ref = fri_challenges.fri_betas.as_slice();
@@ -1453,7 +1465,7 @@ pub fn profile_bytes_fast(
 	let fri_challenges = &challenges.fri_challenges;
 	let num_queries = proof.opening_proof.query_round_proofs.len();
 	if max_threads > 1 && num_queries >= 8 {
-		let batch_size = if max_threads >= 6 && num_queries >= 12 { 2 } else { 4 };
+		let batch_size = fri_batch_size(max_threads, num_queries);
 		let num_batches = num_queries.div_ceil(batch_size);
 		let err = std::sync::atomic::AtomicBool::new(false);
 		let betas_ref = fri_challenges.fri_betas.as_slice();
