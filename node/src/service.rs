@@ -772,17 +772,19 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
 			>,
 		>;
 
+	let local_wasm_overrides = config.wasm_runtime_overrides.is_some();
 	let pow_block_import = sc_consensus_qpow::PowBlockImport::new(
 		Arc::clone(&client),
 		Arc::clone(&client),
 		0, // check inherents starting at block 0
 		inherent_data_providers,
-		config.wasm_runtime_overrides.is_some(),
+		local_wasm_overrides,
 	);
 
 	let import_queue = sc_consensus_qpow::import_queue::<Block, FullClient>(
 		Box::new(pow_block_import.clone()),
 		Arc::clone(&client),
+		local_wasm_overrides,
 		&task_manager.spawn_essential_handle(),
 		config.prometheus_registry(),
 	)?;

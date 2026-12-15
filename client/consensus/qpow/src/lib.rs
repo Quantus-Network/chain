@@ -552,11 +552,12 @@ pub type PowImportQueue<B> = BasicQueue<B>;
 /// of a full-body inherent check.
 struct PowVerifier<C> {
 	client: Arc<C>,
+	local_wasm_overrides: bool,
 }
 
 impl<C> PowVerifier<C> {
-	fn new(client: Arc<C>) -> Self {
-		Self { client }
+	fn new(client: Arc<C>, local_wasm_overrides: bool) -> Self {
+		Self { client, local_wasm_overrides }
 	}
 }
 
@@ -601,7 +602,9 @@ where
 			},
 		};
 
-		if !verified {
+		// A local Wasm override may refuse a seal the on-chain runtime accepts. That block is
+		// left to `import_block` as well, which knows of the override and blames no one.
+		if !verified && !self.local_wasm_overrides {
 			log::error!("Invalid Seal {:?} for parent hash {:?}", inner_seal, parent_hash);
 			return Err(Error::<B>::InvalidSeal.into());
 		}
@@ -611,9 +614,12 @@ where
 }
 
 /// Import queue for QPoW engine.
+///
+/// `local_wasm_overrides` says whether the node was started with local Wasm overrides.
 pub fn import_queue<B, C>(
 	block_import: BoxBlockImport<B>,
 	client: Arc<C>,
+	local_wasm_overrides: bool,
 	spawner: &impl sp_core::traits::SpawnEssentialNamed,
 	registry: Option<&Registry>,
 ) -> Result<PowImportQueue<B>, sp_consensus::Error>
@@ -622,7 +628,7 @@ where
 	C: ProvideRuntimeApi<B> + BlockBackend<B> + Send + Sync + 'static,
 	C::Api: QPoWApi<B>,
 {
-	let verifier = PowVerifier::new(client);
+	let verifier = PowVerifier::new(client, local_wasm_overrides);
 	Ok(BasicQueue::new(verifier, block_import, None, spawner, registry))
 }
 
@@ -1087,12 +1093,16 @@ mod tests {
 		}
 	}
 
-	fn verify_canonical(seal_valid: Option<bool>) -> Result<BlockImportParams<TestBlock>, String> {
+	fn verify_canonical(
+		seal_valid: Option<bool>,
+		local_wasm_overrides: bool,
+	) -> Result<BlockImportParams<TestBlock>, String> {
 		let params = BlockImportParams::<TestBlock>::new(
 			BlockOrigin::NetworkBroadcast,
 			sealed_header(canonical_digest()),
 		);
-		let verifier = PowVerifier::new(Arc::new(MockRuntimeApi { seal_valid }));
+		let verifier =
+			PowVerifier::new(Arc::new(MockRuntimeApi { seal_valid }), local_wasm_overrides);
 		futures::executor::block_on(verifier.verify(params))
 	}
 
@@ -1101,7 +1111,9 @@ mod tests {
 	/// surfaces as `VerificationFailed` and the peer can be penalised.
 	#[test]
 	fn verifier_rejects_invalid_pow() {
-		let err = verify_canonical(Some(false)).err().expect("invalid PoW must be rejected");
+		let err = verify_canonical(Some(false), false)
+			.err()
+			.expect("invalid PoW must be rejected");
 		assert!(err.contains("invalid seal"), "expected the seal rejection, got: {err}");
 	}
 
@@ -1109,7 +1121,7 @@ mod tests {
 	/// moved into `post_digests` for `import_block`.
 	#[test]
 	fn verifier_accepts_valid_pow() {
-		let result = verify_canonical(Some(true)).expect("valid PoW must pass the verifier");
+		let result = verify_canonical(Some(true), false).expect("valid PoW must pass the verifier");
 		assert_eq!(
 			result.post_digests.last(),
 			Some(&DigestItem::Seal(POW_ENGINE_ID, vec![2u8; 64])),
@@ -1122,7 +1134,21 @@ mod tests {
 	/// which repeats the call.
 	#[test]
 	fn verifier_passes_the_block_on_when_the_runtime_call_fails() {
-		let result = verify_canonical(None).expect("a failed call must not reject the block");
+		let result =
+			verify_canonical(None, false).expect("a failed call must not reject the block");
+		assert_eq!(
+			result.post_digests.last(),
+			Some(&DigestItem::Seal(POW_ENGINE_ID, vec![2u8; 64]))
+		);
+	}
+
+	/// The on-chain runtime may accept a seal that a local override refuses. Rejecting the
+	/// block here would disconnect the peer that sent it, so the verifier leaves the block to
+	/// `import_block`, which fails the import without a penalty.
+	#[test]
+	fn verifier_passes_the_block_on_when_a_possible_local_override_refuses_the_seal() {
+		let result = verify_canonical(Some(false), true)
+			.expect("a seal refused under a local override must not reject the block");
 		assert_eq!(
 			result.post_digests.last(),
 			Some(&DigestItem::Seal(POW_ENGINE_ID, vec![2u8; 64]))
@@ -1147,7 +1173,7 @@ mod tests {
 			BlockOrigin::NetworkBroadcast,
 			sealed_header(digest),
 		);
-		let verifier = PowVerifier::new(Arc::new(MockRuntimeApi { seal_valid: Some(true) }));
+		let verifier = PowVerifier::new(Arc::new(MockRuntimeApi { seal_valid: Some(true) }), false);
 		let err = futures::executor::block_on(verifier.verify(params))
 			.err()
 			.expect("a wrong-length seal must be rejected");
