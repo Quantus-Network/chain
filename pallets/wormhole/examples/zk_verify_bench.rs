@@ -468,7 +468,7 @@ fn main() {
 	let priv_verifier = get_private_batch_verifier().expect("private verifier");
 	let pub_verifier = get_public_batch_verifier().expect("public verifier");
 
-	println!("=== Correctness Verification ===");
+	println!("=== Correctness Verification (backend: {}) ===", poseidon1_x4::active_simd_backend());
 	verify_primitives_exact();
 	let priv_vectors = build_test_vectors("private_batch", &priv_bytes);
 	let pub_vectors = build_test_vectors("public_batch", &pub_bytes);

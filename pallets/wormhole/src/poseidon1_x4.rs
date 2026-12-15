@@ -74,7 +74,7 @@ const TERMINAL_FULL_ROUND_CONSTANTS: [[u64; WIDTH]; 4] = [
 	],
 ];
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64"))]
 #[rustfmt::skip]
 const PARTIAL_ROUND_CONSTANTS: [[u64; WIDTH]; N_PARTIAL_ROUNDS] = [
 	[0x3cc3f892184df408, 0x2e479dc157bf31bb, 0x6f49de07a6234346, 0x213ce7bede378d7b,
@@ -375,7 +375,26 @@ fn gl_add_canon(a: u64, b: u64) -> u64 {
 	res
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn gl_add_canon(a: u64, b: u64) -> u64 {
+	let res: u64;
+	let adj: u64;
+	// SAFETY: Pure arithmetic registers only. `b < P` implies `a + b < 2^64 + P`, so at most
+	// one carry adjustment (`EPS = 0xFFFF_FFFF`) is ever needed.
+	unsafe {
+		core::arch::asm!(
+			"add {0}, {1}",
+			"sbb {1:e}, {1:e}",
+			inlateout(reg) a => res,
+			inlateout(reg) b => adj,
+			options(pure, nomem, nostack),
+		);
+	}
+	res.wrapping_add(adj)
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline(always)]
 fn gl_add_canon(a: u64, b: u64) -> u64 {
 	let (sum, c1) = a.overflowing_add(b);
@@ -985,6 +1004,383 @@ fn mds_layer(s: &mut [u64; WIDTH]) {
 	portable_mds::mds_layer(s);
 }
 
+// ============================================================================
+// x86_64 AVX2 vertical 4-way Poseidon1 (`[__m256i; 12]`, runtime feature dispatch)
+// ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+mod avx2_poseidon {
+	use super::{
+		EPS, INITIAL_FULL_ROUND_CONSTANTS, P, PARTIAL_ROUND_CONSTANTS,
+		TERMINAL_FULL_ROUND_CONSTANTS, WIDTH,
+	};
+	use core::arch::x86_64::*;
+
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn shift(x: __m256i) -> __m256i {
+		_mm256_xor_si256(x, _mm256_set1_epi64x(i64::MIN))
+	}
+
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn canonicalize_s(x_s: __m256i) -> __m256i {
+		let shifted_order = _mm256_set1_epi64x((P ^ (i64::MIN as u64)) as i64);
+		let eps = _mm256_set1_epi64x(EPS as i64);
+		let mask = _mm256_cmpgt_epi64(shifted_order, x_s);
+		let wrap = _mm256_andnot_si256(mask, eps);
+		_mm256_add_epi64(x_s, wrap)
+	}
+
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn add_no_double_overflow_64_64s_s(x: __m256i, y_s: __m256i) -> __m256i {
+		let res_wrapped_s = _mm256_add_epi64(x, y_s);
+		let mask = _mm256_cmpgt_epi64(y_s, res_wrapped_s);
+		let wrap = _mm256_srli_epi64::<32>(mask);
+		_mm256_add_epi64(res_wrapped_s, wrap)
+	}
+
+	/// Addition modulo `P` for arbitrary non-canonical 64-bit Goldilocks inputs.
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn add_avx2(x: __m256i, y: __m256i) -> __m256i {
+		let y_s = canonicalize_s(shift(y));
+		shift(add_no_double_overflow_64_64s_s(x, y_s))
+	}
+
+	/// Addition of `x_s` (pre-shifted by `2^63`) and `y <= 0xFFFF_FFFF_0000_0000` (all canonical
+	/// Goldilocks values `< P` satisfy this bound). Returns shifted result.
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn add_small_64s_64_s(x_s: __m256i, y: __m256i) -> __m256i {
+		let res_wrapped_s = _mm256_add_epi64(x_s, y);
+		let mask = _mm256_cmpgt_epi32(x_s, res_wrapped_s);
+		let wrap = _mm256_srli_epi64::<32>(mask);
+		_mm256_add_epi64(res_wrapped_s, wrap)
+	}
+
+	/// Subtraction `x_s - y` where `x_s` is shifted by `2^63` and `y <= 0xFFFF_FFFF_0000_0000`.
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn sub_small_64s_64_s(x_s: __m256i, y: __m256i) -> __m256i {
+		let res_wrapped_s = _mm256_sub_epi64(x_s, y);
+		let mask = _mm256_cmpgt_epi32(res_wrapped_s, x_s);
+		let wrap = _mm256_srli_epi64::<32>(mask);
+		_mm256_sub_epi64(res_wrapped_s, wrap)
+	}
+
+	/// Add a canonical Goldilocks constant `rc < P` to 4 lanes in parallel.
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn add_canon_avx2(x: __m256i, rc: u64) -> __m256i {
+		shift(add_small_64s_64_s(shift(x), _mm256_set1_epi64x(rc as i64)))
+	}
+
+	/// Full 64x64 -> 128-bit product across 4 lanes (`(hi, lo)`).
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn mul64_64(x: __m256i, y: __m256i) -> (__m256i, __m256i) {
+		let eps = _mm256_set1_epi64x(EPS as i64);
+		let x_hi = _mm256_castps_si256(_mm256_movehdup_ps(_mm256_castsi256_ps(x)));
+		let y_hi = _mm256_castps_si256(_mm256_movehdup_ps(_mm256_castsi256_ps(y)));
+
+		let mul_ll = _mm256_mul_epu32(x, y);
+		let mul_lh = _mm256_mul_epu32(x, y_hi);
+		let mul_hl = _mm256_mul_epu32(x_hi, y);
+		let mul_hh = _mm256_mul_epu32(x_hi, y_hi);
+
+		let mul_ll_hi = _mm256_srli_epi64::<32>(mul_ll);
+		let t0 = _mm256_add_epi64(mul_hl, mul_ll_hi);
+		let t0_lo = _mm256_and_si256(t0, eps);
+		let t0_hi = _mm256_srli_epi64::<32>(t0);
+		let t1 = _mm256_add_epi64(mul_lh, t0_lo);
+		let t2 = _mm256_add_epi64(mul_hh, t0_hi);
+		let t1_hi = _mm256_srli_epi64::<32>(t1);
+		let res_hi = _mm256_add_epi64(t2, t1_hi);
+
+		let t1_lo = _mm256_castps_si256(_mm256_moveldup_ps(_mm256_castsi256_ps(t1)));
+		let res_lo = _mm256_blend_epi32::<0xaa>(mul_ll, t1_lo);
+		(res_hi, res_lo)
+	}
+
+	/// Full 64-bit squaring across 4 lanes (`(hi, lo)`), saving 1 `vpmuludq`.
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn square64(x: __m256i) -> (__m256i, __m256i) {
+		let x_hi = _mm256_castps_si256(_mm256_movehdup_ps(_mm256_castsi256_ps(x)));
+
+		let mul_ll = _mm256_mul_epu32(x, x);
+		let mul_lh = _mm256_mul_epu32(x, x_hi);
+		let mul_hh = _mm256_mul_epu32(x_hi, x_hi);
+
+		let mul_ll_hi = _mm256_srli_epi64::<33>(mul_ll);
+		let t0 = _mm256_add_epi64(mul_lh, mul_ll_hi);
+		let t0_hi = _mm256_srli_epi64::<31>(t0);
+		let res_hi = _mm256_add_epi64(mul_hh, t0_hi);
+
+		let mul_lh_lo = _mm256_slli_epi64::<33>(mul_lh);
+		let res_lo = _mm256_add_epi64(mul_ll, mul_lh_lo);
+		(res_hi, res_lo)
+	}
+
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn reduce128_avx2((hi0, lo0): (__m256i, __m256i)) -> __m256i {
+		let eps = _mm256_set1_epi64x(EPS as i64);
+		let lo0_s = shift(lo0);
+		let hi_hi0 = _mm256_srli_epi64::<32>(hi0);
+		let lo1_s = sub_small_64s_64_s(lo0_s, hi_hi0);
+		let t1 = _mm256_mul_epu32(hi0, eps);
+		shift(add_small_64s_64_s(lo1_s, t1))
+	}
+
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn mul_avx2(x: __m256i, y: __m256i) -> __m256i {
+		reduce128_avx2(mul64_64(x, y))
+	}
+
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn sq_avx2(x: __m256i) -> __m256i {
+		reduce128_avx2(square64(x))
+	}
+
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn exp7_avx2(x: __m256i) -> __m256i {
+		let x2 = sq_avx2(x);
+		let x3 = mul_avx2(x, x2);
+		let x4 = sq_avx2(x2);
+		mul_avx2(x3, x4)
+	}
+
+	// ---- Zero-multiply shift-and-add 3x4 FFT MDS in vertical 4-way AVX2 ----
+
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn fft4_real_avx2(x: [__m256i; 4]) -> (__m256i, (__m256i, __m256i), __m256i) {
+		let z0 = _mm256_add_epi64(x[0], x[2]);
+		let z2 = _mm256_sub_epi64(x[0], x[2]);
+		let z1 = _mm256_add_epi64(x[1], x[3]);
+		let z3 = _mm256_sub_epi64(x[1], x[3]);
+		let neg_z3 = _mm256_sub_epi64(_mm256_setzero_si256(), z3);
+		(_mm256_add_epi64(z0, z1), (z2, neg_z3), _mm256_sub_epi64(z0, z1))
+	}
+
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn ifft4_real_unreduced_avx2(y: (__m256i, (__m256i, __m256i), __m256i)) -> [__m256i; 4] {
+		let z0 = _mm256_add_epi64(y.0, y.2);
+		let z1 = _mm256_sub_epi64(y.0, y.2);
+		let z2 = y.1 .0;
+		let z3 = _mm256_sub_epi64(_mm256_setzero_si256(), y.1 .1);
+		[
+			_mm256_add_epi64(z0, z2),
+			_mm256_add_epi64(z1, z3),
+			_mm256_sub_epi64(z0, z2),
+			_mm256_sub_epi64(z1, z3),
+		]
+	}
+
+	/// `MDS_FREQ_BLOCK_ONE = [16, 32, 16]` using shifts only.
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn block1_avx2([x0, x1, x2]: [__m256i; 3]) -> [__m256i; 3] {
+		let x0_2 = _mm256_slli_epi64::<1>(x0);
+		let x1_2 = _mm256_slli_epi64::<1>(x1);
+		let x2_2 = _mm256_slli_epi64::<1>(x2);
+		[
+			_mm256_slli_epi64::<4>(_mm256_add_epi64(_mm256_add_epi64(x0, x1), x2_2)),
+			_mm256_slli_epi64::<4>(_mm256_add_epi64(_mm256_add_epi64(x1, x2), x0_2)),
+			_mm256_slli_epi64::<4>(_mm256_add_epi64(_mm256_add_epi64(x0, x2), x1_2)),
+		]
+	}
+
+	/// `MDS_FREQ_BLOCK_TWO = [(2, -1), (-4, 1), (16, 1)]` using shifts and adds/subs only.
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn block2_avx2(x: [(__m256i, __m256i); 3]) -> [(__m256i, __m256i); 3] {
+		let [(x0r, x0i), (x1r, x1i), (x2r, x2i)] = x;
+		let a = _mm256_add_epi64;
+		let s = _mm256_sub_epi64;
+
+		let x0r_2 = _mm256_slli_epi64::<1>(x0r);
+		let x0i_2 = _mm256_slli_epi64::<1>(x0i);
+		let x0r_4 = _mm256_slli_epi64::<2>(x0r);
+		let x0i_4 = _mm256_slli_epi64::<2>(x0i);
+		let x0r_16 = _mm256_slli_epi64::<4>(x0r);
+		let x0i_16 = _mm256_slli_epi64::<4>(x0i);
+
+		let x1r_2 = _mm256_slli_epi64::<1>(x1r);
+		let x1i_2 = _mm256_slli_epi64::<1>(x1i);
+		let x1r_4 = _mm256_slli_epi64::<2>(x1r);
+		let x1i_4 = _mm256_slli_epi64::<2>(x1i);
+		let x1r_16 = _mm256_slli_epi64::<4>(x1r);
+		let x1i_16 = _mm256_slli_epi64::<4>(x1i);
+
+		let x2r_2 = _mm256_slli_epi64::<1>(x2r);
+		let x2i_2 = _mm256_slli_epi64::<1>(x2i);
+		let x2r_4 = _mm256_slli_epi64::<2>(x2r);
+		let x2i_4 = _mm256_slli_epi64::<2>(x2i);
+		let x2r_16 = _mm256_slli_epi64::<4>(x2r);
+		let x2i_16 = _mm256_slli_epi64::<4>(x2i);
+
+		// z0r = (2*x0r + x0i) + (x1r + 16*x1i) + (x2r - 4*x2i)
+		let z0r = a(a(a(x0r_2, x0i), a(x1r, x1i_16)), s(x2r, x2i_4));
+		// z0i = (2*x0i - x0r) - (16*x1r - x1i) + (4*x2r + x2i)
+		let z0i = a(s(s(x0i_2, x0r), s(x1r_16, x1i)), a(x2r_4, x2i));
+
+		// z1r = (-4*x0r - x0i) + (2*x1r + x1i) + (x2r + 16*x2i)
+		let z1r = s(a(a(x1r_2, x1i), a(x2r, x2i_16)), a(x0r_4, x0i));
+		// z1i = (x0r - 4*x0i) + (2*x1i - x1r) - (16*x2r - x2i)
+		let z1i = s(a(s(x0r, x0i_4), s(x1i_2, x1r)), s(x2r_16, x2i));
+
+		// z2r = (16*x0r - x0i) - (4*x1r + x1i) + (2*x2r + x2i)
+		let z2r = a(s(s(x0r_16, x0i), a(x1r_4, x1i)), a(x2r_2, x2i));
+		// z2i = (x0r + 16*x0i) + (x1r - 4*x1i) + (2*x2i - x2r)
+		let z2i = a(a(a(x0r, x0i_16), s(x1r, x1i_4)), s(x2i_2, x2r));
+
+		[(z0r, z0i), (z1r, z1i), (z2r, z2i)]
+	}
+
+	/// `MDS_FREQ_BLOCK_THREE = [-1, -8, 2]` using shifts and subs only.
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn block3_avx2([x0, x1, x2]: [__m256i; 3]) -> [__m256i; 3] {
+		let s = _mm256_sub_epi64;
+		let z = _mm256_setzero_si256();
+		// z0 = 8*x2 - 2*x1 - x0
+		let z0 = s(s(_mm256_slli_epi64::<3>(x2), _mm256_slli_epi64::<1>(x1)), x0);
+		// z1 = -8*x0 - x1 - 2*x2
+		let z1 = s(s(s(z, _mm256_slli_epi64::<3>(x0)), x1), _mm256_slli_epi64::<1>(x2));
+		// z2 = 2*x0 - 8*x1 - x2
+		let z2 = s(s(_mm256_slli_epi64::<1>(x0), _mm256_slli_epi64::<3>(x1)), x2);
+		[z0, z1, z2]
+	}
+
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn mds_multiply_freq_avx2(state: [__m256i; WIDTH]) -> [__m256i; WIDTH] {
+		let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11] = state;
+		let (u0, u1, u2) = fft4_real_avx2([s0, s3, s6, s9]);
+		let (u4, u5, u6) = fft4_real_avx2([s1, s4, s7, s10]);
+		let (u8, u9, u10) = fft4_real_avx2([s2, s5, s8, s11]);
+
+		let [v0, v4, v8] = block1_avx2([u0, u4, u8]);
+		let [v1, v5, v9] = block2_avx2([u1, u5, u9]);
+		let [v2, v6, v10] = block3_avx2([u2, u6, u10]);
+
+		let [s0, s3, s6, s9] = ifft4_real_unreduced_avx2((v0, v1, v2));
+		let [s1, s4, s7, s10] = ifft4_real_unreduced_avx2((v4, v5, v6));
+		let [s2, s5, s8, s11] = ifft4_real_unreduced_avx2((v8, v9, v10));
+		[s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11]
+	}
+
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	unsafe fn mds_layer_avx2(v: &mut [__m256i; WIDTH]) {
+		let eps = _mm256_set1_epi64x(EPS as i64);
+		let s0_orig = v[0];
+		let mut sl = [_mm256_setzero_si256(); WIDTH];
+		let mut sh = [_mm256_setzero_si256(); WIDTH];
+		for i in 0..WIDTH {
+			sl[i] = _mm256_and_si256(v[i], eps);
+			sh[i] = _mm256_srli_epi64::<32>(v[i]);
+		}
+		let rl = mds_multiply_freq_avx2(sl);
+		let rh = mds_multiply_freq_avx2(sh);
+		for i in 0..WIDTH {
+			let rl_s = shift(rl[i]);
+			let rh_lo = _mm256_slli_epi64::<32>(rh[i]);
+			let rh_hi = _mm256_srli_epi64::<32>(rh[i]);
+			let sum_lo_s = _mm256_add_epi64(rl_s, rh_lo);
+			let carry_mask = _mm256_cmpgt_epi64(rl_s, sum_lo_s);
+			let sum_hi = _mm256_sub_epi64(rh_hi, carry_mask);
+			let t1 = _mm256_mul_epu32(sum_hi, eps);
+			v[i] = shift(add_small_64s_64_s(sum_lo_s, t1));
+		}
+		// Diagonal entry: MDS_MATRIX_DIAG[0] = 8.
+		let d_lo = _mm256_slli_epi64::<3>(s0_orig);
+		let d_hi = _mm256_srli_epi64::<61>(s0_orig);
+		let d_t1 = _mm256_mul_epu32(d_hi, eps);
+		let diag = shift(add_small_64s_64_s(shift(d_lo), d_t1));
+		v[0] = add_avx2(v[0], diag);
+	}
+
+	/// Full 30-round vertical 4-way AVX2 Poseidon1 permutation across 4 independent states.
+	#[target_feature(enable = "avx2")]
+	pub unsafe fn permute_4_avx2(states: &mut [[u64; WIDTH]; 4]) {
+		let mut v = [_mm256_setzero_si256(); WIDTH];
+		for i in 0..WIDTH {
+			v[i] = _mm256_set_epi64x(
+				states[3][i] as i64,
+				states[2][i] as i64,
+				states[1][i] as i64,
+				states[0][i] as i64,
+			);
+		}
+
+		// 4 initial full rounds
+		for rc in &INITIAL_FULL_ROUND_CONSTANTS {
+			for i in 0..WIDTH {
+				v[i] = exp7_avx2(add_canon_avx2(v[i], rc[i]));
+			}
+			mds_layer_avx2(&mut v);
+		}
+
+		// 22 partial rounds: 1 AVX2 x^7 + zero-multiply AVX2 3x4 FFT MDS
+		for rc in &PARTIAL_ROUND_CONSTANTS {
+			for i in 0..WIDTH {
+				v[i] = add_canon_avx2(v[i], rc[i]);
+			}
+			v[0] = exp7_avx2(v[0]);
+			mds_layer_avx2(&mut v);
+		}
+
+		// 4 terminal full rounds
+		for rc in &TERMINAL_FULL_ROUND_CONSTANTS {
+			for i in 0..WIDTH {
+				v[i] = exp7_avx2(add_canon_avx2(v[i], rc[i]));
+			}
+			mds_layer_avx2(&mut v);
+		}
+
+		let mut tmp = [0u64; 4];
+		for i in 0..WIDTH {
+			_mm256_storeu_si256(tmp.as_mut_ptr().cast::<__m256i>(), v[i]);
+			states[0][i] = tmp[0];
+			states[1][i] = tmp[1];
+			states[2][i] = tmp[2];
+			states[3][i] = tmp[3];
+		}
+	}
+}
+
+/// Name of the active Poseidon1 SIMD backend on the current CPU (for diagnostics & tests).
+pub fn active_simd_backend() -> &'static str {
+	#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+	{
+		return "aarch64-neon";
+	}
+	#[cfg(target_arch = "x86_64")]
+	{
+		#[cfg(target_feature = "avx2")]
+		{
+			return "x86_64-avx2-static";
+		}
+		#[cfg(all(not(target_feature = "avx2"), feature = "std"))]
+		{
+			if std::arch::is_x86_feature_detected!("avx2") {
+				return "x86_64-avx2-dynamic";
+			}
+		}
+	}
+	#[allow(unreachable_code)]
+	"portable-scalar"
+}
+
 #[inline(always)]
 fn mds_partial_layer_init(s: &mut [u64; WIDTH]) {
 	// Accumulate each output column in (u128, u32) -> 11 reductions instead of 121.
@@ -1052,6 +1448,33 @@ pub fn permute_2(states: &mut [[u64; WIDTH]; 2]) {
 	#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 	{
 		neon_mds::permute_2_fast(states);
+	}
+	#[cfg(target_arch = "x86_64")]
+	{
+		let has_avx2 = {
+			#[cfg(target_feature = "avx2")]
+			{
+				true
+			}
+			#[cfg(all(not(target_feature = "avx2"), feature = "std"))]
+			{
+				std::arch::is_x86_feature_detected!("avx2")
+			}
+			#[cfg(all(not(target_feature = "avx2"), not(feature = "std")))]
+			{
+				false
+			}
+		};
+		if has_avx2 {
+			let mut padded = [states[0], states[1], [0u64; WIDTH], [0u64; WIDTH]];
+			// SAFETY: AVX2 availability verified statically or via `is_x86_feature_detected!`.
+			unsafe {
+				avx2_poseidon::permute_4_avx2(&mut padded);
+			}
+			states[0] = padded[0];
+			states[1] = padded[1];
+			return;
+		}
 	}
 	#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 	{
@@ -1133,12 +1556,36 @@ pub fn permute_4(states: &mut [[u64; WIDTH]; 4]) {
 	{
 		neon_mds::permute_4_fast(states);
 	}
+	#[cfg(target_arch = "x86_64")]
+	{
+		let has_avx2 = {
+			#[cfg(target_feature = "avx2")]
+			{
+				true
+			}
+			#[cfg(all(not(target_feature = "avx2"), feature = "std"))]
+			{
+				std::arch::is_x86_feature_detected!("avx2")
+			}
+			#[cfg(all(not(target_feature = "avx2"), not(feature = "std")))]
+			{
+				false
+			}
+		};
+		if has_avx2 {
+			// SAFETY: AVX2 availability verified statically or via `is_x86_feature_detected!`.
+			unsafe {
+				avx2_poseidon::permute_4_avx2(states);
+			}
+			return;
+		}
+	}
 	#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 	{
 		for rc in &INITIAL_FULL_ROUND_CONSTANTS {
-			for k in 0..4 {
-				sbox_layer_full_1(&mut states[k], rc);
-				mds_layer(&mut states[k]);
+			for st in states.iter_mut() {
+				sbox_layer_full_1(st, rc);
+				mds_layer(st);
 			}
 		}
 		for i in 0..WIDTH {
@@ -1233,9 +1680,9 @@ pub fn permute_4(states: &mut [[u64; WIDTH]; 4]) {
 		}
 
 		for rc in &TERMINAL_FULL_ROUND_CONSTANTS {
-			for k in 0..4 {
-				sbox_layer_full_1(&mut states[k], rc);
-				mds_layer(&mut states[k]);
+			for st in states.iter_mut() {
+				sbox_layer_full_1(st, rc);
+				mds_layer(st);
 			}
 		}
 	}
@@ -1551,6 +1998,21 @@ mod tests {
 		permute_4(&mut states4);
 		for k in 0..4 {
 			assert_eq!(states4[k].map(gl_canonical), vectors[k].1, "permute_4[{k}] mismatch");
+		}
+		#[cfg(target_arch = "x86_64")]
+		if std::arch::is_x86_feature_detected!("avx2") {
+			let mut avx_states = [vectors[0].0, vectors[1].0, vectors[2].0, vectors[3].0];
+			// SAFETY: `is_x86_feature_detected!("avx2")` checked above.
+			unsafe {
+				avx2_poseidon::permute_4_avx2(&mut avx_states);
+			}
+			for k in 0..4 {
+				assert_eq!(
+					avx_states[k].map(gl_canonical),
+					vectors[k].1,
+					"permute_4_avx2[{k}] mismatch"
+				);
+			}
 		}
 	}
 
