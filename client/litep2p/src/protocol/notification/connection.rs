@@ -33,10 +33,19 @@ use tokio_util::sync::PollSender;
 use std::{
 	pin::Pin,
 	task::{Context, Poll},
+	time::Duration,
 };
 
 /// Logging target for the file.
 const LOG_TARGET: &str = "litep2p::notification::connection";
+
+/// How long closing the substreams may take before they are dropped instead.
+///
+/// Closing a substream sends a command to the multiplexer, which stops taking commands while
+/// the remote does not read the connection. The protocol and the user must still learn that
+/// the connection is gone, and the queued notifications must be released, so the close is
+/// bounded and the substreams dropped if it does not finish.
+pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bidirectional substream pair representing a connection to a remote peer.
 pub(crate) struct Connection {
@@ -126,8 +135,17 @@ impl Connection {
 			"close notification protocol",
 		);
 
-		let _ = self.inbound.close().await;
-		let _ = self.outbound.close().await;
+		let close_substreams = async {
+			self.inbound.close().await;
+			self.outbound.close().await;
+		};
+		if tokio::time::timeout(CLOSE_TIMEOUT, close_substreams).await.is_err() {
+			tracing::debug!(
+				target: LOG_TARGET,
+				peer = ?self.peer,
+				"substreams did not close within {CLOSE_TIMEOUT:?}, dropping them",
+			);
+		}
 
 		if std::matches!(notify_protocol, NotifyProtocol::Yes) {
 			let _ = self.conn_closed_tx.send(self.peer).await;
@@ -263,5 +281,148 @@ impl Stream for Connection {
 			Some(Ok(notification)) =>
 				Poll::Ready(Some(ConnectionEvent::NotificationReceived { notification })),
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{
+		codec::ProtocolCodec, mock::substream::MockSubstream, substream::WRITE_STALL_TIMEOUT,
+		types::SubstreamId,
+	};
+	use tokio::{
+		io::{AsyncReadExt, DuplexStream},
+		sync::mpsc::channel,
+	};
+
+	/// Build a connection from the given substreams whose channels stay open, so it can
+	/// only close because of the substreams or because the test drops `sync_tx`.
+	fn connection(
+		peer: PeerId,
+		inbound: Substream,
+		outbound: Substream,
+	) -> (Connection, Receiver<PeerId>, Sender<Vec<u8>>) {
+		let (event_tx, event_rx) = channel(16);
+		let (conn_closed_tx, conn_closed_rx) = channel(1);
+		let (notif_tx, notif_rx) = channel(16);
+		let (async_tx, async_rx) = channel(8);
+		let (sync_tx, sync_rx) = channel(8);
+		std::mem::forget((event_rx, notif_rx, async_tx));
+
+		let (connection, shutdown) = Connection::new(
+			peer,
+			inbound,
+			outbound,
+			NotificationEventHandle::new(event_tx),
+			conn_closed_tx,
+			notif_tx,
+			async_rx,
+			sync_rx,
+		);
+		std::mem::forget(shutdown);
+
+		(connection, conn_closed_rx, sync_tx)
+	}
+
+	/// Connection whose outbound substream writes into a 1 KiB duplex read by the test.
+	fn duplex_connection() -> (Connection, DuplexStream, Receiver<PeerId>, Sender<Vec<u8>>) {
+		let peer = PeerId::random();
+		let codec = ProtocolCodec::UnsignedVarint(Some(1024 * 1024));
+		let (inbound_server, inbound_client) = tokio::io::duplex(1024);
+		let (outbound_server, outbound_client) = tokio::io::duplex(1024);
+		std::mem::forget(inbound_client);
+
+		let inbound = Substream::new_io(peer, SubstreamId::from(0usize), inbound_server, codec);
+		let outbound = Substream::new_io(peer, SubstreamId::from(1usize), outbound_server, codec);
+		let (connection, conn_closed_rx, sync_tx) = connection(peer, inbound, outbound);
+
+		(connection, outbound_client, conn_closed_rx, sync_tx)
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn connection_is_closed_when_the_remote_stops_reading() {
+		let (connection, outbound_client, mut conn_closed_rx, sync_tx) = duplex_connection();
+		let started = tokio::time::Instant::now();
+
+		// A notification larger than the duplex buffer cannot be written while the
+		// remote end is not read from.
+		sync_tx.send(vec![0u8; 4096]).await.unwrap();
+		tokio::spawn(connection.start());
+
+		assert!(conn_closed_rx.recv().await.is_some());
+		assert!(started.elapsed() >= WRITE_STALL_TIMEOUT);
+		drop(outbound_client);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn connection_stays_open_while_the_remote_reads() {
+		let (connection, mut outbound_client, mut conn_closed_rx, sync_tx) = duplex_connection();
+
+		tokio::spawn(async move {
+			let mut sink = Vec::new();
+			let _ = outbound_client.read_to_end(&mut sink).await;
+		});
+		sync_tx.send(vec![0u8; 4096]).await.unwrap();
+		tokio::spawn(connection.start());
+
+		// Send a second notification well after the deadline for the first one.
+		tokio::time::sleep(WRITE_STALL_TIMEOUT * 2).await;
+		sync_tx.send(vec![1u8; 4096]).await.unwrap();
+
+		assert!(tokio::time::timeout(WRITE_STALL_TIMEOUT * 2, conn_closed_rx.recv())
+			.await
+			.is_err());
+	}
+
+	/// A peer that reads more slowly than notifications are produced keeps the queue
+	/// non-empty indefinitely. It is still making progress and must stay connected.
+	#[tokio::test(start_paused = true)]
+	async fn slow_but_steady_reader_stays_connected() {
+		let (connection, mut outbound_client, mut conn_closed_rx, sync_tx) = duplex_connection();
+		tokio::spawn(connection.start());
+
+		// Producer: always has a 4 KiB notification waiting.
+		let producer =
+			tokio::spawn(async move { while sync_tx.send(vec![0u8; 4096]).await.is_ok() {} });
+
+		// Reader: 1 KiB every 20 s, far below the producer's rate.
+		let mut chunk = vec![0u8; 1024];
+		for _ in 0..30 {
+			tokio::time::sleep(Duration::from_secs(20)).await;
+			outbound_client.read_exact(&mut chunk).await.unwrap();
+			assert!(conn_closed_rx.try_recv().is_err(), "closed despite steady reads");
+		}
+
+		// Once the reader stops, the connection closes after one stall period.
+		drop(outbound_client);
+		let stopped = tokio::time::Instant::now();
+		assert!(conn_closed_rx.recv().await.is_some());
+		assert!(stopped.elapsed() <= WRITE_STALL_TIMEOUT + Duration::from_secs(1));
+		producer.abort();
+	}
+
+	/// Closing a substream can block for as long as the remote does not read the
+	/// connection; the protocol must still hear that the connection is gone.
+	#[tokio::test(start_paused = true)]
+	async fn hanging_substream_close_does_not_delay_the_closed_notification() {
+		let peer = PeerId::random();
+		let substream = || {
+			let mut mock = MockSubstream::new();
+			mock.expect_poll_next().returning(|_| Poll::Pending);
+			mock.expect_poll_flush().returning(|_| Poll::Ready(Ok(())));
+			mock.expect_poll_close().returning(|_| Poll::Pending);
+			Substream::new_mock(peer, SubstreamId::from(0usize), Box::new(mock))
+		};
+		let (connection, mut conn_closed_rx, sync_tx) = connection(peer, substream(), substream());
+		let started = tokio::time::Instant::now();
+		tokio::spawn(connection.start());
+
+		// Dropping the last notification sender asks the connection to close.
+		drop(sync_tx);
+
+		assert!(conn_closed_rx.recv().await.is_some());
+		assert!(started.elapsed() >= CLOSE_TIMEOUT);
+		assert!(started.elapsed() < CLOSE_TIMEOUT * 2);
 	}
 }

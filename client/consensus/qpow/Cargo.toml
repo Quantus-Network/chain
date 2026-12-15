@@ -32,6 +32,7 @@ tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 sc-client-db = { features = ["test-helpers"], workspace = true }
+tempfile = { workspace = true }
 
 [features]
 default = ["std"]

@@ -20,7 +20,10 @@
 
 //! Transport protocol implementations provided by [`Litep2p`](`crate::Litep2p`).
 
-use crate::{error::DialError, transport::manager::TransportHandle, types::ConnectionId, PeerId};
+use crate::{
+	config::Role, error::DialError, transport::manager::TransportHandle, types::ConnectionId,
+	PeerId,
+};
 
 use futures::{future::BoxFuture, Stream};
 use hickory_resolver::TokioResolver;
@@ -42,6 +45,22 @@ pub use manager::limits::{ConnectionLimitsConfig, ConnectionLimitsError};
 
 /// Timeout for opening a connection.
 pub(crate) const CONNECTION_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a listener waits for each of a peer's opening reads: the WebSocket
+/// upgrade, the multistream-select exchange and the first Noise frame.
+///
+/// Each is the peer's move, sent as soon as the connection opens. A peer that
+/// connects and stays silent holds a pending-inbound slot for this long rather
+/// than for the whole connection budget.
+pub(crate) const INBOUND_OPENING_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Timeout for one of a connection's opening reads.
+pub(crate) fn opening_timeout(role: Role, fallback: Duration) -> Duration {
+	match role {
+		Role::Listener => INBOUND_OPENING_TIMEOUT.min(fallback),
+		Role::Dialer => fallback,
+	}
+}
 
 /// Timeout for opening a substream.
 pub(crate) const SUBSTREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -235,4 +254,10 @@ pub(crate) trait Transport: Stream + Unpin + Send {
 	///
 	/// This is a no-op for connections that have already succeeded/canceled.
 	fn cancel(&mut self, connection_id: ConnectionId);
+
+	/// Abort an inbound connection that is still negotiating.
+	///
+	/// This is a no-op for connections this transport does not own or that have
+	/// already negotiated.
+	fn abort_pending_inbound(&mut self, connection_id: ConnectionId);
 }

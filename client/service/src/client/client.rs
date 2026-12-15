@@ -900,21 +900,20 @@ where
 			.blockchain()
 			.number(hash)?
 			.ok_or(Error::MissingHeader(format!("{hash:?}")))?;
-		if self.backend.blockchain().leaves()?.len() > 1 || info.best_number < block_number {
-			let route_from_best =
-				sp_blockchain::tree_route(self.backend.blockchain(), info.best_hash, hash)?;
-
-			// If the block is not a direct ancestor of the current best chain,
-			// then some other block is the common ancestor.
-			if route_from_best.common_block().hash != hash {
-				// NOTE: we're setting the finalized block as best block, this might
-				// be slightly inaccurate since we might have a "better" block
-				// further along this chain, but since best chain selection logic is
-				// plugable we cannot make a better choice here. usages that need
-				// an accurate "best" block need to go through `SelectChain`
-				// instead.
-				operation.op.mark_head(hash)?;
-			}
+		if (self.backend.blockchain().leaves()?.len() > 1 || info.best_number < block_number) &&
+			sc_client_db::finalized_off_best_chain(
+				self.backend.blockchain(),
+				info.best_hash,
+				hash,
+				block_number,
+			)? {
+			// NOTE: we're setting the finalized block as best block, this might
+			// be slightly inaccurate since we might have a "better" block
+			// further along this chain, but since best chain selection logic is
+			// plugable we cannot make a better choice here. usages that need
+			// an accurate "best" block need to go through `SelectChain`
+			// instead.
+			operation.op.mark_head(hash)?;
 		}
 
 		let enacted = route_from_finalized.enacted();

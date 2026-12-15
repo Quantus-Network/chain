@@ -5,13 +5,124 @@ use sp_api::ProvideRuntimeApi;
 use sp_blockchain::{Backend as _, HeaderBackend, HeaderMetadata};
 use sp_consensus::Error as ConsensusError;
 use sp_consensus_qpow::QPoWApi;
-use sp_runtime::traits::{Block as BlockT, Header, NumberFor, One, Zero};
-use std::{collections::HashSet, fmt};
+use sp_runtime::traits::{AtLeast32BitUnsigned, Block as BlockT, Header, NumberFor, One, Zero};
+use std::{
+	collections::{BTreeMap, HashSet},
+	fmt,
+	time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const ACHIEVED_WORK_PREFIX: &[u8] = b"QPow:AchievedWork:";
 
+/// How long a block must have been canonical in this node's own view before it
+/// may be finalized. Finalization is irreversible — once a block is final the
+/// long-range-attack check rejects any chain that forks below it — so a node
+/// must not commit to a block that only just became canonical. While a node is
+/// catching up it downloads height ranges from whichever peer answers first, so
+/// a minority of peers can briefly make their own branch the local best at the
+/// heights just above a fork; this delay gives the heavier chain for those same
+/// heights time to arrive and win fork choice before anything is committed. In
+/// steady state the block `max_reorg_depth` behind the tip is already far older
+/// than this (about 20 minutes at a 12 s target), so finalization is unaffected.
+/// During catch-up finality trails the tip by this much instead of stopping. It
+/// does not protect a fully eclipsed node, whose entire view is
+/// attacker-controlled, and nothing at this layer can.
+pub const MIN_FINALIZATION_AGE: Duration = Duration::from_secs(300);
+
+/// While finality trails the tip, how long each step of it waits for the next.
+/// Finalizing a block walks every unfinalized block to find displaced leaves (and
+/// the client does so twice), so while finality trails the tip by minutes of
+/// fast catch-up imports, advancing it after every import would cost a walk of
+/// that whole lag per import and throttle sync. Advancing in steps bounds the
+/// walks to one per step; each step finalizes everything that has aged since the
+/// last. Once the target itself has aged, finality is at most a block or so
+/// behind and advances on every import as before.
+pub const TRAILING_FINALIZATION_STEP: Duration = Duration::from_secs(30);
+
 fn achieved_work_key<H: AsRef<[u8]>>(block_hash: H) -> Vec<u8> {
 	[ACHIEVED_WORK_PREFIX, block_hash.as_ref()].concat()
+}
+
+pub(crate) fn now_millis() -> u64 {
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.map(|d| d.as_millis() as u64)
+		.unwrap_or(0)
+}
+
+/// When each unfinalized canonical height entered the canonical chain, by this
+/// node's wall clock. A height with no entry became canonical before this
+/// process started and counts from then. Held in memory only: after a restart
+/// every unfinalized block is treated as canonical since start-up, so finality
+/// pauses once for [`MIN_FINALIZATION_AGE`], which is the safe direction and
+/// well within the steady-state finality lag.
+pub struct CanonicalSince<N> {
+	started_millis: u64,
+	since_millis: BTreeMap<N, u64>,
+}
+
+impl<N: AtLeast32BitUnsigned + Copy> CanonicalSince<N> {
+	pub fn new(started_millis: u64) -> Self {
+		Self { started_millis, since_millis: BTreeMap::new() }
+	}
+
+	/// Record that heights `first..=last` became canonical at `now_millis`,
+	/// replacing whatever was canonical there before, so a branch that is
+	/// retracted and later enacted again gets the full window afresh. Lower
+	/// heights recorded later than `now_millis`, left by a clock that has since
+	/// stepped back, are lowered to it: they have been canonical at least as
+	/// long as the heights above them.
+	pub fn enacted(&mut self, first: N, last: N, now_millis: u64) {
+		self.started_millis = self.started_millis.min(now_millis);
+		for (_, since) in self.since_millis.range_mut(..first).rev() {
+			if *since <= now_millis {
+				break;
+			}
+			*since = now_millis;
+		}
+		let mut height = first;
+		while height <= last {
+			self.since_millis.insert(height, now_millis);
+			height += One::one();
+		}
+	}
+
+	/// The newest height in `(finalized, target]` such that it and every height
+	/// below it have been canonical for [`MIN_FINALIZATION_AGE`] at `now_millis`.
+	///
+	/// While `target` itself is too young, finality is trailing the tip and
+	/// advances in steps: nothing is returned until the oldest unfinalized height
+	/// has been old enough for [`TRAILING_FINALIZATION_STEP`] as well. Each step
+	/// then takes every height that has aged in the meantime.
+	pub fn newest_old_enough_to_finalize(
+		&self,
+		finalized: N,
+		target: N,
+		now_millis: u64,
+	) -> Option<N> {
+		let min_age = MIN_FINALIZATION_AGE.as_millis() as u64;
+		let age = |height: N| {
+			let since = self.since_millis.get(&height).copied().unwrap_or(self.started_millis);
+			now_millis.saturating_sub(since)
+		};
+		let first = finalized + One::one();
+		let trailing = age(target) < min_age;
+		if trailing && age(first) < min_age + TRAILING_FINALIZATION_STEP.as_millis() as u64 {
+			return None;
+		}
+		let mut newest = None;
+		let mut height = first;
+		while height <= target && age(height) >= min_age {
+			newest = Some(height);
+			height += One::one();
+		}
+		newest
+	}
+
+	/// Forget heights at or below `finalized`.
+	pub fn finalized(&mut self, finalized: N) {
+		self.since_millis = self.since_millis.split_off(&(finalized + One::one()));
+	}
 }
 
 #[derive(Debug)]
@@ -179,19 +290,17 @@ where
 		}
 	}
 
-	let mut keys = Vec::new();
+	let mut keys: Vec<Vec<u8>> = Vec::new();
+	let mut removed = 0usize;
 	for hash in candidates {
 		if blockchain.header(hash)?.is_none() {
 			keys.push(achieved_work_key(hash));
+			removed += 1;
 		}
 	}
-	let keys: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-	AuxStore::insert_aux(backend, &[], keys.iter())?;
-	log::info!(
-		target: "qpow",
-		"Removed cumulative achieved work for {} reverted blocks",
-		keys.len()
-	);
+	let key_refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+	AuxStore::insert_aux(backend, &[], key_refs.iter())?;
+	log::info!(target: "qpow", "Removed fork-choice aux for {} reverted blocks", removed);
 	Ok(())
 }
 
@@ -263,7 +372,10 @@ pub fn is_heavier<N: PartialOrd>(
 /// Note: Non-canonical fork blocks are not cleaned up since we cannot enumerate them
 /// by height. This is acceptable because fork blocks require valid PoW to create,
 /// making accumulation attacks expensive, and the entries are small (~96 bytes each).
-pub fn finalize_canonical_at_depth<B, C, BE>(client: &C) -> Result<(), ConsensusError>
+pub fn finalize_canonical_at_depth<B, C, BE>(
+	client: &C,
+	canonical_since: &mut CanonicalSince<NumberFor<B>>,
+) -> Result<(), ConsensusError>
 where
 	B: BlockT<Hash = H256>,
 	C: ProvideRuntimeApi<B> + HeaderBackend<B> + AuxStore + Finalizer<B, BE>,
@@ -313,11 +425,32 @@ where
 		return Ok(()); // Chain not long enough yet
 	}
 
-	// Calculate block number to finalize
-	let finalize_number = best_number - finalize_depth.into();
-	log::debug!("Target block number to finalize: {:?}", finalize_number);
+	let target_number = best_number - finalize_depth.into();
+	let last_finalized_before = client.info().finalized_number;
+	log::debug!(
+		"Finalization target: #{:?}, last finalized: #{:?}",
+		target_number,
+		last_finalized_before
+	);
 
-	// Get the hash for that block number in the current canonical chain
+	// Do not finalize a block that only just became canonical. Committing is
+	// irreversible, so during catch-up a block must first have survived as
+	// canonical in our view long enough for the heavier chain at these heights
+	// to arrive and win fork choice. Finalize the newest block at or below the
+	// target that has, so finality trails a fast-moving tip by the window rather
+	// than waiting for it to slow down. See [`MIN_FINALIZATION_AGE`].
+	let Some(finalize_number) = canonical_since.newest_old_enough_to_finalize(
+		last_finalized_before,
+		target_number,
+		now_millis(),
+	) else {
+		log::debug!(
+			"✓ Deferring finalization: nothing above #{:?} has been canonical long enough",
+			last_finalized_before
+		);
+		return Ok(());
+	};
+
 	let finalize_hash = client
 		.hash(finalize_number)
 		.map_err(|e| {
@@ -331,12 +464,7 @@ where
 			log::error!("No block found at #{:?} for finalization", finalize_number);
 			ChainManagementError::ChainLookup(format!("No block found at #{:?}", finalize_number))
 		})?;
-
-	log::debug!("✓ Found hash for finalization target: {:?}", finalize_hash);
-
-	// Get last finalized block before attempting finalization
-	let last_finalized_before = client.info().finalized_number;
-	log::debug!("Last finalized block before attempt: {:?}", last_finalized_before);
+	log::debug!("✓ Finalization candidate: #{:?} ({:?})", finalize_number, finalize_hash);
 
 	// Finalize the block
 	client.finalize_block(finalize_hash, None, true).map_err(|e| {
@@ -354,6 +482,7 @@ where
 
 	// Check if finalization was successful
 	let last_finalized_after = client.info().finalized_number;
+	canonical_since.finalized(last_finalized_after);
 
 	log::debug!(
 		"✓ Finalization stats: best={:?}, finalized={:?}, finalize_depth={}, target_finalize={:?}",
@@ -365,27 +494,27 @@ where
 
 	log::debug!("✓ Finalized block #{:?} ({:?})", finalize_number, finalize_hash);
 
-	// Clean up achieved work entries for blocks that are now below the finalized tip.
-	// Delete entries from last_finalized_before up to (not including) last_finalized_after.
-	// The finalized tip's entry must be preserved as it's the parent work source for children.
-	//
-	// The loop naturally handles edge cases:
-	// - If finalization didn't advance (after <= before): zero iterations
-	// - If multi-step jump (e.g., bursty sync): cleans all intermediate entries
+	// Clean up achieved work entries for blocks that are now below the finalized tip,
+	// from last_finalized_before up to (not including) last_finalized_after, in one
+	// write. The finalized tip's entry must be preserved as it's the parent work
+	// source for children. Non-fatal: finalization has already happened.
+	let mut stale_work_keys = Vec::new();
 	let mut height_to_clean = last_finalized_before;
 	while height_to_clean < last_finalized_after {
 		if let Ok(Some(hash_to_clean)) = client.hash(height_to_clean) {
-			if let Err(e) = delete_cumulative_achieved_work::<B, C>(client, hash_to_clean) {
-				// Non-fatal: log warning but don't fail the finalization
-				log::warn!(
-					target: "qpow",
-					"Failed to clean up achieved work for block #{:?}: {:?}",
-					height_to_clean,
-					e
-				);
-			}
+			stale_work_keys.push(achieved_work_key(hash_to_clean));
 		}
 		height_to_clean += One::one();
+	}
+	let stale_work_keys: Vec<&[u8]> = stale_work_keys.iter().map(|key| key.as_slice()).collect();
+	if let Err(e) = client.insert_aux(&[], stale_work_keys.iter()) {
+		log::warn!(
+			target: "qpow",
+			"Failed to clean up achieved work for blocks #{:?}..#{:?}: {:?}",
+			last_finalized_before,
+			last_finalized_after,
+			e
+		);
 	}
 
 	Ok(())
@@ -584,6 +713,92 @@ mod tests {
 		let expected: HashSet<_> = [canonical[2], canonical[3], fork[0], fork[1]].into();
 		assert_eq!(found.len(), expected.len());
 		assert_eq!(found.into_iter().collect::<HashSet<_>>(), expected);
+	}
+
+	const WINDOW: u64 = MIN_FINALIZATION_AGE.as_millis() as u64;
+	const STEP: u64 = TRAILING_FINALIZATION_STEP.as_millis() as u64;
+
+	#[test]
+	fn heights_finalize_once_canonical_for_the_window() {
+		let mut since = CanonicalSince::<u64>::new(0);
+		since.enacted(1, 5, 1_000);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 5, 1_000 + WINDOW - 1), None);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 5, 1_000 + WINDOW), Some(5));
+		assert_eq!(since.newest_old_enough_to_finalize(0, 3, 1_000 + WINDOW), Some(3));
+
+		// A younger target does not hold back the heights below it that have aged.
+		since.enacted(6, 6, 2 * STEP);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 6, 1_000 + WINDOW + STEP), Some(5));
+		assert_eq!(since.newest_old_enough_to_finalize(5, 6, 1_000 + WINDOW + STEP), None);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 6, 2 * STEP + WINDOW), Some(6));
+	}
+
+	/// A branch that becomes best after sitting non-canonical, or a branch
+	/// enacted again after being retracted, gets the full window from the reorg;
+	/// the common prefix keeps its time.
+	#[test]
+	fn a_reorg_restarts_the_clock_for_the_heights_it_enacts() {
+		let mut since = CanonicalSince::<u64>::new(0);
+		since.enacted(1, 5, 1_000);
+		since.enacted(3, 6, 2 * STEP);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 6, 1_000 + WINDOW + STEP), Some(2));
+		assert_eq!(since.newest_old_enough_to_finalize(0, 6, 2 * STEP + WINDOW), Some(6));
+	}
+
+	/// Behind a tip that outruns the window, finality advances in steps rather
+	/// than on every import, each step taking everything that has aged since the
+	/// last; once the target itself has aged it catches up at once.
+	#[test]
+	fn trailing_finality_advances_in_steps() {
+		let mut since = CanonicalSince::<u64>::new(0);
+		for height in 1..=100u64 {
+			since.enacted(height, height, height * 1_000);
+		}
+
+		let first_step = 1_000 + WINDOW + STEP;
+		assert_eq!(since.newest_old_enough_to_finalize(0, 100, first_step - 1), None);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 100, first_step), Some(31));
+		since.finalized(31);
+
+		// Height 32 ages a second after the step and waits a full step more.
+		assert_eq!(since.newest_old_enough_to_finalize(31, 100, first_step + 1_000), None);
+		assert_eq!(
+			since.newest_old_enough_to_finalize(31, 100, first_step + 1_000 + STEP),
+			Some(62)
+		);
+		since.finalized(62);
+
+		assert_eq!(since.newest_old_enough_to_finalize(62, 100, 100_000 + WINDOW), Some(100));
+	}
+
+	#[test]
+	fn heights_from_before_start_up_count_from_start_up() {
+		let since = CanonicalSince::<u64>::new(7_000);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 100, 7_000 + WINDOW - 1), None);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 100, 7_000 + WINDOW), Some(100));
+	}
+
+	/// Times recorded before a backwards clock step would otherwise hold finality
+	/// until that future arrives; enacting at the corrected time lowers them.
+	#[test]
+	fn a_clock_that_stepped_back_does_not_stall_finality() {
+		let mut since = CanonicalSince::<u64>::new(900_000);
+		since.enacted(1, 6, 1_000_000);
+		since.enacted(7, 12, 100_000);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 12, 100_000 + WINDOW - 1), None);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 12, 100_000 + WINDOW), Some(12));
+
+		let mut since = CanonicalSince::<u64>::new(900_000);
+		since.enacted(5, 5, 100_000);
+		assert_eq!(since.newest_old_enough_to_finalize(0, 5, 100_000 + WINDOW), Some(5));
+	}
+
+	#[test]
+	fn finalized_heights_are_forgotten() {
+		let mut since = CanonicalSince::<u64>::new(0);
+		since.enacted(1, 5, 1_000);
+		since.finalized(3);
+		assert_eq!(since.since_millis.keys().copied().collect::<Vec<_>>(), vec![4, 5]);
 	}
 
 	#[test]

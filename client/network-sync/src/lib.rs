@@ -20,12 +20,10 @@
 
 pub use schema::v1::*;
 pub use service::syncing_service::SyncingService;
-pub use strategy::warp::{WarpSyncConfig, WarpSyncPhase, WarpSyncProgress};
 pub use types::{SyncEvent, SyncEventStream, SyncState, SyncStatus, SyncStatusProvider};
 
 mod block_announce_validator;
 mod futures_stream;
-mod justification_requests;
 mod pending_responses;
 mod request_limits;
 mod schema;
@@ -39,7 +37,6 @@ pub mod mock;
 pub mod service;
 pub mod state_request_handler;
 pub mod strategy;
-pub mod warp_request_handler;
 
 /// Log target for this crate.
 const LOG_TARGET: &str = "sync";

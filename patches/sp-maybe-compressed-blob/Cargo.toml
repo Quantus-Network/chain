@@ -1,0 +1,19 @@
+# Vendored from https://github.com/paritytech/polkadot-sdk (crates.io
+# sp-maybe-compressed-blob 11.1.0) and applied through `[patch.crates-io]` in the
+# workspace manifest. `src/lib.rs` is byte-identical to the published crate.
+#
+# The only change is the `zstd` dependency: 0.12 pins `zstd-safe` 6, which has
+# open RUSTSEC advisories and no fix on that line.
+[package]
+authors = ["Parity Technologies <admin@parity.io>"]
+description = "Handling of blobs, usually Wasm code, which may be compressed"
+edition = "2021"
+license = "Apache-2.0"
+name = "sp-maybe-compressed-blob"
+publish = false
+repository = "https://github.com/paritytech/polkadot-sdk.git"
+version = "11.1.0"
+
+[dependencies]
+thiserror = { workspace = true }
+zstd = { version = "0.14.3", default-features = false }

@@ -21,9 +21,7 @@ use crate::types::{ExtendedPeerInfo, SyncEvent, SyncEventStream, SyncStatus, Syn
 use futures::{channel::oneshot, Stream};
 use sc_network_types::PeerId;
 
-use sc_consensus::{
-	BlockImportError, BlockImportStatus, JustificationImportResult, JustificationSyncLink, Link,
-};
+use sc_consensus::{BlockImportError, BlockImportStatus, Link};
 use sc_network::{NetworkBlock, NetworkSyncForkRequest};
 use sc_utils::mpsc::{tracing_unbounded, TracingUnboundedSender};
 use sp_runtime::traits::{Block as BlockT, NumberFor};
@@ -39,14 +37,11 @@ use std::{
 /// Commands send to `SyncingEngine`
 pub enum ToServiceCommand<B: BlockT> {
 	SetSyncForkRequest(Vec<PeerId>, B::Hash, NumberFor<B>),
-	RequestJustification(B::Hash, NumberFor<B>),
-	ClearJustificationRequests,
 	BlocksProcessed(
 		usize,
 		usize,
 		Vec<(Result<BlockImportStatus<NumberFor<B>>, BlockImportError>, B::Hash)>,
 	),
-	JustificationImported(PeerId, B::Hash, NumberFor<B>, JustificationImportResult),
 	AnnounceBlock(B::Hash, Option<Vec<u8>>),
 	NewBestBlockImported(B::Hash, NumberFor<B>),
 	EventStream(TracingUnboundedSender<SyncEvent>),
@@ -159,20 +154,6 @@ impl<B: BlockT + 'static> NetworkSyncForkRequest<B::Hash, NumberFor<B>> for Sync
 	}
 }
 
-impl<B: BlockT> JustificationSyncLink<B> for SyncingService<B> {
-	/// Request a justification for the given block from the network.
-	///
-	/// On success, the justification will be passed to the import queue that was part at
-	/// initialization as part of the configuration.
-	fn request_justification(&self, hash: &B::Hash, number: NumberFor<B>) {
-		let _ = self.tx.unbounded_send(ToServiceCommand::RequestJustification(*hash, number));
-	}
-
-	fn clear_justification_requests(&self) {
-		let _ = self.tx.unbounded_send(ToServiceCommand::ClearJustificationRequests);
-	}
-}
-
 #[async_trait::async_trait]
 impl<B: BlockT> SyncStatusProvider<B> for SyncingService<B> {
 	/// Get high-level view of the syncing status.
@@ -194,25 +175,6 @@ impl<B: BlockT> Link<B> for SyncingService<B> {
 		let _ = self
 			.tx
 			.unbounded_send(ToServiceCommand::BlocksProcessed(imported, count, results));
-	}
-
-	fn justification_imported(
-		&self,
-		who: PeerId,
-		hash: &B::Hash,
-		number: NumberFor<B>,
-		import_result: JustificationImportResult,
-	) {
-		let _ = self.tx.unbounded_send(ToServiceCommand::JustificationImported(
-			who,
-			*hash,
-			number,
-			import_result,
-		));
-	}
-
-	fn request_justification(&self, hash: &B::Hash, number: NumberFor<B>) {
-		let _ = self.tx.unbounded_send(ToServiceCommand::RequestJustification(*hash, number));
 	}
 }
 
