@@ -103,7 +103,8 @@ const MAX_FORK_TARGETS_PER_PEER: usize = 32;
 /// Maximum hashes in the routes of all fork targets together, 2 MiB of them.
 ///
 /// One route may be as long as finality is behind its target, and every peer may announce
-/// `MAX_FORK_TARGETS_PER_PEER` targets.
+/// `MAX_FORK_TARGETS_PER_PEER` targets. Beyond the maximum, the peer whose targets hold the
+/// most hashes loses one.
 const MAX_FORK_ROUTE_BLOCKS: usize = 1 << 16;
 
 /// Maximum blocks to download ahead of any gap.
@@ -277,11 +278,11 @@ pub(crate) struct PeerSync<B: BlockT> {
 	/// The state of syncing this peer is in for us, generally categories
 	/// into `Available` or "busy" with something as defined by `PeerSyncState`.
 	pub state: PeerSyncState<B>,
-	/// Blocks asked for by the peer's range request in flight.
+	/// Blocks asked for by the peer's request in flight, or none if it asks for headers only.
 	pub blocks_requested: u32,
-	/// Blocks to ask this peer for at a time: at most half of a range request of its that
-	/// timed out, or as many as it sent when it cut the blocks of a fork short, growing back
-	/// by one per fully answered range request up to the configured maximum.
+	/// Blocks to ask this peer for at a time: at most half of a request for blocks that timed
+	/// out, or as many as it sent when it cut the blocks of a fork short, growing back by one
+	/// per fully answered range request up to the configured maximum.
 	pub blocks_per_request: u32,
 	/// Blocks of this peer connected to nothing we have, so `common_number` is not to be
 	/// trusted: the peer is sent to ancestor search as soon as it is available.
@@ -955,9 +956,12 @@ where
 		};
 		debug!(target: LOG_TARGET, "Request failed for peer {:?} in state {:?}: {:?}", peer_id, peer.state, failure);
 		if matches!(failure, RequestFailure::Network(OutboundFailure::Timeout)) &&
+			peer.blocks_requested > 0 &&
 			matches!(
 				peer.state,
-				PeerSyncState::DownloadingNew(_) | PeerSyncState::DownloadingGap(_)
+				PeerSyncState::DownloadingNew(_) |
+					PeerSyncState::DownloadingGap(_) |
+					PeerSyncState::DownloadingStale(_)
 			) {
 			peer.blocks_per_request = peer.blocks_per_request.min(peer.blocks_requested / 2).max(1);
 			debug!(
@@ -1818,27 +1822,46 @@ where
 		self.fork_targets.values().map(|target| target.route.len()).sum()
 	}
 
-	/// Gives up the fork targets with the longest routes until the routes together are within
-	/// `MAX_FORK_ROUTE_BLOCKS`.
+	/// Brings the routes back within `MAX_FORK_ROUTE_BLOCKS`: the peer whose forks hold the
+	/// most hashes stops being a source of its longest one, and a fork left without a source
+	/// is given up.
+	///
+	/// A peer thus answers only for the forks it announced: none of them is given up while
+	/// those of another peer hold more hashes.
 	fn limit_fork_routes(&mut self) {
 		while self.fork_route_blocks() > MAX_FORK_ROUTE_BLOCKS {
-			let longest = self
-				.fork_targets
-				.iter()
-				.max_by_key(|(_, target)| target.route.len())
-				.map(|(hash, _)| *hash);
-			let Some(target) = longest.and_then(|hash| self.fork_targets.remove(&hash)) else {
+			let mut route_blocks_of_peers = HashMap::<PeerId, usize>::new();
+			for target in self.fork_targets.values() {
+				for peer_id in &target.peers {
+					*route_blocks_of_peers.entry(*peer_id).or_default() += target.route.len();
+				}
+			}
+			let Some((peer_id, _)) =
+				route_blocks_of_peers.into_iter().max_by_key(|(_, blocks)| *blocks)
+			else {
 				break
 			};
-			if let Some(metrics) = &self.metrics {
-				metrics.fork_targets.dec();
-			}
+			let Some((&hash, target)) = self
+				.fork_targets
+				.iter_mut()
+				.filter(|(_, target)| target.peers.contains(&peer_id))
+				.max_by_key(|(_, target)| target.route.len())
+			else {
+				break
+			};
 			debug!(
 				target: LOG_TARGET,
-				"Gave up fork #{} with a route of {} blocks that reaches no block we have",
+				"No longer downloading fork #{} with a route of {} blocks from {peer_id}",
 				target.number,
 				target.route.len(),
 			);
+			target.peers.remove(&peer_id);
+			if target.peers.is_empty() {
+				self.fork_targets.remove(&hash);
+				if let Some(metrics) = &self.metrics {
+					metrics.fork_targets.dec();
+				}
+			}
 		}
 	}
 
@@ -2161,6 +2184,8 @@ where
 				} {
 					trace!(target: LOG_TARGET, "Downloading fork {hash:?} from {id}");
 					peer.state = PeerSyncState::DownloadingStale(hash);
+					peer.blocks_requested =
+						req.max.filter(|_| req.fields != BlockAttributes::HEADER).unwrap_or(0);
 					Some((id, req))
 				} else if let Some((range, req)) = gap_sync.as_mut().and_then(|sync| {
 					peer_gap_block_request(
@@ -2582,8 +2607,8 @@ fn fork_sync_request<B: BlockT>(
 	))
 }
 
-/// Drop fork targets whose block we already have, or whose route starts below finality, or
-/// at its height at a block we do not have: such a fork does not descend from our finalized
+/// Drop fork targets whose block we already have, or whose route reaches the height of our
+/// finalized block at a block we do not have: such a fork does not descend from our finalized
 /// chain.
 ///
 /// Every surviving target costs a `check_block` lookup, so `block_requests()` runs this at
@@ -2594,14 +2619,17 @@ fn prune_fork_targets<B: BlockT>(
 	check_block: impl Fn(&B::Hash) -> BlockStatus,
 	metrics: Option<&Metrics>,
 ) {
-	fork_targets.retain(|hash, r| {
-		let (base, number) = r.base();
+	fork_targets.retain(|hash, target| {
+		// Finality may have passed the start of the route, which then starts at its height.
+		let below_finality: usize = finalized.saturating_sub(target.base().1).saturated_into();
+		target.route.drain(..below_finality.min(target.route.len() - 1));
+		let (base, number) = target.base();
 		if number < finalized || number == finalized && check_block(&base) == BlockStatus::Unknown {
 			trace!(
 				target: LOG_TARGET,
 				"Removed expired fork sync request {:?} (#{})",
 				hash,
-				r.number,
+				target.number,
 			);
 			return false;
 		}
@@ -2610,7 +2638,7 @@ fn prune_fork_targets<B: BlockT>(
 				target: LOG_TARGET,
 				"Removed obsolete fork sync request {:?} (#{})",
 				hash,
-				r.number,
+				target.number,
 			);
 			return false;
 		}
@@ -2832,6 +2860,7 @@ pub(crate) mod security_tests {
 	struct GenesisClient {
 		genesis: <TestBlock as BlockT>::Header,
 		best_number: u64,
+		finalized_number: u64,
 		/// `block_status` lookups, each a database read in production.
 		block_status_calls: AtomicUsize,
 	}
@@ -2840,6 +2869,7 @@ pub(crate) mod security_tests {
 		fn new() -> Self {
 			Self {
 				best_number: 0,
+				finalized_number: 0,
 				block_status_calls: AtomicUsize::new(0),
 				genesis: <<TestBlock as BlockT>::Header as HeaderT>::new(
 					0,
@@ -2866,7 +2896,7 @@ pub(crate) mod security_tests {
 				best_number: self.best_number,
 				genesis_hash: self.genesis.hash(),
 				finalized_hash: self.genesis.hash(),
-				finalized_number: 0,
+				finalized_number: self.finalized_number,
 				finalized_state: Some((self.genesis.hash(), 0)),
 				number_leaves: 1,
 				block_gap: None,
@@ -3949,6 +3979,79 @@ pub(crate) mod security_tests {
 		assert_eq!(imported_blocks(&sync), 0);
 	}
 
+	/// A fork announced by `peers` with a route of `blocks` hashes.
+	fn fork_with_route(
+		sync: &mut ChainSync<TestBlock, GenesisClient>,
+		peers: &[PeerId],
+		blocks: usize,
+	) -> H256 {
+		let hash = H256::random();
+		let mut target = ForkTarget::<TestBlock>::new(hash, 100_000, None);
+		target.route = (1..blocks).map(|_| H256::random()).chain([hash]).collect();
+		target.peers.extend(peers);
+		sync.fork_targets.insert(hash, target);
+		hash
+	}
+
+	/// One peer announces four forks and another a single fork with a longer route than any
+	/// of them. The four hold more hashes together, so it is one of them that is given up
+	/// when the routes outgrow `MAX_FORK_ROUTE_BLOCKS`.
+	#[test]
+	fn fork_is_given_up_by_the_peer_whose_forks_hold_the_most_hashes() {
+		let mut sync = sync_at(100_000);
+		let (peer_of_many, peer_of_one) = (PeerId::random(), PeerId::random());
+		for _ in 0..4 {
+			fork_with_route(&mut sync, &[peer_of_many], 10_000);
+		}
+		let longest = fork_with_route(&mut sync, &[peer_of_one], 30_000);
+
+		sync.limit_fork_routes();
+		assert_eq!(sync.fork_route_blocks(), 60_000);
+		assert!(sync.fork_targets.contains_key(&longest));
+	}
+
+	/// Both peers announced the fork with the longest route, and one of them enough others
+	/// to outgrow `MAX_FORK_ROUTE_BLOCKS`. That peer loses the fork, and the other goes on
+	/// downloading it.
+	#[test]
+	fn fork_of_two_peers_stays_with_the_one_whose_forks_hold_fewer_hashes() {
+		let mut sync = sync_at(100_000);
+		let (peer_of_many, peer_of_one) = (PeerId::random(), PeerId::random());
+		for _ in 0..4 {
+			fork_with_route(&mut sync, &[peer_of_many], 10_000);
+		}
+		let shared = fork_with_route(&mut sync, &[peer_of_many, peer_of_one], 30_000);
+
+		sync.limit_fork_routes();
+		assert_eq!(sync.fork_route_blocks(), 60_000);
+		assert_eq!(sync.fork_targets[&shared].peers, HashSet::from([peer_of_one]));
+	}
+
+	/// The headers of a fork are requested from its tip down, and before they reach a block
+	/// we have, we finalize a block of the fork above the lowest header received. The fork
+	/// descends from what we finalized, so its blocks are requested from there up.
+	#[test]
+	fn fork_holding_the_block_we_finalized_is_downloaded_from_there_up() {
+		let mut sync = sync_at(200);
+		let peer = PeerId::random();
+		sync.add_peer(peer, sync.client.genesis.hash(), 0);
+		let fork = chained_blocks(sync.client.genesis.hash(), 200, 200);
+		announce_fork(&mut sync, peer, &fork[199]);
+		let (_, request) = sync.block_requests().remove(0);
+		let headers = capped_response(&fork, &request, MAX_BLOCKS_IN_RESPONSE);
+		sync.on_block_data(&peer, Some(request), headers).unwrap();
+		assert_eq!(sync.fork_targets[&fork[199].hash].base(), (fork[70].hash, 71));
+
+		Arc::get_mut(&mut sync.client).unwrap().finalized_number = 100;
+		sync.queue_blocks
+			.insert(fork[99].hash, QueuedBlock { origin: None, fork_target: None });
+
+		let requests = sync.block_requests();
+		assert_eq!(requested_block_counts(&requests), vec![64]);
+		assert_eq!(requests[0].1.from, FromBlock::Hash(fork[163].hash));
+		assert!(requests[0].1.fields.contains(BlockAttributes::BODY));
+	}
+
 	/// Answers `request` like a peer that can fit only `cap` blocks with bodies in one
 	/// response.
 	fn capped_response(
@@ -4447,10 +4550,10 @@ pub(crate) mod security_tests {
 		assert_eq!(blocks_per_request(&sync, &peer_id), 33);
 	}
 
-	/// A fork request is retried whole after a timeout, and its timeout says nothing about
-	/// range requests.
+	/// A request for the headers of a fork is retried whole after a timeout, and its timeout
+	/// says nothing about requests for blocks.
 	#[test]
-	fn fork_request_is_retried_whole_and_leaves_the_blocks_per_request_alone() {
+	fn fork_headers_request_is_retried_whole_and_leaves_the_blocks_per_request_alone() {
 		let mut client = GenesisClient::new();
 		client.best_number = 2;
 		let mut sync = chain_sync(client, 1);
@@ -4467,5 +4570,23 @@ pub(crate) mod security_tests {
 		sync.on_request_failed(&peer_id, &RequestFailure::Network(OutboundFailure::Timeout));
 		assert_eq!(blocks_per_request(&sync, &peer_id), 64);
 		assert_eq!(requested_block_counts(&sync.block_requests()), vec![2]);
+	}
+
+	/// A request for the blocks of a fork that times out is too big for the link to that
+	/// peer, like a range request: the next one asks for half as many.
+	#[test]
+	fn timed_out_request_for_the_blocks_of_a_fork_halves_the_peers_blocks_per_request() {
+		let mut sync = sync_at(100);
+		let peer = PeerId::random();
+		sync.add_peer(peer, sync.client.genesis.hash(), 0);
+		let fork = chained_blocks(sync.client.genesis.hash(), 100, 100);
+		announce_fork(&mut sync, peer, &fork[99]);
+		let (_, request) = sync.block_requests().remove(0);
+		let headers = capped_response(&fork, &request, MAX_BLOCKS_IN_RESPONSE);
+		sync.on_block_data(&peer, Some(request), headers).unwrap();
+		assert_eq!(requested_block_counts(&sync.block_requests()), vec![64]);
+
+		sync.on_request_failed(&peer, &RequestFailure::Network(OutboundFailure::Timeout));
+		assert_eq!(requested_block_counts(&sync.block_requests()), vec![32]);
 	}
 }
