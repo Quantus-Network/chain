@@ -30,21 +30,31 @@
 //! schedules for them: the jobs are rate limited and run one at a time, so one of the pool's two
 //! validation workers stays free. Signed transactions and P2P gossip are not throttled.
 //!
-//! The budget is one for all RPC callers, which have no identity here. A caller that keeps it
-//! spent has the bare submissions of every other caller dropped at this node, so a public RPC
-//! endpoint needs a limit per client in front of it. Other nodes still take those submissions
-//! and gossip them here.
+//! An RPC caller may spend only its own allowance of that budget ([`CallerAllowances`]), so that
+//! no single caller has the bare submissions of the others dropped. Callers are told apart by
+//! the address the RPC server sees, which behind a reverse proxy is the proxy's unless the
+//! server trusts its headers. Enough addresses together still spend the whole budget.
 
 use async_trait::async_trait;
 use codec::{Compact, Decode, Encode, Output};
+use futures::{future::BoxFuture, FutureExt};
+use parking_lot::Mutex;
 use sc_transaction_pool::ValidationBudget;
 use sc_transaction_pool_api::{
 	error::Error as PoolError, ImportNotificationStream, PoolStatus, ReadyTransactions,
 	TransactionFor, TransactionPool, TransactionSource, TransactionStatusStreamFor, TxHash,
 	TxInvalidityReportMap,
 };
+use sp_core::traits::SpawnNamed;
 use sp_runtime::traits::Block as BlockT;
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+	collections::HashMap,
+	future::Future,
+	net::{IpAddr, Ipv6Addr},
+	pin::Pin,
+	sync::Arc,
+	time::{Duration, Instant},
+};
 
 /// Burst capacity (tokens) for bare (unsigned) RPC extrinsic validations.
 ///
@@ -58,6 +68,85 @@ pub const DEFAULT_UNSIGNED_RPC_BURST: u32 = 8;
 /// consumption on the targeted RPC node is bounded to ~92 ms/sec (<10% of one core), while still
 /// permitting up to ~48 batch proofs per 12-second block for legitimate exit traffic.
 pub const DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Burst that one RPC caller may spend of [`DEFAULT_UNSIGNED_RPC_BURST`]: a quarter.
+pub const DEFAULT_UNSIGNED_RPC_BURST_PER_CALLER: u32 = 2;
+
+/// Refill interval per token of one RPC caller: a quarter of the rate of
+/// [`DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL`].
+pub const DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL_PER_CALLER: Duration = Duration::from_secs(1);
+
+/// A token bucket for each RPC caller.
+///
+/// A caller is the IPv4 address of a client or its IPv6 /64, which one host has to itself.
+pub struct CallerAllowances {
+	burst: u32,
+	refill_interval: Duration,
+	/// When the charges of each caller are paid for, at one per `refill_interval`.
+	paid_until: Mutex<HashMap<IpAddr, Instant>>,
+}
+
+impl CallerAllowances {
+	/// Allows each caller `burst` charges and one more every `refill_interval`.
+	pub fn new(burst: u32, refill_interval: Duration) -> Self {
+		Self { burst, refill_interval, paid_until: Mutex::new(HashMap::new()) }
+	}
+
+	/// Charges `caller` if that fits in its burst.
+	fn charge(&self, caller: IpAddr, now: Instant) -> bool {
+		let caller = match caller.to_canonical() {
+			IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits() >> 64 << 64).into(),
+			address => address,
+		};
+		let mut paid_until = self.paid_until.lock();
+		// A full map forgets the callers that owe nothing and makes room for as many as it
+		// keeps, so it does this once per that many new callers.
+		if paid_until.len() == paid_until.capacity() {
+			paid_until.retain(|_, paid_until| *paid_until > now);
+			let kept = paid_until.len();
+			paid_until.reserve(kept.saturating_add(1));
+		}
+		let paid_until = paid_until.entry(caller).or_insert(now);
+		let unpaid = paid_until.saturating_duration_since(now).saturating_add(self.refill_interval);
+		let charged = unpaid <= self.refill_interval.saturating_mul(self.burst);
+		if charged {
+			*paid_until = now + unpaid;
+		}
+		charged
+	}
+}
+
+/// Spawner for RPC handlers. The tasks of an RPC call keep serving its
+/// [`caller`](sc_rpc_server::caller).
+#[derive(Clone)]
+pub struct CallerSpawner<Spawner>(pub Spawner);
+
+fn serving_caller(future: BoxFuture<'static, ()>) -> BoxFuture<'static, ()> {
+	match sc_rpc_server::caller() {
+		Some(caller) => sc_rpc_server::with_caller(caller, future).boxed(),
+		None => future,
+	}
+}
+
+impl<Spawner: SpawnNamed + Clone> SpawnNamed for CallerSpawner<Spawner> {
+	fn spawn_blocking(
+		&self,
+		name: &'static str,
+		group: Option<&'static str>,
+		future: BoxFuture<'static, ()>,
+	) {
+		self.0.spawn_blocking(name, group, serving_caller(future))
+	}
+
+	fn spawn(
+		&self,
+		name: &'static str,
+		group: Option<&'static str>,
+		future: BoxFuture<'static, ()>,
+	) {
+		self.0.spawn(name, group, serving_caller(future))
+	}
+}
 
 /// Stack-only [`codec::Output`] sink that captures the first 6 encoded bytes and total length
 /// without allocating a heap copy of large extrinsics.
@@ -121,15 +210,23 @@ pub fn is_bare_extrinsic<Ex: Encode>(xt: &Ex) -> bool {
 pub struct RpcTransactionPool<P> {
 	inner: Arc<P>,
 	unsigned_budget: Arc<ValidationBudget>,
+	caller_allowances: CallerAllowances,
 }
 
 impl<P> RpcTransactionPool<P> {
-	/// Wrap `inner` with a shared budget for the validations of bare extrinsics.
-	pub fn new(inner: Arc<P>, unsigned_budget: Arc<ValidationBudget>) -> Self {
-		Self { inner, unsigned_budget }
+	/// Wrap `inner` with a shared budget for the validations of bare extrinsics, of which each
+	/// RPC caller may spend its allowance.
+	pub fn new(
+		inner: Arc<P>,
+		unsigned_budget: Arc<ValidationBudget>,
+		caller_allowances: CallerAllowances,
+	) -> Self {
+		Self { inner, unsigned_budget, caller_allowances }
 	}
 
-	/// Runs `submission`. That of a bare extrinsic is dropped unless the budget admits it.
+	/// Runs `submission`. That of a bare extrinsic is dropped unless its caller's allowance
+	/// covers it and the budget admits it. A submission without a caller, which is one from
+	/// inside the node, needs no allowance.
 	///
 	/// An admitted submission runs on a task of its own, to its end even if the caller goes
 	/// away. The pool takes a transaction in before it validates it and takes a rejected one
@@ -147,8 +244,11 @@ impl<P> RpcTransactionPool<P> {
 		if !is_bare {
 			return submission.await;
 		}
-		let admitted =
-			self.unsigned_budget.admit(submission).ok_or(PoolError::ImmediatelyDropped)?;
+		let admitted = sc_rpc_server::caller()
+			.is_none_or(|caller| self.caller_allowances.charge(caller, Instant::now()))
+			.then(|| self.unsigned_budget.admit(submission))
+			.flatten()
+			.ok_or(PoolError::ImmediatelyDropped)?;
 		// The task ends without a result only if it panics or the runtime shuts down.
 		tokio::spawn(admitted)
 			.await
@@ -294,13 +394,19 @@ where
 mod tests {
 	use super::*;
 	use futures::{channel::mpsc, future::BoxFuture, stream};
-	use jsonrpsee::{rpc_params, ConnectionId, RpcModule};
+	use jsonrpsee::{
+		core::client::{ClientT, SubscriptionClientT},
+		rpc_params,
+		ws_client::{HeaderMap, WsClientBuilder},
+		ConnectionId, RpcModule,
+	};
 	use sc_client_api::{
 		BlockImportNotification, BlockchainEvents, FinalityNotification, FinalityNotifications,
 		ImportNotifications,
 	};
 	use sc_keystore::LocalKeystore;
 	use sc_rpc::author::{Author, AuthorApiServer};
+	use sc_rpc_server::{BatchRequestConfig, RpcEndpoint, RpcMethods};
 	use sc_rpc_spec_v2::transaction::{
 		api::{TransactionApiServer, TransactionBroadcastApiServer},
 		Transaction as RpcTransaction, TransactionBroadcast as RpcTransactionBroadcast,
@@ -326,6 +432,10 @@ mod tests {
 		let uxt = TestUncheckedExtrinsic::new_bare(vec![tag; 64]);
 		OpaqueExtrinsic::try_from_encoded_extrinsic(&uxt.encode())
 			.expect("valid opaque bare extrinsic")
+	}
+
+	fn caller_allowances(burst: u32) -> CallerAllowances {
+		CallerAllowances::new(burst, Duration::from_secs(60))
 	}
 
 	fn signed_opaque_xt(tag: u8) -> OpaqueExtrinsic {
@@ -611,6 +721,43 @@ mod tests {
 		}
 	}
 
+	/// The handlers of the four public RPC submission methods, submitting to `rpc_pool`.
+	fn submission_rpc_module(
+		rpc_pool: Arc<RpcTransactionPool<CountingPool>>,
+		spawner: Arc<dyn SpawnNamed>,
+	) -> RpcModule<()> {
+		let client = Arc::new(MockClient::default());
+		let keystore = Arc::new(LocalKeystore::in_memory());
+
+		let mut module = RpcModule::new(());
+		module
+			.merge(
+				RpcTransactionBroadcast::new(
+					Arc::clone(&client),
+					Arc::clone(&rpc_pool),
+					Arc::clone(&spawner),
+					16,
+				)
+				.into_rpc(),
+			)
+			.unwrap();
+		module
+			.merge(
+				RpcTransaction::new(
+					Arc::clone(&client),
+					Arc::clone(&rpc_pool),
+					Arc::clone(&spawner),
+					None,
+				)
+				.into_rpc(),
+			)
+			.unwrap();
+		module
+			.merge(Author::new(client, rpc_pool, keystore, spawner).into_rpc())
+			.unwrap();
+		module
+	}
+
 	#[derive(Clone)]
 	struct TokioSpawner;
 
@@ -675,7 +822,8 @@ mod tests {
 		let (inner, entered, _release) = CountingPool::with_gate();
 		let inner = Arc::new(inner);
 		let budget = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
-		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
+		let rpc_pool =
+			Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget, caller_allowances(1)));
 
 		// Start one bare submission, then abort it while the inner pool is still working on it.
 		let pool_bg = Arc::clone(&rpc_pool);
@@ -711,7 +859,8 @@ mod tests {
 		// A mixed batch lets signed entries through and enforces the remaining bare token in order.
 		let inner_no_gate = Arc::new(CountingPool::new());
 		let budget2 = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
-		let rpc_pool2 = RpcTransactionPool::new(Arc::clone(&inner_no_gate), budget2);
+		let rpc_pool2 =
+			RpcTransactionPool::new(Arc::clone(&inner_no_gate), budget2, caller_allowances(1));
 
 		let mixed = rpc_pool2
 			.submit_at(
@@ -740,7 +889,8 @@ mod tests {
 		// Watched bare submissions spend the same budget.
 		let inner_watch = Arc::new(CountingPool::new());
 		let budget_watch = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
-		let rpc_pool_watch = RpcTransactionPool::new(Arc::clone(&inner_watch), budget_watch);
+		let rpc_pool_watch =
+			RpcTransactionPool::new(Arc::clone(&inner_watch), budget_watch, caller_allowances(1));
 		let _open_stream = rpc_pool_watch
 			.submit_and_watch(H256::zero(), TransactionSource::External, bare_opaque_xt(5))
 			.await
@@ -762,7 +912,7 @@ mod tests {
 		let (inner, entered, release) = CountingPool::with_gate();
 		let inner = Arc::new(inner);
 		let budget = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
-		let rpc_pool = RpcTransactionPool::new(Arc::clone(&inner), budget);
+		let rpc_pool = RpcTransactionPool::new(Arc::clone(&inner), budget, caller_allowances(1));
 
 		let caller = tokio::spawn(async move {
 			rpc_pool
@@ -779,6 +929,149 @@ mod tests {
 			.expect("the submission runs to its end");
 	}
 
+	#[test]
+	fn caller_is_an_ipv4_address_or_an_ipv6_64() {
+		let allowances = caller_allowances(1);
+		let now = Instant::now();
+		let charge = |caller: &str| allowances.charge(caller.parse().unwrap(), now);
+
+		assert!(charge("10.0.0.1"));
+		assert!(!charge("::ffff:10.0.0.1"));
+		assert!(charge("10.0.0.2"));
+
+		assert!(charge("2001:db8::1"));
+		assert!(!charge("2001:db8::ffff:ffff:ffff:ffff"));
+		assert!(charge("2001:db8:0:1::1"));
+	}
+
+	#[test]
+	fn allowance_regains_one_charge_per_interval_and_forgets_callers_that_owe_nothing() {
+		let allowances = CallerAllowances::new(2, Duration::from_secs(1));
+		let start = Instant::now();
+		let caller = |number: u32| IpAddr::from(number.to_be_bytes());
+
+		assert!(allowances.charge(caller(0), start));
+		assert!(allowances.charge(caller(0), start));
+		assert!(!allowances.charge(caller(0), start));
+		assert!(!allowances.charge(caller(0), start + Duration::from_millis(999)));
+		assert!(allowances.charge(caller(0), start + Duration::from_secs(1)));
+		assert!(!allowances.charge(caller(0), start + Duration::from_secs(1)));
+
+		for number in 1..1_000 {
+			assert!(allowances.charge(caller(number), start));
+		}
+		for number in 1_000..11_000 {
+			assert!(allowances.charge(caller(number), start + Duration::from_secs(3600)));
+		}
+		assert_eq!(allowances.paid_until.lock().len(), 10_000);
+	}
+
+	/// The budget covers three validations and an allowance two. A caller that submits beyond
+	/// its allowance does not spend what the budget has left for the others.
+	#[tokio::test]
+	async fn caller_beyond_its_allowance_leaves_the_budget_to_the_others() {
+		let inner = Arc::new(CountingPool::new());
+		let rpc_pool = RpcTransactionPool::new(
+			Arc::clone(&inner),
+			Arc::new(ValidationBudget::new(3, Duration::from_secs(60))),
+			caller_allowances(2),
+		);
+		let submit = |caller: &str, tag| {
+			sc_rpc_server::with_caller(
+				caller.parse().unwrap(),
+				rpc_pool.submit_one(H256::zero(), TransactionSource::External, bare_opaque_xt(tag)),
+			)
+		};
+
+		assert!(submit("10.0.0.1", 1).await.is_ok());
+		assert!(submit("10.0.0.1", 2).await.is_ok());
+		for tag in 3..10 {
+			assert!(submit("10.0.0.1", tag).await.is_err());
+		}
+		assert!(submit("10.0.0.2", 10).await.is_ok());
+
+		assert!(submit("10.0.0.3", 11).await.is_err(), "the budget is spent");
+		assert_eq!(inner.total_submissions(), 3);
+	}
+
+	/// Serves the four public submission methods on an RPC server, each to a client of its
+	/// own. The client makes two bare submissions, of which its allowance covers one. That the
+	/// other is dropped shows that the pool knows the caller of each method, and that the next
+	/// client is served shows that it has an allowance of its own.
+	#[tokio::test]
+	async fn every_public_rpc_submission_method_charges_the_allowance_of_its_caller() {
+		let inner = Arc::new(CountingPool::new());
+		let rpc_pool = Arc::new(RpcTransactionPool::new(
+			Arc::clone(&inner),
+			Arc::new(ValidationBudget::new(100, Duration::from_secs(60))),
+			caller_allowances(1),
+		));
+		let server = sc_rpc_server::start_server(sc_rpc_server::Config {
+			endpoints: vec![RpcEndpoint {
+				listen_addr: "127.0.0.1:0".parse().unwrap(),
+				batch_config: BatchRequestConfig::Unlimited,
+				max_connections: 16,
+				max_payload_in_mb: 1,
+				max_payload_out_mb: 1,
+				max_subscriptions_per_connection: 16,
+				max_buffer_capacity_per_connection: 64,
+				rate_limit: None,
+				rate_limit_trust_proxy_headers: true,
+				rate_limit_whitelisted_ips: Vec::new(),
+				cors: None,
+				rpc_methods: RpcMethods::Unsafe,
+				is_optional: false,
+				retry_random_port: false,
+			}],
+			metrics: None,
+			rpc_api: submission_rpc_module(rpc_pool, Arc::new(CallerSpawner(TokioSpawner))),
+			id_provider: None,
+			tokio_handle: tokio::runtime::Handle::current(),
+			request_logger_limit: 1024,
+		})
+		.await
+		.unwrap();
+		let url = format!("ws://{}", server.listen_addrs()[0]);
+
+		let methods = [
+			("author_submitExtrinsic", None),
+			("author_submitAndWatchExtrinsic", Some("author_unwatchExtrinsic")),
+			("transactionWatch_v1_submitAndWatch", Some("transactionWatch_v1_unwatch")),
+			("transaction_v1_broadcast", None),
+		];
+		let mut clients = Vec::new();
+		let mut subscriptions = Vec::new();
+		for (served, (method, unsubscribe)) in (1..).zip(methods) {
+			let mut headers = HeaderMap::new();
+			headers.insert("x-real-ip", format!("10.0.0.{served}").parse().unwrap());
+			let client = WsClientBuilder::default().set_headers(headers).build(&url).await.unwrap();
+			for tag in [1, 2] {
+				let xt = rpc_params![Bytes::from(bare_opaque_xt(tag).encode())];
+				match unsubscribe {
+					Some(unsubscribe) => subscriptions.extend(
+						client
+							.subscribe::<serde_json::Value, _>(method, xt, unsubscribe)
+							.await
+							.ok(),
+					),
+					None => drop(client.request::<serde_json::Value, _>(method, xt).await),
+				}
+			}
+			clients.push(client);
+
+			tokio::time::timeout(Duration::from_secs(10), async {
+				while inner.total_submissions() < served {
+					tokio::time::sleep(Duration::from_millis(5)).await;
+				}
+			})
+			.await
+			.unwrap_or_else(|_| panic!("{method} serves the submission within the allowance"));
+			// A submission beyond the allowance would arrive as fast as the one within it.
+			tokio::time::sleep(Duration::from_millis(100)).await;
+			assert_eq!(inner.total_submissions(), served, "{method}");
+		}
+	}
+
 	/// End-to-end regression test across all four public RPC submission methods sharing one
 	/// `RpcTransactionPool`:
 	/// - `transaction_v1_broadcast`
@@ -793,41 +1086,10 @@ mod tests {
 	async fn all_public_rpc_submission_methods_share_unsigned_budget() {
 		let inner = Arc::new(CountingPool::new());
 		let budget = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
-		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
+		let rpc_pool =
+			Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget, caller_allowances(1)));
 
-		let client = Arc::new(MockClient::default());
-		let spawner: Arc<dyn SpawnNamed> = Arc::new(TokioSpawner);
-		let keystore = Arc::new(LocalKeystore::in_memory());
-
-		let mut module = RpcModule::new(());
-		module
-			.merge(
-				RpcTransactionBroadcast::new(
-					Arc::clone(&client),
-					Arc::clone(&rpc_pool),
-					Arc::clone(&spawner),
-					16,
-				)
-				.into_rpc(),
-			)
-			.unwrap();
-		module
-			.merge(
-				RpcTransaction::new(
-					Arc::clone(&client),
-					Arc::clone(&rpc_pool),
-					Arc::clone(&spawner),
-					None,
-				)
-				.into_rpc(),
-			)
-			.unwrap();
-		module
-			.merge(
-				Author::new(Arc::clone(&client), Arc::clone(&rpc_pool), keystore, spawner)
-					.into_rpc(),
-			)
-			.unwrap();
+		let mut module = submission_rpc_module(rpc_pool, Arc::new(TokioSpawner));
 		module.extensions_mut().insert(ConnectionId(1));
 
 		// 1. Spend the single bare token via `author_submitExtrinsic`.

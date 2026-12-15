@@ -836,7 +836,7 @@ where
 	};
 
 	let mut rpc_api = RpcModule::new(());
-	let task_executor = Arc::new(spawn_handle);
+	let task_executor = Arc::new(crate::rpc_pool::CallerSpawner(spawn_handle));
 
 	let (chain, state, child_state) = {
 		let chain = sc_rpc::chain::new_full(client.clone(), task_executor.clone()).into_rpc();
@@ -853,13 +853,18 @@ where
 	// Admit bare (unsigned) RPC submissions to one validation budget across all public submission
 	// entry points (`transaction_v1_broadcast`, `transactionWatch_v1_submitAndWatch`,
 	// `author_submitExtrinsic`, `author_submitAndWatchExtrinsic`), without affecting signed
-	// traffic or P2P gossip.
+	// traffic or P2P gossip. The handlers spawn through `task_executor`, which is how the pool
+	// knows the caller of a submission and charges its allowance.
 	let rpc_transaction_pool = Arc::new(crate::rpc_pool::RpcTransactionPool::new(
 		transaction_pool,
 		Arc::new(sc_transaction_pool::ValidationBudget::new(
 			crate::rpc_pool::DEFAULT_UNSIGNED_RPC_BURST,
 			crate::rpc_pool::DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL,
 		)),
+		crate::rpc_pool::CallerAllowances::new(
+			crate::rpc_pool::DEFAULT_UNSIGNED_RPC_BURST_PER_CALLER,
+			crate::rpc_pool::DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL_PER_CALLER,
+		),
 	));
 
 	let transaction_broadcast_rpc_v2 = sc_rpc_spec_v2::transaction::TransactionBroadcast::new(

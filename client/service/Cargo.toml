@@ -110,6 +110,9 @@ tokio = { features = ["parking_lot", "rt-multi-thread", "time"], workspace = tru
 tracing = { workspace = true, default-features = true }
 tracing-futures = { workspace = true }
 
+[dev-dependencies]
+jsonrpsee = { features = ["ws-client"], workspace = true }
+
 [features]
 default = ["rocksdb"]
 jemalloc-allocator = ["sc-client-db/jemalloc-allocator"]
