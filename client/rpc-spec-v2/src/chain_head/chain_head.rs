@@ -32,7 +32,12 @@ use crate::{
 		FollowEventSendError, FollowEventSender,
 	},
 	common::{events::StorageQuery, storage::QueryResult},
-	hex_string, SubscriptionTaskExecutor,
+	hex_string,
+	runtime_call_policy::{
+		is_chain_head_runtime_call_allowed, is_runtime_call_input_allowed,
+		untrusted_runtime_call_denied_message, untrusted_runtime_call_input_too_long_message,
+	},
+	SubscriptionTaskExecutor,
 };
 use codec::Encode;
 use futures::{channel::oneshot, future::FutureExt, SinkExt};
@@ -501,7 +506,32 @@ where
 		// Reject subscription if with_runtime is false.
 		if !block_guard.has_runtime() {
 			return ResponsePayload::error(ChainHeadRpcError::InvalidRuntimeCall(
-				"The runtime updates flag must be set".to_string(),
+				"The `chainHead_follow` subscription was started with `withRuntime` set to `false`"
+					.to_string(),
+			));
+		}
+
+		// Fail-closed runtime-API policy. Like `state_call` / `archive_v1_call`,
+		// this reaches `executor().call(.., Offchain)` with a caller-chosen
+		// method and no `check_if_safe`, so without this gate an untrusted
+		// (public) caller could run heavy, unmetered runtime APIs fee-free
+		// (e.g. `GenesisBuilder_build_state`, `BlockBuilder_apply_extrinsic`).
+		// Trust follows the per-connection `DenyUnsafe` extension. chainHead
+		// also allows `ZkTreeApi_get_merkle_proof`: it only runs at pinned,
+		// recent blocks, so the deep-history proof window does not apply.
+		// -32602, not -32802: the spec reserves -32802 for `withRuntime: false`.
+		if !is_chain_head_runtime_call_allowed(ext, &function) {
+			return ResponsePayload::error(ChainHeadRpcError::InvalidParam(
+				untrusted_runtime_call_denied_message(&function),
+			));
+		}
+
+		// Allowlisted calls that decode a caller-supplied extrinsic or call
+		// are held to the payment RPC's pre-decode cap rather than the larger
+		// JSON-RPC request-body limit.
+		if !is_runtime_call_input_allowed(ext, &function, call_parameters.len()) {
+			return ResponsePayload::error(ChainHeadRpcError::InvalidParam(
+				untrusted_runtime_call_input_too_long_message(&function, call_parameters.len()),
 			));
 		}
 

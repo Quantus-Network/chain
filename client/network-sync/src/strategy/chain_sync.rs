@@ -715,10 +715,17 @@ where
 					Err(BlockImportError::Other(error)) if import_failed_with::<FutureBlock>(error)
 				);
 			}
+			// While the block was queued, its target was out of reach of `remove_peer` and
+			// did not count towards the cap of its peers.
 			if let Some(fork_target) = fork_target.filter(|_| from_the_future) {
-				if self.fork_targets.insert(hash, fork_target).is_none() {
-					if let Some(metrics) = &self.metrics {
-						metrics.fork_targets.inc();
+				for peer_id in fork_target.peers {
+					if self.peers.contains_key(&peer_id) {
+						self.add_fork_target(
+							peer_id,
+							hash,
+							fork_target.number,
+							fork_target.parent_hash,
+						);
 					}
 				}
 			}
@@ -2090,6 +2097,12 @@ where
 		// to prevent multiple inflight block requests from being issued.
 		if !requests.is_empty() {
 			self.allowed_requests.take();
+			// No event puts a paused peer back when its pause ends, so it stays allowed.
+			for peer_id in self.peers.keys() {
+				if self.future_block_peers.is_paused(peer_id, now) {
+					self.allowed_requests.add(peer_id);
+				}
+			}
 		}
 
 		requests
@@ -3315,11 +3328,20 @@ pub(crate) mod security_tests {
 		assert!(sync.actions.iter().all(|action| !matches!(action, SyncingAction::DropPeer(_))));
 	}
 
-	/// A block the peer announces without making it its best block is requested through a
-	/// fork target, which is dropped once the block is queued. When the peer's best block is
-	/// already known here, nothing else leads back to the announced block.
-	#[test]
-	fn future_block_on_a_side_fork_is_requested_again_after_the_pause() {
+	fn request_for_block(
+		sync: &mut ChainSync<TestBlock, GenesisClient>,
+		peer: PeerId,
+		hash: H256,
+	) -> Option<BlockRequest<TestBlock>> {
+		sync.block_requests()
+			.into_iter()
+			.find(|(asked, request)| *asked == peer && request.from == FromBlock::Hash(hash))
+			.map(|(_, request)| request)
+	}
+
+	/// A peer announces block 1 without making it its best block, and serves it when asked.
+	/// Returns sync with the block queued for import, the peer and the hash of the block.
+	fn sync_with_queued_side_fork_block() -> (ChainSync<TestBlock, GenesisClient>, PeerId, H256) {
 		let (client, mut sync) = idle_sync();
 		let genesis = client.genesis.hash();
 		let announcing = PeerId::random();
@@ -3331,15 +3353,8 @@ pub(crate) mod security_tests {
 		let announce = BlockAnnounce { header, state: None, data: None };
 		let _ = sync.on_validated_block_announce(false, announcing, &announce);
 
-		let request_for_the_block = |sync: &mut ChainSync<TestBlock, GenesisClient>| {
-			sync.block_requests()
-				.into_iter()
-				.find(|(peer, request)| {
-					*peer == announcing && request.from == FromBlock::Hash(hash)
-				})
-				.map(|(_, request)| request)
-		};
-		let request = request_for_the_block(&mut sync).expect("the announced block is requested");
+		let request = request_for_block(&mut sync, announcing, hash)
+			.expect("the announced block is requested");
 		sync.on_block_data(
 			&announcing,
 			Some(request),
@@ -3347,14 +3362,67 @@ pub(crate) mod security_tests {
 		)
 		.unwrap();
 		assert!(sync.queue_blocks.contains_key(&hash));
+		(sync, announcing, hash)
+	}
 
+	fn report_as_future_block(sync: &mut ChainSync<TestBlock, GenesisClient>, hash: H256) {
 		let future_block = sp_consensus::Error::Other(Box::new(FutureBlock));
 		sync.on_blocks_processed(0, 1, vec![(Err(BlockImportError::Other(future_block)), hash)]);
-		assert!(request_for_the_block(&mut sync).is_none(), "the peer is paused");
+	}
+
+	/// A block the peer announces without making it its best block is requested through a
+	/// fork target, which is dropped once the block is queued. When the peer's best block is
+	/// already known here, nothing else leads back to the announced block.
+	#[test]
+	fn future_block_on_a_side_fork_is_requested_again_after_the_pause() {
+		let (mut sync, announcing, hash) = sync_with_queued_side_fork_block();
+
+		report_as_future_block(&mut sync, hash);
+		assert!(request_for_block(&mut sync, announcing, hash).is_none(), "the peer is paused");
 
 		// The pause ends. No second announcement arrives.
 		sync.future_block_peers = FutureBlockPeers::new();
-		assert!(request_for_the_block(&mut sync).is_some());
+		assert!(request_for_block(&mut sync, announcing, hash).is_some());
+	}
+
+	/// A request to another peer empties `allowed_requests`, and no event puts the paused
+	/// peer back when its pause ends.
+	#[test]
+	fn paused_peer_is_asked_after_its_pause_although_another_peer_was_asked_meanwhile() {
+		let (mut sync, paused, hash) = sync_with_queued_side_fork_block();
+		report_as_future_block(&mut sync, hash);
+		let other = PeerId::random();
+		sync.add_peer(other, H256::repeat_byte(9), 1);
+
+		let asked: Vec<_> = sync.block_requests().into_iter().map(|(peer, _)| peer).collect();
+		assert_eq!(asked, [other]);
+
+		sync.future_block_peers = FutureBlockPeers::new();
+		assert!(request_for_block(&mut sync, paused, hash).is_some());
+	}
+
+	/// `remove_peer` does not see a fork target whose block is queued.
+	#[test]
+	fn fork_target_of_a_disconnected_peer_is_not_put_back() {
+		let (mut sync, announcing, hash) = sync_with_queued_side_fork_block();
+		sync.remove_peer(&announcing);
+
+		report_as_future_block(&mut sync, hash);
+		assert!(sync.fork_targets.is_empty());
+	}
+
+	/// Queueing a block frees the place of its fork target under the cap, and the peer can
+	/// fill it again before the import result arrives.
+	#[test]
+	fn fork_target_is_not_put_back_beyond_the_cap_of_its_peer() {
+		let (mut sync, announcing, hash) = sync_with_queued_side_fork_block();
+		for _ in 0..MAX_FORK_TARGETS_PER_PEER {
+			unknown_fork_announcement(&mut sync, announcing, 1);
+		}
+
+		report_as_future_block(&mut sync, hash);
+		assert_eq!(sync.fork_targets.len(), MAX_FORK_TARGETS_PER_PEER);
+		assert!(!sync.fork_targets.contains_key(&hash));
 	}
 
 	/// A fork target is the last block of its batch, and the queue does not try the blocks
