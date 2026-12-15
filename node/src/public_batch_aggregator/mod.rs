@@ -147,7 +147,7 @@ impl Aggregator {
 
 		let pool = ProofPool::new(
 			verifier,
-			pallet_wormhole::circuit_config::NUM_LEAF_PROOFS,
+			pallet_wormhole::circuit_config::PRIVATE_BATCH_SHAPE,
 			pallet_wormhole::circuit_config::NUM_PRIVATE_BATCH_PROOFS,
 			config.pool_limits,
 		)

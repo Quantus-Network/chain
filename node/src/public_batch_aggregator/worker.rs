@@ -98,10 +98,8 @@ fn build_prover() -> Result<PublicBatchProver, String> {
 		pallet_wormhole::embedded_artifacts::PRIVATE_BATCH_COMMON,
 		pallet_wormhole::embedded_artifacts::PRIVATE_BATCH_VERIFIER,
 		pallet_wormhole::embedded_artifacts::DUMMY_PRIVATE_BATCH_PROOF,
-		(
-			pallet_wormhole::circuit_config::NUM_LEAF_PROOFS,
-			pallet_wormhole::circuit_config::NUM_PRIVATE_BATCH_PROOFS,
-		),
+		pallet_wormhole::circuit_config::NUM_PRIVATE_BATCH_PROOFS,
+		pallet_wormhole::circuit_config::PRIVATE_BATCH_SHAPE,
 	)
 	.map_err(|e| format!("{e:#}"))
 }

@@ -176,7 +176,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -187,7 +187,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -878,7 +878,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "regex",
@@ -1442,9 +1442,9 @@ dependencies = [
 
 [[package]]
 name = "clap"
-version = "4.6.1"
+version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ddb117e43bbf7dacf0a4190fef4d345b9bad68dfc649cb349e7d17d28428e51"
+checksum = "aa8876b300ab35ba921adea3dfd70157a46249b33f95c9084ae5709785478946"
 dependencies = [
  "clap_builder",
  "clap_derive",
@@ -1452,9 +1452,9 @@ dependencies = [
 
 [[package]]
 name = "clap_builder"
-version = "4.6.0"
+version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "714a53001bf66416adb0e2ef5ac857140e7dc3a0c48fb28b2f10762fc4b5069f"
+checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
 dependencies = [
  "anstream 1.0.0",
  "anstyle",
@@ -1465,14 +1465,14 @@ dependencies = [
 
 [[package]]
 name = "clap_derive"
-version = "4.6.1"
+version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2ce8604710f6733aa641a2b3731eaa1e8b3d9973d5e3565da11800813f997a9"
+checksum = "f9c751b79415d4e559e3d1fcf128e09e720eb673a06d26cf6f392d37d75b66e0"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -7353,9 +7353,9 @@ dependencies = [
 
 [[package]]
 name = "qp-plonky2"
-version = "1.5.5"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fd331d489a309f88e2d0e35a2b996932c7d92038b91ccc656a0a8e6b11b6977"
+checksum = "deab078ff1652d1197e95795445eb4a95f418bd36af90a7faa66f950321130d4"
 dependencies = [
  "ahash 0.8.12",
  "anyhow",
@@ -7381,9 +7381,9 @@ dependencies = [
 
 [[package]]
 name = "qp-plonky2-core"
-version = "1.5.5"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b81a3a9fce99f7bd45b8578f8d9b6a33507d34c2eb2c47c969b464db1ad601d3"
+checksum = "0ecd32cbc7fe55e09b40625439e555f420b64c2472591890efaaa0d47999ded2"
 dependencies = [
  "ahash 0.8.12",
  "anyhow",
@@ -7402,9 +7402,9 @@ dependencies = [
 
 [[package]]
 name = "qp-plonky2-field"
-version = "1.5.5"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1630d418ddce9feba18d3364596711d07074851757301350de313eef0a31af4f"
+checksum = "c0ce829bf2eb688c78079c3c3230da1a1d277cf5e9d19570ccd44be7aa666912"
 dependencies = [
  "anyhow",
  "itertools 0.13.0",
@@ -7419,9 +7419,9 @@ dependencies = [
 
 [[package]]
 name = "qp-plonky2-verifier"
-version = "1.5.5"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "944da5dec21ee476d561f6c38caddf45e829f3cc5fccbc76f6ece03660378dbe"
+checksum = "6d08c87f423f993065d834f8f63591949f421e2b1fd36caf3877d6db0bc7b779"
 dependencies = [
  "ahash 0.8.12",
  "anyhow",
@@ -7450,8 +7450,7 @@ checksum = "5872607e25ea4ee5fb37e64bf1462168e1a36a4e719cdc8a105533c708253918"
 [[package]]
 name = "qp-rusty-crystals-dilithium"
 version = "4.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "789877c169226a35d2ea686bbd9d506becc693f7bb0ee91acc03f74491e80c0f"
+source = "git+https://github.com/Quantus-Network/qp-rusty-crystals?branch=n13%2F4.1.1-zeroize-1.9.1#15c2c1fac41f017c9a918256f429f58a79a04de5"
 dependencies = [
  "zeroize",
 ]
@@ -7459,8 +7458,7 @@ dependencies = [
 [[package]]
 name = "qp-rusty-crystals-hdwallet"
 version = "4.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51ec6c3db4055c217a503c45d0c101cf3c10d4fc1e562f0588aa55dda4f60a4d"
+source = "git+https://github.com/Quantus-Network/qp-rusty-crystals?branch=n13%2F4.1.1-zeroize-1.9.1#15c2c1fac41f017c9a918256f429f58a79a04de5"
 dependencies = [
  "bip39",
  "getrandom 0.2.17",
@@ -7500,8 +7498,7 @@ dependencies = [
 [[package]]
 name = "qp-wormhole-aggregator"
 version = "4.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f32f9fbbd49a0655b267a151afe4e6fd38edcad13bce79e487a949073672d46"
+source = "git+https://github.com/Quantus-Network/qp-zk-circuits?branch=n13%2Fsoundness-review-fixes#f54264501e9c419dfeb4d94f24e912a136a0af01"
 dependencies = [
  "anyhow",
  "hex",
@@ -7510,8 +7507,7 @@ dependencies = [
  "qp-wormhole-inputs",
  "qp-wormhole-prover",
  "qp-zk-circuits-common",
- "rand 0.8.6",
- "rayon",
+ "rand 0.10.1",
  "serde",
  "serde_json",
 ]
@@ -7519,11 +7515,9 @@ dependencies = [
 [[package]]
 name = "qp-wormhole-circuit"
 version = "4.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "997bce0db5f628ff973b9983b167f8499ab5e0aa2b07848d97d6be5e7b0e921a"
+source = "git+https://github.com/Quantus-Network/qp-zk-circuits?branch=n13%2Fsoundness-review-fixes#f54264501e9c419dfeb4d94f24e912a136a0af01"
 dependencies = [
  "anyhow",
- "hex",
  "qp-plonky2",
  "qp-wormhole-inputs",
  "qp-zk-circuits-common",
@@ -7533,8 +7527,7 @@ dependencies = [
 [[package]]
 name = "qp-wormhole-circuit-builder"
 version = "4.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "372d30af09b9b9fcde24549d40749219ecf4098a48ef7c0cae2cc414141b4435"
+source = "git+https://github.com/Quantus-Network/qp-zk-circuits?branch=n13%2Fsoundness-review-fixes#f54264501e9c419dfeb4d94f24e912a136a0af01"
 dependencies = [
  "anyhow",
  "clap",
@@ -7542,14 +7535,13 @@ dependencies = [
  "qp-wormhole-aggregator",
  "qp-wormhole-circuit",
  "qp-zk-circuits-common",
- "rand 0.8.6",
+ "rand 0.10.1",
 ]
 
 [[package]]
 name = "qp-wormhole-inputs"
 version = "4.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "536c7358f87bb209d3113e89763a1bc7a45a2cd4fc82968869f1be3cdd59a21a"
+source = "git+https://github.com/Quantus-Network/qp-zk-circuits?branch=n13%2Fsoundness-review-fixes#f54264501e9c419dfeb4d94f24e912a136a0af01"
 dependencies = [
  "anyhow",
 ]
@@ -7557,8 +7549,7 @@ dependencies = [
 [[package]]
 name = "qp-wormhole-prover"
 version = "4.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee1fd5f90cfca2e5f01d7e36fe35d417b541443d7e6548d99b7e73b0c3ce75c4"
+source = "git+https://github.com/Quantus-Network/qp-zk-circuits?branch=n13%2Fsoundness-review-fixes#f54264501e9c419dfeb4d94f24e912a136a0af01"
 dependencies = [
  "anyhow",
  "qp-plonky2",
@@ -7569,8 +7560,7 @@ dependencies = [
 [[package]]
 name = "qp-wormhole-verifier"
 version = "4.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "019abd6bf19f3340227acf7d5129e3f5091f30edcbc5e51601e531456122309a"
+source = "git+https://github.com/Quantus-Network/qp-zk-circuits?branch=n13%2Fsoundness-review-fixes#f54264501e9c419dfeb4d94f24e912a136a0af01"
 dependencies = [
  "anyhow",
  "qp-plonky2-verifier",
@@ -7581,14 +7571,12 @@ dependencies = [
 [[package]]
 name = "qp-zk-circuits-common"
 version = "4.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10135f3f253f33423341f97c71de9eeaf39fe7f1d791e1cfab026c14fdf172bd"
+source = "git+https://github.com/Quantus-Network/qp-zk-circuits?branch=n13%2Fsoundness-review-fixes#f54264501e9c419dfeb4d94f24e912a136a0af01"
 dependencies = [
  "anyhow",
  "qp-plonky2",
  "qp-poseidon-core",
  "qp-wormhole-inputs",
- "rand 0.8.6",
  "serde",
  "serde_json",
 ]
@@ -9814,9 +9802,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
  "itoa",
  "memchr",
@@ -10180,7 +10168,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -10962,7 +10950,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -13476,9 +13464,9 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.8.2"
+version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
+checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
 dependencies = [
  "zeroize_derive",
 ]

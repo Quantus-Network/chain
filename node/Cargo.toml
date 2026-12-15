@@ -47,7 +47,7 @@ qp-dilithium-crypto = { workspace = true }
 qp-plonky2 = { workspace = true, features = ["parallel", "rand", "std"] }
 qp-rusty-crystals-hdwallet.workspace = true
 qp-wormhole.workspace = true
-qp-wormhole-aggregator = { workspace = true, features = ["multithread", "std"] }
+qp-wormhole-aggregator = { workspace = true, features = ["std"] }
 qp-wormhole-inputs = { workspace = true, features = ["std"] }
 qp-zk-circuits-common = { workspace = true, features = ["std"] }
 qpow-math.workspace = true

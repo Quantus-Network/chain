@@ -118,7 +118,7 @@ mod tests {
 		let nullifiers = parse_private_batch_inputs(&proof).expect("fixture parses").nullifiers;
 		let pool = ProofPool::new(
 			verifier,
-			circuit_config::NUM_LEAF_PROOFS,
+			circuit_config::PRIVATE_BATCH_SHAPE,
 			circuit_config::NUM_PRIVATE_BATCH_PROOFS,
 			PoolLimits::default(),
 		)
