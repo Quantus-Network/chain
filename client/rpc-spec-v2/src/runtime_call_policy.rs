@@ -32,8 +32,11 @@ use sc_rpc::DenyUnsafe;
 /// untrusted callers. `TaggedTransactionQueue_validate_transaction` stays off
 /// this list: wormhole pool admission runs the full ZK verify, and these RPC
 /// surfaces do not enter the pool, so the same proof bytes are verified again
-/// on every call with no peer to ban. Public submission is
-/// `transaction_v1_broadcast`, which does enter the pool.
+/// on every call with no peer to ban. Public submission goes through the
+/// pool-backed RPC methods (`transaction_v1_broadcast`,
+/// `transactionWatch_v1_submitAndWatch`, `author_submitExtrinsic`,
+/// `author_submitAndWatchExtrinsic`), which share the RPC unsigned-submission
+/// verification budget in `sc-service` (RPC callers bypass P2P peer reputation).
 pub const PUBLIC_RUNTIME_CALL_ALLOWLIST: &[&str] = &[
 	"Core_version",
 	"Metadata_metadata",

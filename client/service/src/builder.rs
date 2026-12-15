@@ -850,9 +850,18 @@ where
 
 	const MAX_TRANSACTION_PER_CONNECTION: usize = 16;
 
+	// Enforce a shared concurrency + rate budget on bare (unsigned) RPC submissions across all
+	// public submission entry points (`transaction_v1_broadcast`,
+	// `transactionWatch_v1_submitAndWatch`, `author_submitExtrinsic`,
+	// `author_submitAndWatchExtrinsic`), without affecting signed traffic or P2P gossip.
+	let rpc_transaction_pool = Arc::new(crate::rpc_pool::RpcTransactionPool::new(
+		transaction_pool,
+		Arc::new(crate::rpc_pool::RpcUnsignedSubmissionBudget::default()),
+	));
+
 	let transaction_broadcast_rpc_v2 = sc_rpc_spec_v2::transaction::TransactionBroadcast::new(
 		client.clone(),
-		transaction_pool.clone(),
+		rpc_transaction_pool.clone(),
 		task_executor.clone(),
 		MAX_TRANSACTION_PER_CONNECTION,
 	)
@@ -860,7 +869,7 @@ where
 
 	let transaction_v2 = sc_rpc_spec_v2::transaction::Transaction::new(
 		client.clone(),
-		transaction_pool.clone(),
+		rpc_transaction_pool.clone(),
 		task_executor.clone(),
 		metrics,
 	)
@@ -907,7 +916,7 @@ where
 
 	let author = sc_rpc::author::Author::new(
 		client.clone(),
-		transaction_pool,
+		rpc_transaction_pool,
 		keystore,
 		task_executor.clone(),
 	)
