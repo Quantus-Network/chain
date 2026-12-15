@@ -23,8 +23,6 @@ frame-benchmarking = { workspace = true, default-features = true, optional = tru
 frame-benchmarking-cli = { workspace = true, default-features = true, optional = true }
 frame-metadata-hash-extension.default-features = true
 frame-metadata-hash-extension.workspace = true
-frame-support.default-features = true
-frame-support.workspace = true
 frame-system.default-features = true
 frame-system.workspace = true
 futures = { features = ["thread-pool"], workspace = true }

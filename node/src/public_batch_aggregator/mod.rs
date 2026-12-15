@@ -35,8 +35,8 @@
 //!
 //! A claimed proof may exist nowhere else in the network, so proving never
 //! removes it from the pool ([`ProofPool::snapshot_batch`] clones). Proofs
-//! leave the pool when their nullifiers settle on-chain (`ProofVerified`
-//! events on every new best block), when the runtime stops accepting their
+//! leave the pool when a nullifier of theirs is settled (`UsedNullifiers` in
+//! the state of every new best block), when the runtime stops accepting their
 //! block (it left the canonical chain or the `BlockHashCount` window), or when
 //! they outlive [`AggregatorConfig::proof_expiry`].
 //!

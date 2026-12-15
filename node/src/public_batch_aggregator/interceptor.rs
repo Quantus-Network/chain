@@ -3,7 +3,7 @@ use std::sync::Arc;
 use codec::{Decode, Encode};
 use jsonrpsee::tokio;
 use plonky2::field::types::PrimeField64;
-use qp_wormhole_inputs::{BytesDigest, PrivateBatchPublicInputs};
+use qp_wormhole_inputs::PrivateBatchPublicInputs;
 use quantus_runtime::{opaque::Block, RuntimeCall, UncheckedExtrinsic};
 use sc_transaction_pool::{Interception, SubmissionInterceptor};
 use sc_transaction_pool_api::TransactionSource;
@@ -12,7 +12,7 @@ use sp_core::H256;
 use sp_runtime::{generic::Preamble, traits::Block as BlockT};
 use sp_transaction_pool::runtime_api::TaggedTransactionQueue;
 
-use super::{worker::nullifier_used, Aggregator, Proof, LOG_TARGET};
+use super::{worker::any_nullifier_used, Aggregator, Proof, LOG_TARGET};
 use crate::service::FullClient;
 
 /// Claims private-batch submissions for the aggregator pool (see the module
@@ -33,20 +33,6 @@ impl PrivateBatchInterceptor {
 			m.declined.inc();
 		}
 		Interception::Pass
-	}
-
-	/// Whether any of `nullifiers` is already settled in state at `at`.
-	fn any_nullifier_used(
-		&self,
-		at: <Block as BlockT>::Hash,
-		nullifiers: &[BytesDigest],
-	) -> Result<bool, String> {
-		for nullifier in nullifiers {
-			if nullifier_used(&self.client, at, nullifier)? {
-				return Ok(true);
-			}
-		}
-		Ok(false)
 	}
 }
 
@@ -104,7 +90,7 @@ impl SubmissionInterceptor<Block> for PrivateBatchInterceptor {
 			Ok(inputs) => inputs,
 			Err(e) => return self.decline(&e),
 		};
-		match self.any_nullifier_used(at, &inputs.nullifiers) {
+		match any_nullifier_used(&self.client, at, &inputs.nullifiers) {
 			Ok(false) => {},
 			Ok(true) => return self.decline("a nullifier is already settled"),
 			Err(e) => return self.decline(&e),

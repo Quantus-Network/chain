@@ -165,8 +165,8 @@ oldest proof is older than `--public-batch-max-wait` seconds. The resulting
 `verify_public_batch` is submitted locally with the configured aggregator
 address bound into the proof.
 
-Buckets are kept in sync with the chain: nullifiers settled on each new best
-block (from `ProofVerified` events) evict their proofs, proofs older than
+Buckets are kept in sync with the chain: on each new best block, proofs with a
+nullifier its state records in `UsedNullifiers` are evicted, proofs older than
 `--public-batch-proof-expiry` (default: the block-hash acceptance window) are
 dropped, and buckets anchored to a block the runtime no longer accepts (it
 left the canonical chain or the block-hash window) are discarded and never

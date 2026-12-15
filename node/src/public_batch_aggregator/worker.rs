@@ -1,7 +1,5 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
-use codec::Decode;
-use frame_support::storage::storage_prefix;
 use futures::{FutureExt, StreamExt};
 use jsonrpsee::tokio;
 use qp_wormhole_aggregator::{
@@ -9,7 +7,7 @@ use qp_wormhole_aggregator::{
 	public_batch::prover::lib::{PublicBatchInputs, PublicBatchProver},
 };
 use qp_wormhole_inputs::BytesDigest;
-use quantus_runtime::{opaque::Block, Runtime, RuntimeCall, RuntimeEvent, UncheckedExtrinsic};
+use quantus_runtime::{opaque::Block, Runtime, RuntimeCall, UncheckedExtrinsic};
 use sc_client_api::{BlockchainEvents, StorageProvider};
 use sc_service::{SpawnTaskHandle, TaskManager};
 use sc_transaction_pool_api::{TransactionPool, TransactionSource};
@@ -108,15 +106,16 @@ fn build_prover() -> Result<PublicBatchProver, String> {
 	.map_err(|e| format!("{e:#}"))
 }
 
-/// Evict what the new best block `best` made unsettleable: proofs it settled,
-/// proofs past their expiry, and buckets whose block the runtime no longer
-/// accepts.
+/// Evict what can no longer settle on top of the new best block `best`:
+/// proofs with a nullifier its state records as used, proofs past their
+/// expiry, and buckets whose block the runtime no longer accepts.
 fn on_new_best(aggregator: &Aggregator, client: &FullClient, best: H256) {
-	let settled = settled_nullifiers(client, best);
 	let mut custody = aggregator.custody.lock();
 
+	// Settlements are read from `best`'s state, not from block events: a reorg
+	// makes blocks canonical that were never best, so their events go unseen.
 	let evicted_settled =
-		custody.evict(|claim| claim.nullifiers.iter().any(|n| settled.contains(n)));
+		custody.evict(|claim| any_nullifier_used(client, best, &claim.nullifiers).unwrap_or(false));
 	let evicted_expired =
 		custody.evict(|claim| claim.claimed_at.elapsed() > aggregator.config.proof_expiry);
 	let rejected_buckets: HashSet<BatchKey> = custody
@@ -143,38 +142,6 @@ fn on_new_best(aggregator: &Aggregator, client: &FullClient, best: H256) {
 	aggregator.update_pool_gauges(custody.pool());
 }
 
-/// Nullifiers settled by `ProofVerified` events in block `hash`.
-fn settled_nullifiers(client: &FullClient, hash: H256) -> HashSet<BytesDigest> {
-	let key = StorageKey(storage_prefix(b"System", b"Events").to_vec());
-	let raw = match client.storage(hash, &key) {
-		Ok(Some(data)) => data.0,
-		Ok(None) => return HashSet::new(),
-		Err(e) => {
-			log::warn!(target: LOG_TARGET, "failed to read events of {hash:?}: {e}");
-			return HashSet::new();
-		},
-	};
-	let records = match Vec::<frame_system::EventRecord<RuntimeEvent, H256>>::decode(&mut &raw[..])
-	{
-		Ok(records) => records,
-		Err(e) => {
-			log::warn!(target: LOG_TARGET, "failed to decode events of {hash:?}: {e}");
-			return HashSet::new();
-		},
-	};
-	records
-		.into_iter()
-		.filter_map(|record| match record.event {
-			RuntimeEvent::Wormhole(pallet_wormhole::Event::ProofVerified {
-				nullifiers, ..
-			}) => Some(nullifiers),
-			_ => None,
-		})
-		.flatten()
-		.map(BytesDigest::new_unchecked)
-		.collect()
-}
-
 /// Whether the runtime, validating on top of `best`, accepts proofs anchored
 /// to the bucket's block: the block is `best` itself, or `best`'s
 /// `frame_system::BlockHash` still records it. That stops holding once the
@@ -192,17 +159,22 @@ fn anchor_accepted(client: &FullClient, best: H256, key: &BatchKey) -> bool {
 	anchor == best || recorded_at_best().unwrap_or(true)
 }
 
-/// Whether `nullifier` is settled in state at `at`.
-pub(super) fn nullifier_used(
+/// Whether any of `nullifiers` is settled in state at `at`.
+pub(super) fn any_nullifier_used(
 	client: &FullClient,
 	at: H256,
-	nullifier: &BytesDigest,
+	nullifiers: &[BytesDigest],
 ) -> Result<bool, String> {
-	let key = pallet_wormhole::UsedNullifiers::<Runtime>::hashed_key_for(**nullifier);
-	client
-		.storage(at, &StorageKey(key))
-		.map(|value| value.is_some())
-		.map_err(|e| format!("UsedNullifiers read failed: {e}"))
+	for nullifier in nullifiers {
+		let key = pallet_wormhole::UsedNullifiers::<Runtime>::hashed_key_for(**nullifier);
+		let used = client
+			.storage(at, &StorageKey(key))
+			.map_err(|e| format!("UsedNullifiers read failed: {e}"))?;
+		if used.is_some() {
+			return Ok(true);
+		}
+	}
+	Ok(false)
 }
 
 /// Whether a bucket should be proved now under `cfg`.
@@ -314,9 +286,7 @@ async fn prove_and_submit(
 	let best = client.info().best_hash;
 	let live_segments = segments
 		.iter()
-		.filter(|nullifiers| {
-			!nullifiers.iter().any(|n| nullifier_used(client, best, n).unwrap_or(false))
-		})
+		.filter(|nullifiers| !any_nullifier_used(client, best, nullifiers).unwrap_or(false))
 		.count();
 	if live_segments == 0 {
 		log::info!(target: LOG_TARGET, "every segment settled during proving; discarding batch");
