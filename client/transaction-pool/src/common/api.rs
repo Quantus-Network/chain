@@ -53,13 +53,49 @@ use super::{
 use crate::graph;
 use tracing::{trace, warn, Level};
 
+tokio::task_local! {
+	/// Set while an [`rpc_submission`] is polled.
+	static RPC_SUBMISSION: ();
+}
+
+/// Makes the pool validate what `submission` submits on its RPC validation workers.
+///
+/// Those validate nothing else, and the pool's other workers never validate an RPC submission,
+/// so the validations of RPC submissions and those of the rest of the node (authoring, block
+/// import, gossip) never queue behind each other.
+///
+/// The pool recognises the submission by the task that polls it, so a task that the submission
+/// spawns is no part of it.
+pub fn rpc_submission<Submission: Future>(
+	submission: Submission,
+) -> impl Future<Output = Submission::Output> {
+	RPC_SUBMISSION.scope((), submission)
+}
+
+/// Whether the current task is polling an [`rpc_submission`].
+pub fn is_rpc_submission() -> bool {
+	RPC_SUBMISSION.try_with(|_| ()).is_ok()
+}
+
+const VALIDATION_WORKER_NAMES: [&str; 2] = ["transaction-pool-task-0", "transaction-pool-task-1"];
+
+/// Number of workers that validate the [RPC submissions](rpc_submission). Each holds a blocking
+/// thread of the runtime that their spawner spawns on.
+pub const RPC_VALIDATION_WORKERS: usize = 2;
+
+const RPC_VALIDATION_WORKER_NAMES: [&str; RPC_VALIDATION_WORKERS] =
+	["transaction-pool-rpc-task-0", "transaction-pool-rpc-task-1"];
+
+/// The Submitted and the Maintained lane to a group of validation workers.
+type ValidationLanes = (mpsc::Sender<ValidationTask>, mpsc::Sender<ValidationTask>);
+
 /// The transaction pool logic for full client.
 pub struct FullChainApi<Client, Block> {
 	client: Arc<Client>,
 	_marker: PhantomData<Block>,
 	metrics: Option<Arc<ApiMetrics>>,
-	validation_pool_normal: mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send>>>,
-	validation_pool_maintained: mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send>>>,
+	validation_lanes: ValidationLanes,
+	rpc_validation_lanes: ValidationLanes,
 	validate_transaction_normal_stats: DurationSlidingStats,
 	validate_transaction_maintained_stats: DurationSlidingStats,
 }
@@ -137,10 +173,11 @@ fn spawn_validation_pool_task(
 	);
 }
 
-/// Spawns the two validation workers and returns the Submitted and the Maintained lane to them.
+/// Spawns a validation worker of each name and returns the lanes to them.
 fn spawn_validation_workers(
+	names: impl IntoIterator<Item = &'static str>,
 	spawner: &impl SpawnEssentialNamed,
-) -> (mpsc::Sender<ValidationTask>, mpsc::Sender<ValidationTask>) {
+) -> ValidationLanes {
 	let stats = DurationSlidingStats::new(Duration::from_secs(STAT_SLIDING_WINDOW));
 	let blocking_stats = DurationSlidingStats::new(Duration::from_secs(STAT_SLIDING_WINDOW));
 
@@ -149,7 +186,7 @@ fn spawn_validation_workers(
 
 	let receiver = Arc::new(Mutex::new(receiver));
 	let receiver_maintained = Arc::new(Mutex::new(receiver_maintained));
-	for name in ["transaction-pool-task-0", "transaction-pool-task-1"] {
+	for name in names {
 		spawn_validation_pool_task(
 			name,
 			receiver.clone(),
@@ -192,10 +229,14 @@ async fn run_on_validation_worker(
 
 impl<Client, Block> FullChainApi<Client, Block> {
 	/// Create new transaction pool logic.
+	///
+	/// The workers that validate the [RPC submissions](rpc_submission) are spawned with
+	/// `rpc_spawner`, all others with `spawner`.
 	pub fn new(
 		client: Arc<Client>,
 		prometheus: Option<&PrometheusRegistry>,
 		spawner: &impl SpawnEssentialNamed,
+		rpc_spawner: &impl SpawnEssentialNamed,
 	) -> Self {
 		let metrics = prometheus.map(ApiMetrics::register).and_then(|r| match r {
 			Err(error) => {
@@ -209,12 +250,13 @@ impl<Client, Block> FullChainApi<Client, Block> {
 			Ok(api) => Some(Arc::new(api)),
 		});
 
-		let (sender, sender_maintained) = spawn_validation_workers(spawner);
-
 		FullChainApi {
 			client,
-			validation_pool_normal: sender,
-			validation_pool_maintained: sender_maintained,
+			validation_lanes: spawn_validation_workers(VALIDATION_WORKER_NAMES, spawner),
+			rpc_validation_lanes: spawn_validation_workers(
+				RPC_VALIDATION_WORKER_NAMES,
+				rpc_spawner,
+			),
 			_marker: Default::default(),
 			metrics,
 			validate_transaction_normal_stats: DurationSlidingStats::new(Duration::from_secs(
@@ -223,6 +265,15 @@ impl<Client, Block> FullChainApi<Client, Block> {
 			validate_transaction_maintained_stats: DurationSlidingStats::new(Duration::from_secs(
 				STAT_SLIDING_WINDOW,
 			)),
+		}
+	}
+
+	/// The lanes to the workers that validate for the current task.
+	fn validation_lanes(&self) -> &ValidationLanes {
+		if is_rpc_submission() {
+			&self.rpc_validation_lanes
+		} else {
+			&self.validation_lanes
 		}
 	}
 }
@@ -258,17 +309,18 @@ where
 	) -> Result<TransactionValidity, Self::Error> {
 		let start = Instant::now();
 		let client = self.client.clone();
+		let (submitted_lane, maintained_lane) = self.validation_lanes();
 		let (stats, validation_pool, prefix) =
 			if validation_priority == ValidateTransactionPriority::Maintained {
 				(
 					self.validate_transaction_maintained_stats.clone(),
-					&self.validation_pool_maintained,
+					maintained_lane,
 					"validate_transaction_maintained_stats",
 				)
 			} else {
 				(
 					self.validate_transaction_normal_stats.clone(),
-					&self.validation_pool_normal,
+					submitted_lane,
 					"validate_transaction_stats",
 				)
 			};
@@ -505,7 +557,8 @@ mod validation_lane_tests {
 	/// validation must wait for it, and the other worker must stay free for everything else.
 	#[tokio::test]
 	async fn validation_of_a_cancelled_budgeted_submission_keeps_its_turn_until_it_finishes() {
-		let (lane, _maintained_lane) = spawn_validation_workers(&ThreadSpawner);
+		let (lane, _maintained_lane) =
+			spawn_validation_workers(VALIDATION_WORKER_NAMES, &ThreadSpawner);
 		let budget =
 			Arc::new(validation_budget::ValidationBudget::new(8, Duration::from_secs(3600)));
 
@@ -561,7 +614,8 @@ mod validation_lane_tests {
 	/// whole, and the one that does not spends it.
 	#[tokio::test]
 	async fn validation_on_a_worker_spends_of_its_budget_only_if_it_fails() {
-		let (lane, _maintained_lane) = spawn_validation_workers(&ThreadSpawner);
+		let (lane, _maintained_lane) =
+			spawn_validation_workers(VALIDATION_WORKER_NAMES, &ThreadSpawner);
 		let budget =
 			Arc::new(validation_budget::ValidationBudget::new(1, Duration::from_secs(3600)));
 		let validate = |job: fn() -> Result<TransactionValidity, Error>| {
@@ -576,5 +630,127 @@ mod validation_lane_tests {
 			.await
 			.is_some_and(|validity| validity.is_err()));
 		assert!(validate(valid).await.is_none(), "the failed validation is spent");
+	}
+
+	/// Spawns on the runtime it holds, the way `sc-service` spawns blocking tasks.
+	#[derive(Clone)]
+	struct RuntimeSpawner(tokio::runtime::Handle);
+
+	impl SpawnEssentialNamed for RuntimeSpawner {
+		fn spawn_essential_blocking(
+			&self,
+			_name: &'static str,
+			_group: Option<&'static str>,
+			future: futures::future::BoxFuture<'static, ()>,
+		) {
+			let handle = self.0.clone();
+			self.0.spawn_blocking(move || handle.block_on(future));
+		}
+
+		fn spawn_essential(
+			&self,
+			_name: &'static str,
+			_group: Option<&'static str>,
+			future: futures::future::BoxFuture<'static, ()>,
+		) {
+			self.0.spawn(future);
+		}
+	}
+
+	const SHARED_THREAD: &str = "shared-runtime";
+	const RPC_THREAD: &str = "rpc-runtime";
+
+	fn runtime(thread_name: &str) -> tokio::runtime::Runtime {
+		tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.thread_name(thread_name)
+			.enable_all()
+			.build()
+			.expect("the runtime starts")
+	}
+
+	/// The validation workers end when the api is dropped, which the runtimes wait for.
+	fn api_on(
+		shared_runtime: &tokio::runtime::Runtime,
+		rpc_runtime: &tokio::runtime::Runtime,
+	) -> FullChainApi<(), crate::common::mock_api::TestBlock> {
+		FullChainApi::new(
+			Arc::new(()),
+			None,
+			&RuntimeSpawner(shared_runtime.handle().clone()),
+			&RuntimeSpawner(rpc_runtime.handle().clone()),
+		)
+	}
+
+	/// The name of the thread that validates the jobs of `lane`.
+	async fn validating_thread(lane: &mpsc::Sender<ValidationTask>) -> Option<String> {
+		let (thread_name, validated_on) = std::sync::mpsc::channel();
+		run_on_validation_worker(lane, move || {
+			let _ = thread_name.send(std::thread::current().name().map(str::to_owned));
+			valid()
+		})
+		.await
+		.expect("the workers are running")
+		.expect("the transaction is valid");
+		validated_on.recv().expect("the validation ran")
+	}
+
+	#[test]
+	fn rpc_submissions_are_validated_on_the_rpc_runtime_and_nothing_else_is() {
+		let (shared_runtime, rpc_runtime) = (runtime(SHARED_THREAD), runtime(RPC_THREAD));
+		let api = api_on(&shared_runtime, &rpc_runtime);
+
+		for submitting_runtime in [&shared_runtime, &rpc_runtime] {
+			submitting_runtime.block_on(async {
+				let (submitted, maintained) =
+					rpc_submission(async { api.validation_lanes() }).await;
+				for lane in [submitted, maintained] {
+					assert_eq!(validating_thread(lane).await.as_deref(), Some(RPC_THREAD));
+				}
+				let (submitted, maintained) = api.validation_lanes();
+				for lane in [submitted, maintained] {
+					assert_eq!(validating_thread(lane).await.as_deref(), Some(SHARED_THREAD));
+				}
+			});
+		}
+	}
+
+	#[test]
+	fn stuck_rpc_validations_do_not_delay_other_validations() {
+		let (shared_runtime, rpc_runtime) = (runtime(SHARED_THREAD), runtime(RPC_THREAD));
+		let api = api_on(&shared_runtime, &rpc_runtime);
+		let gate = Arc::new(parking_lot::Mutex::new(()));
+
+		shared_runtime.block_on(async {
+			let (rpc_lane, _) = rpc_submission(async { api.validation_lanes() }).await;
+			let closed_gate = gate.lock();
+			// Enough validations to occupy the shared workers as well, were they to take them.
+			let mut stuck_rpc_validations = futures::future::join_all(
+				(0..RPC_VALIDATION_WORKERS + VALIDATION_WORKER_NAMES.len()).map(|_| {
+					let gate = gate.clone();
+					run_on_validation_worker(rpc_lane, move || {
+						drop(gate.lock());
+						valid()
+					})
+				}),
+			);
+			let other_validations = async {
+				let (submitted, maintained) = api.validation_lanes();
+				for lane in [submitted, maintained] {
+					validating_thread(lane).await;
+				}
+			};
+
+			tokio::select! {
+				_ = &mut stuck_rpc_validations => panic!("the gate is closed"),
+				finished = tokio::time::timeout(Duration::from_secs(30), other_validations) =>
+					finished.expect("the shared workers are free"),
+			}
+
+			drop(closed_gate);
+			for validity in stuck_rpc_validations.await {
+				validity.expect("the workers are running").expect("the transaction is valid");
+			}
+		});
 	}
 }

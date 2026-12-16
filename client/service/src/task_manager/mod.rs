@@ -83,6 +83,12 @@ pub struct SpawnTaskHandle {
 }
 
 impl SpawnTaskHandle {
+	/// Returns this handle with its tasks spawned on the given runtime.
+	pub fn on_runtime(mut self, tokio_handle: Handle) -> Self {
+		self.tokio_handle = tokio_handle;
+		self
+	}
+
 	/// Spawns the given task with the given name and a group name.
 	/// If group is not specified `DEFAULT_GROUP_NAME` will be used.
 	///
@@ -245,6 +251,12 @@ impl SpawnEssentialTaskHandle {
 		spawn_task_handle: SpawnTaskHandle,
 	) -> SpawnEssentialTaskHandle {
 		SpawnEssentialTaskHandle { essential_failed_tx, inner: spawn_task_handle }
+	}
+
+	/// Returns this handle with its tasks spawned on the given runtime.
+	pub fn on_runtime(mut self, tokio_handle: Handle) -> Self {
+		self.inner = self.inner.on_runtime(tokio_handle);
+		self
 	}
 
 	/// Spawns the given task with the given name.

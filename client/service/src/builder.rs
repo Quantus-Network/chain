@@ -606,8 +606,10 @@ where
 		.transpose()?;
 
 	let gen_rpc_module = || {
+		// Tasks that an RPC module spawns while it is built belong on the RPC runtime as well.
+		let _rpc_runtime = config.rpc.tokio_handle.enter();
 		gen_rpc_module(GenRpcModuleParams {
-			spawn_handle: task_manager.spawn_handle(),
+			spawn_handle: task_manager.spawn_handle().on_runtime(config.rpc.tokio_handle.clone()),
 			client: client.clone(),
 			transaction_pool: transaction_pool.clone(),
 			keystore: keystore.clone(),
@@ -627,7 +629,6 @@ where
 	let rpc_server_handle = start_rpc_servers(
 		&config.rpc,
 		config.prometheus_registry(),
-		&config.tokio_handle,
 		gen_rpc_module,
 		rpc_id_provider,
 	)?;
@@ -756,7 +757,8 @@ where
 
 /// Parameters for [`gen_rpc_module`].
 pub struct GenRpcModuleParams<'a, TBl: BlockT, TBackend, TCl, TRpc, TExPool> {
-	/// The handle to spawn tasks.
+	/// The handle to spawn the tasks of the RPC modules. It should spawn on the runtime that
+	/// serves RPC, see [`SpawnTaskHandle::on_runtime`].
 	pub spawn_handle: SpawnTaskHandle,
 	/// Access to the client.
 	pub client: Arc<TCl>,

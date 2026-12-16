@@ -130,9 +130,9 @@ struct Ledger {
 
 /// Limits the validation work caused by the submissions admitted to it.
 ///
-/// Their validations run one at a time, which leaves one of the two validation workers to
-/// every other transaction. Each holds one validation of a token bucket until it ends. It then
-/// gives that back if it verified its transaction and spends it otherwise, so the budget
+/// Their validations run one at a time, which leaves one of the two workers that validate
+/// them to other transactions. Each holds one validation of a token bucket until it ends. It
+/// then gives that back if it verified its transaction and spends it otherwise, so the budget
 /// limits the validations that fail and the ones that wait, not the ones that succeed.
 ///
 /// A submission may come from a caller: an IPv4 address or an IPv6 /64, which one host has to

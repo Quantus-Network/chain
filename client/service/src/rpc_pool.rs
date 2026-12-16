@@ -27,9 +27,13 @@
 //!
 //! Wrapping the RPC-facing [`TransactionPool`] in [`RpcTransactionPool`] admits bare (unsigned)
 //! extrinsics to a shared [`ValidationBudget`], which the pool enforces on each validation job it
-//! schedules for them: the jobs run one at a time, so one of the pool's two validation workers
+//! schedules for them: the jobs run one at a time, so one of the pool's two RPC validation workers
 //! stays free, and the ones that do not verify their extrinsic are rate limited. A job that
 //! verifies its extrinsic spends nothing. Signed transactions and P2P gossip are not throttled.
+//!
+//! Every submission through the wrapper is an [`rpc_submission`], bare or not. The pool validates
+//! those on workers of their own, so they never take a validation worker from authoring, block
+//! import or gossip.
 //!
 //! An RPC caller may spend only its own allowance of that budget, so that no single caller has
 //! the bare submissions of the others dropped. Callers are told apart by the address the RPC
@@ -39,7 +43,7 @@
 use async_trait::async_trait;
 use codec::{Compact, Decode, Encode, Output};
 use futures::{future::BoxFuture, FutureExt};
-use sc_transaction_pool::ValidationBudget;
+use sc_transaction_pool::{rpc_submission, ValidationBudget};
 use sc_transaction_pool_api::{
 	error::Error as PoolError, ImportNotificationStream, PoolStatus, ReadyTransactions,
 	TransactionFor, TransactionPool, TransactionSource, TransactionStatusStreamFor, TxHash,
@@ -159,8 +163,9 @@ pub fn is_bare_extrinsic<Ex: Encode>(xt: &Ex) -> bool {
 	cursor.first().is_some_and(|preamble| (preamble & 0b1100_0000) == 0)
 }
 
-/// RPC-facing [`TransactionPool`] wrapper that admits bare (unsigned) extrinsics to a shared
-/// [`ValidationBudget`] across every RPC submission entry point.
+/// RPC-facing [`TransactionPool`] wrapper that makes every submission an [`rpc_submission`] and
+/// admits bare (unsigned) extrinsics to a shared [`ValidationBudget`] across every RPC submission
+/// entry point.
 pub struct RpcTransactionPool<P> {
 	inner: Arc<P>,
 	unsigned_budget: Arc<ValidationBudget>,
@@ -172,9 +177,9 @@ impl<P> RpcTransactionPool<P> {
 		Self { inner, unsigned_budget }
 	}
 
-	/// Runs `submission`. That of a bare extrinsic is dropped unless the budget admits it for
-	/// its caller. A submission without a caller, which is one from inside the node, needs no
-	/// allowance.
+	/// Runs `submission` as an RPC submission. That of a bare extrinsic is dropped unless the
+	/// budget admits it for its caller. A submission without a caller, which is one from inside
+	/// the node, needs no allowance.
 	///
 	/// An admitted submission runs on a task of its own, to its end even if the caller goes
 	/// away. The pool takes a transaction in before it validates it and takes a rejected one
@@ -189,6 +194,7 @@ impl<P> RpcTransactionPool<P> {
 		Submitted: Send + 'static,
 		Error: From<PoolError> + Send + 'static,
 	{
+		let submission = rpc_submission(submission);
 		if !is_bare {
 			return submission.await;
 		}
@@ -223,7 +229,7 @@ where
 	) -> Result<Vec<Result<TxHash<Self>, Self::Error>>, Self::Error> {
 		// Fast path when no bare extrinsics are present: forward the batch intact.
 		if !xts.iter().any(is_bare_extrinsic) {
-			return self.inner.submit_at(at, source, xts).await;
+			return rpc_submission(self.inner.submit_at(at, source, xts)).await;
 		}
 
 		// Preserve original ordering while charging the unsigned budget only for bare entries.
@@ -243,7 +249,8 @@ where
 		}
 
 		if !signed_xts.is_empty() {
-			let signed_results = self.inner.submit_at(at, source, signed_xts).await?;
+			let signed_results =
+				rpc_submission(self.inner.submit_at(at, source, signed_xts)).await?;
 			for (idx, res) in signed_indices.into_iter().zip(signed_results) {
 				results[idx] = Some(res);
 			}
@@ -430,6 +437,8 @@ mod tests {
 		submit_one_calls: AtomicUsize,
 		submit_and_watch_calls: AtomicUsize,
 		submit_at_calls: AtomicUsize,
+		/// Number of submissions that are [RPC submissions](rpc_submission).
+		rpc_submissions: AtomicUsize,
 		/// Optional gate to pause a submission while in flight (for concurrency testing).
 		entered: Arc<Notify>,
 		release: Option<Arc<Notify>>,
@@ -444,6 +453,7 @@ mod tests {
 				submit_one_calls: AtomicUsize::new(0),
 				submit_and_watch_calls: AtomicUsize::new(0),
 				submit_at_calls: AtomicUsize::new(0),
+				rpc_submissions: AtomicUsize::new(0),
 				entered: Arc::new(Notify::new()),
 				release: None,
 				finished: Notify::new(),
@@ -458,12 +468,19 @@ mod tests {
 				submit_one_calls: AtomicUsize::new(0),
 				submit_and_watch_calls: AtomicUsize::new(0),
 				submit_at_calls: AtomicUsize::new(0),
+				rpc_submissions: AtomicUsize::new(0),
 				entered: Arc::clone(&entered),
 				release: Some(Arc::clone(&release)),
 				finished: Notify::new(),
 				verifies: false,
 			};
 			(pool, entered, release)
+		}
+
+		fn count_rpc_submissions(&self, submissions: usize) {
+			if sc_transaction_pool::is_rpc_submission() {
+				self.rpc_submissions.fetch_add(submissions, Ordering::SeqCst);
+			}
 		}
 
 		fn total_submissions(&self) -> usize {
@@ -487,6 +504,7 @@ mod tests {
 			xts: Vec<OpaqueExtrinsic>,
 		) -> Result<Vec<Result<H256, PoolError>>, PoolError> {
 			self.submit_at_calls.fetch_add(xts.len(), Ordering::SeqCst);
+			self.count_rpc_submissions(xts.len());
 			Ok(xts.iter().map(|xt| Ok(BlakeTwo256::hash_of(xt))).collect())
 		}
 
@@ -497,6 +515,7 @@ mod tests {
 			xt: OpaqueExtrinsic,
 		) -> Result<H256, PoolError> {
 			self.submit_one_calls.fetch_add(1, Ordering::SeqCst);
+			self.count_rpc_submissions(1);
 			if let Some(release) = &self.release {
 				self.entered.notify_one();
 				release.notified().await;
@@ -518,6 +537,7 @@ mod tests {
 			_xt: OpaqueExtrinsic,
 		) -> Result<Pin<Box<TransactionStatusStreamFor<Self>>>, PoolError> {
 			self.submit_and_watch_calls.fetch_add(1, Ordering::SeqCst);
+			self.count_rpc_submissions(1);
 			if let Some(release) = &self.release {
 				self.entered.notify_one();
 				release.notified().await;
@@ -852,6 +872,27 @@ mod tests {
 			.expect("watched bare submission beyond the burst must be rejected");
 		assert!(matches!(err, PoolError::ImmediatelyDropped));
 		assert_eq!(inner_watch.submit_and_watch_calls.load(Ordering::SeqCst), 1);
+	}
+
+	#[tokio::test]
+	async fn every_submission_through_the_rpc_pool_is_an_rpc_submission() {
+		let inner = Arc::new(CountingPool::new());
+		let budget = Arc::new(ValidationBudget::new(100, Duration::from_secs(60)));
+		let rpc_pool = RpcTransactionPool::new(Arc::clone(&inner), budget);
+		let (at, source) = (H256::zero(), TransactionSource::External);
+
+		for xt in [bare_opaque_xt, signed_opaque_xt] {
+			assert!(rpc_pool.submit_one(at, source, xt(1)).await.is_ok());
+			assert!(rpc_pool.submit_and_watch(at, source, xt(2)).await.is_ok());
+			assert!(rpc_pool.submit_at(at, source, vec![xt(3)]).await.is_ok());
+		}
+		let mixed = vec![bare_opaque_xt(4), signed_opaque_xt(4)];
+		assert!(rpc_pool.submit_at(at, source, mixed).await.is_ok());
+		assert_eq!(inner.total_submissions(), 8);
+		assert_eq!(inner.rpc_submissions.load(Ordering::SeqCst), 8);
+
+		assert!(inner.submit_one(at, source, signed_opaque_xt(5)).await.is_ok());
+		assert_eq!(inner.rpc_submissions.load(Ordering::SeqCst), 8);
 	}
 
 	/// The caller of a bare submission goes away while the pool works on it, as an HTTP client

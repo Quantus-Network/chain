@@ -171,12 +171,13 @@ pub trait SubstrateCli: Sized {
 		&self,
 		command: &T,
 		tokio_handle: tokio::runtime::Handle,
+		rpc_tokio_handle: tokio::runtime::Handle,
 	) -> error::Result<Configuration> {
-		command.create_configuration(self, tokio_handle)
+		command.create_configuration(self, tokio_handle, rpc_tokio_handle)
 	}
 
-	/// Create a runner for the command provided in argument. This will create a Configuration and
-	/// a tokio runtime
+	/// Create a runner for the command provided in argument. This will create a Configuration, a
+	/// tokio runtime and the tokio runtime that serves RPC
 	fn create_runner<T: CliConfiguration<DVC>, DVC: DefaultConfigurationValues>(
 		&self,
 		command: &T,
@@ -221,13 +222,18 @@ pub trait SubstrateCli: Sized {
 		// Also capture them as early as possible.
 		let signals = tokio_runtime.block_on(async { Signals::capture() })?;
 
-		let config = command.create_configuration(self, tokio_runtime.handle().clone())?;
+		let rpc_runtime = build_rpc_runtime()?;
+		let config = command.create_configuration(
+			self,
+			tokio_runtime.handle().clone(),
+			rpc_runtime.handle().clone(),
+		)?;
 
 		command.init(&Self::support_url(), &Self::impl_version(), |logger_builder| {
 			logger_hook(logger_builder, &config)
 		})?;
 
-		Runner::new(config, tokio_runtime, signals)
+		Runner::new(config, tokio_runtime, rpc_runtime, signals)
 	}
 	/// Augments a `clap::Command` with standard metadata like name, version, author, description,
 	/// etc.

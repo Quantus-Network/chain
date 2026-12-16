@@ -196,6 +196,7 @@ pub struct Builder<'a, Block, Client> {
 	prometheus: Option<&'a PrometheusRegistry>,
 	client: Arc<Client>,
 	spawner: Box<dyn SpawnEssentialNamed>,
+	rpc_spawner: Box<dyn SpawnEssentialNamed>,
 	interceptor: Option<Arc<dyn SubmissionInterceptor<Block>>>,
 	_phantom: PhantomData<(Client, Block)>,
 }
@@ -217,8 +218,12 @@ where
 	Client::Api: sp_transaction_pool::runtime_api::TaggedTransactionQueue<Block>,
 {
 	/// Creates new instance of `Builder`
+	///
+	/// `rpc_spawner` spawns the workers that validate the
+	/// [RPC submissions](crate::rpc_submission), `spawner` all other tasks of the pool.
 	pub fn new(
 		spawner: impl SpawnEssentialNamed + 'static,
+		rpc_spawner: impl SpawnEssentialNamed + 'static,
 		client: Arc<Client>,
 		is_validator: IsValidator,
 	) -> Builder<'a, Block, Client> {
@@ -226,6 +231,7 @@ where
 			options: Default::default(),
 			_phantom: Default::default(),
 			spawner: Box::new(spawner),
+			rpc_spawner: Box::new(rpc_spawner),
 			client,
 			is_validator,
 			prometheus: None,
@@ -271,6 +277,7 @@ where
 					self.is_validator,
 					self.prometheus,
 					self.spawner,
+					self.rpc_spawner,
 					self.client,
 				)),
 				TransactionPoolType::ForkAware => Box::new(ForkAwareFullPool::new_full(
@@ -278,6 +285,7 @@ where
 					self.is_validator,
 					self.prometheus,
 					self.spawner,
+					self.rpc_spawner,
 					self.client,
 				)),
 			};

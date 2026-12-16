@@ -21,27 +21,69 @@ use chrono::prelude::*;
 use futures::{future::FutureExt, Future};
 use log::info;
 use sc_service::{Configuration, Error as ServiceError, TaskManager};
+use sc_transaction_pool::RPC_VALIDATION_WORKERS;
 use sc_utils::metrics::{TOKIO_THREADS_ALIVE, TOKIO_THREADS_TOTAL};
 use std::{marker::PhantomData, time::Duration};
 
-/// Build a tokio runtime with all features.
-pub fn build_runtime() -> std::result::Result<tokio::runtime::Runtime, std::io::Error> {
-	tokio::runtime::Builder::new_multi_thread()
-		.on_thread_start(|| {
+fn runtime_builder(on_thread_start: impl Fn() + Send + Sync + 'static) -> tokio::runtime::Builder {
+	let mut builder = tokio::runtime::Builder::new_multi_thread();
+	builder
+		.on_thread_start(move || {
 			TOKIO_THREADS_ALIVE.inc();
 			TOKIO_THREADS_TOTAL.inc();
+			on_thread_start();
 		})
 		.on_thread_stop(|| {
 			TOKIO_THREADS_ALIVE.dec();
 		})
-		.enable_all()
+		.enable_all();
+	builder
+}
+
+/// Build a tokio runtime with all features.
+pub fn build_runtime() -> std::result::Result<tokio::runtime::Runtime, std::io::Error> {
+	runtime_builder(|| ()).build()
+}
+
+/// Build the tokio runtime that serves JSON-RPC and validates the transactions submitted over
+/// it.
+///
+/// Its threads run at the lowest priority, so they get the CPU time that the threads of
+/// [`build_runtime`] leave unused. Their number is fixed, because every runnable thread still
+/// gets a small share of a contended core: one async worker and one blocking thread per core,
+/// plus the blocking threads that the RPC validation workers hold.
+pub fn build_rpc_runtime() -> std::result::Result<tokio::runtime::Runtime, std::io::Error> {
+	let cores = std::thread::available_parallelism()?.get();
+	runtime_builder(lower_thread_priority)
+		.worker_threads(cores)
+		.max_blocking_threads(cores + RPC_VALIDATION_WORKERS)
+		.thread_name("rpc-runtime")
 		.build()
+}
+
+/// Gives the calling thread the lowest priority: nice 19 on Linux and the background QoS class on
+/// macOS. Does nothing on other systems.
+fn lower_thread_priority() {
+	// SAFETY: Both calls only read their arguments. On Linux the nice value is a property of
+	// the thread, and `who == 0` selects the calling one.
+	#[cfg(target_os = "linux")]
+	let lowered = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) } == 0;
+	#[cfg(target_os = "macos")]
+	let lowered = unsafe {
+		libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0)
+	} == 0;
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	if !lowered {
+		log::warn!("Failed to lower the priority of an RPC thread");
+	}
 }
 
 /// A Substrate CLI runtime that can be used to run a node or a command
 pub struct Runner<C: SubstrateCli> {
 	config: Configuration,
 	tokio_runtime: tokio::runtime::Runtime,
+	/// The runtime that `config.rpc.tokio_handle` refers to.
+	rpc_runtime: tokio::runtime::Runtime,
 	signals: Signals,
 	phantom: PhantomData<C>,
 }
@@ -51,9 +93,10 @@ impl<C: SubstrateCli> Runner<C> {
 	pub fn new(
 		config: Configuration,
 		tokio_runtime: tokio::runtime::Runtime,
+		rpc_runtime: tokio::runtime::Runtime,
 		signals: Signals,
 	) -> Result<Runner<C>> {
-		Ok(Runner { config, tokio_runtime, signals, phantom: PhantomData })
+		Ok(Runner { config, tokio_runtime, rpc_runtime, signals, phantom: PhantomData })
 	}
 
 	/// Log information about the node itself.
@@ -103,6 +146,7 @@ impl<C: SubstrateCli> Runner<C> {
 		let shutdown_timeout = Duration::from_secs(2);
 		#[cfg(not(test))]
 		let shutdown_timeout = Duration::from_secs(60);
+		self.rpc_runtime.shutdown_timeout(shutdown_timeout);
 		self.tokio_runtime.shutdown_timeout(shutdown_timeout);
 
 		let running_tasks = task_registry.running_tasks();
@@ -243,6 +287,7 @@ mod tests {
 
 	fn create_runner() -> Runner<Cli> {
 		let runtime = build_runtime().unwrap();
+		let rpc_runtime = build_rpc_runtime().unwrap();
 
 		let root = PathBuf::from("db");
 		let runner = Runner::new(
@@ -273,6 +318,7 @@ mod tests {
 				executor: ExecutorConfiguration::default(),
 				wasm_runtime_overrides: None,
 				rpc: RpcConfiguration {
+					tokio_handle: rpc_runtime.handle().clone(),
 					addr: None,
 					max_connections: Default::default(),
 					cors: None,
@@ -301,6 +347,7 @@ mod tests {
 				data_path: root,
 			},
 			runtime,
+			rpc_runtime,
 			Signals::dummy(),
 		)
 		.unwrap();
@@ -366,6 +413,22 @@ mod tests {
 			assert!(output.status.success());
 			Some(output)
 		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn only_the_rpc_runtime_threads_run_at_the_lowest_priority() {
+		fn nice() -> libc::c_int {
+			unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
+		}
+		let nice_on = |runtime: tokio::runtime::Runtime| {
+			let worker = runtime.block_on(runtime.spawn(async { nice() })).unwrap();
+			let blocking_thread = runtime.block_on(runtime.spawn_blocking(nice)).unwrap();
+			(worker, blocking_thread)
+		};
+
+		assert_eq!(nice_on(build_rpc_runtime().unwrap()), (19, 19));
+		assert_eq!(nice_on(build_runtime().unwrap()), (nice(), nice()));
 	}
 
 	/// This test ensures that `run_node_until_exit` aborts waiting for "stuck" tasks after the

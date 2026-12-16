@@ -481,6 +481,7 @@ pub trait CliConfiguration<DCV: DefaultConfigurationValues = ()>: Sized {
 		&self,
 		cli: &C,
 		tokio_handle: tokio::runtime::Handle,
+		rpc_tokio_handle: tokio::runtime::Handle,
 	) -> Result<Configuration> {
 		let is_dev = self.is_dev()?;
 		let chain_id = self.chain_id(is_dev)?;
@@ -535,6 +536,7 @@ pub trait CliConfiguration<DCV: DefaultConfigurationValues = ()>: Sized {
 			},
 			wasm_runtime_overrides: self.wasm_runtime_overrides(),
 			rpc: RpcConfiguration {
+				tokio_handle: rpc_tokio_handle,
 				addr: rpc_addrs,
 				methods: self.rpc_methods()?,
 				max_connections: self.rpc_max_connections()?,
