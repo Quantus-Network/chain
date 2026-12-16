@@ -68,8 +68,8 @@ where
 pub enum EnactmentAction<Block: BlockT> {
 	/// Both phases of maintenance shall be skipped
 	Skip,
-	/// Both phases of maintenance shall be skipped, except that the transactions of the
-	/// retracted blocks shall be resubmitted
+	/// Both phases of maintenance shall be performed, but the enacted blocks shall not be
+	/// pruned
 	HandleRetraction(TreeRoute<Block>),
 	/// Both phases of maintenance shall be performed
 	HandleEnactment(TreeRoute<Block>),
@@ -145,7 +145,7 @@ where
 		// (the height delta is zero while the route through the common ancestor may be
 		// arbitrarily long), so also bound the length of the actual route before the
 		// pools do per-block prune work on it. A best block switch skipped here still
-		// has the transactions of its retracted blocks resubmitted.
+		// has its retraction handled.
 		let route_len = tree_route.enacted().len() + tree_route.retracted().len();
 		if route_len > SKIP_MAINTENANCE_THRESHOLD as usize {
 			debug!(target: LOG_TARGET, route_len, "skip maintain: tree_route too long");

@@ -20,7 +20,7 @@
 
 use super::mock_api::{signed_xt, xt, Extrinsic, MockChainApi, TestBlock, INVALID_CALL_THRESHOLD};
 use crate::{api::rpc_submission, ValidationBudget};
-use futures::{Stream, StreamExt};
+use futures::{Future, Stream, StreamExt};
 use sc_transaction_pool_api::{
 	ChainEvent, InPoolTransaction, MaintainedTransactionPool, TransactionSource, TransactionStatus,
 	TransactionStatusStreamFor,
@@ -163,7 +163,7 @@ pub(crate) async fn retracted_transactions_keep_execution_order<P: TestPool>(
 }
 
 /// A reorg whose route is too long to be enacted still reports the retracted blocks to watchers
-/// and resubmits their transactions in execution order.
+/// and resubmits their transactions in execution order, ready at the new tip.
 pub(crate) async fn skipped_reorg_resubmits_retracted_transactions<P: TestPool>(
 	pool: &P,
 	api: &MockChainApi,
@@ -182,8 +182,44 @@ pub(crate) async fn skipped_reorg_resubmits_retracted_transactions<P: TestPool>(
 	] {
 		assert_eq!(next_event(&mut watcher).await, Some(status));
 	}
-	let ready: Vec<_> = pool.ready().map(|tx| *tx.hash()).collect();
+	let ready: Vec<_> = tokio::time::timeout(Duration::from_secs(10), pool.ready_at(new_tip))
+		.await
+		.expect("the new tip must be processed")
+		.map(|tx| *tx.hash())
+		.collect();
 	assert_eq!(ready, txs.iter().map(|tx| pool.hash_of(tx)).collect::<Vec<_>>());
+}
+
+/// A transaction waiting for background revalidation when a skipped reorg retracts its block is
+/// revalidated at the new tip, where it is valid, and not at the old one, where it is stale.
+/// `revalidation` is the pool's background task, started only after the reorg so that the
+/// transaction is still waiting.
+pub(crate) async fn skipped_reorg_moves_pending_revalidation_to_new_best<P: TestPool>(
+	pool: &P,
+	api: &MockChainApi,
+	revalidation: impl Future<Output = ()> + Send + 'static,
+) {
+	let (txs, old_tip, new_tip) = api.reorg(10, 11);
+	let old_tip_parent = H256::from_low_u64_be(9);
+	let waiting = pool
+		.submit_one(GENESIS, TransactionSource::External, txs[9].clone())
+		.await
+		.expect("submit_one succeeds");
+
+	for block in [old_tip_parent, old_tip, new_tip] {
+		pool.maintain(new_best_block(block)).await;
+	}
+	let validations = api.validation_count();
+	tokio::spawn(revalidation);
+	tokio::time::timeout(Duration::from_secs(10), async {
+		while api.validation_count() == validations {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("the waiting transaction must be revalidated");
+
+	assert!(pool.ready_transaction(&waiting).is_some());
 }
 
 /// Transactions included in a block report their position in the block body with both `InBlock`
