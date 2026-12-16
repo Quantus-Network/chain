@@ -25,9 +25,10 @@ use pallet_reversible_transfers::{
 };
 use qp_scheduler::{BlockNumberOrTimestamp, DispatchTime};
 use quantus_runtime::{
-	transaction_extensions::HIGH_SECURITY_AGENDA_FULL, Balances, Executive, Multisig,
-	ReversibleTransfers, Runtime, RuntimeCall, RuntimeOrigin, System, UncheckedExtrinsic,
-	TARGET_BLOCK_TIME_MS, UNIT,
+	configs::{MinDelayPeriodBlocks, MinDelayPeriodMoment},
+	transaction_extensions::HIGH_SECURITY_AGENDA_FULL,
+	Balances, Executive, Multisig, ReversibleTransfers, Runtime, RuntimeCall, RuntimeOrigin,
+	System, UncheckedExtrinsic, TARGET_BLOCK_TIME_MS, UNIT,
 };
 use sp_core::{Pair, H256};
 use sp_runtime::{
@@ -384,7 +385,7 @@ fn cancelling_someone_elses_transfer_frees_nothing() {
 }
 
 /// A timestamp-based high-security delay, a whole number of scheduler buckets.
-const HS_DELAY_MS: u64 = 10 * TARGET_BLOCK_TIME_MS;
+const HS_DELAY_MS: u64 = MinDelayPeriodMoment::get();
 
 fn bucket() -> u64 {
 	<Runtime as pallet_scheduler::Config>::TimestampBucketSize::get()
@@ -560,7 +561,7 @@ fn transfer_is_included_while_an_agenda_it_may_slide_to_has_room() {
 	}
 }
 
-/// A threshold-1 multisig of `executor`, enrolled as high-security with a five-block
+/// A threshold-1 multisig of `executor`, enrolled as high-security with the minimum
 /// delay, holding the approved proposal 0 to `schedule_transfer`.
 fn multisig_with_approved_transfer(executor: &AccountId32) -> AccountId32 {
 	let signers = vec![executor.clone(), crate::common::TestCommons::account_id(1)];
@@ -574,7 +575,7 @@ fn multisig_with_approved_transfer(executor: &AccountId32) -> AccountId32 {
 	Balances::make_free_balance_be(&multisig, 10 * UNIT);
 	assert_ok!(ReversibleTransfers::set_high_security(
 		RuntimeOrigin::signed(multisig.clone()),
-		BlockNumberOrTimestamp::BlockNumber(5),
+		BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get()),
 		crate::common::TestCommons::account_id(2),
 	));
 	assert_ok!(Multisig::propose(

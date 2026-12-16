@@ -926,13 +926,15 @@ where
 	)
 	.into_rpc();
 
-	let author = sc_rpc::author::Author::new(
+	let mut author = sc_rpc::author::Author::new(
 		client.clone(),
-		rpc_transaction_pool,
+		rpc_transaction_pool.clone(),
 		keystore,
 		task_executor.clone(),
 	)
 	.into_rpc();
+	crate::rpc_pool::bound_pending_extrinsics(&mut author, rpc_transaction_pool)
+		.map_err(|e| Error::Application(e.into()))?;
 
 	let system = sc_rpc::system::System::new(system_info, system_rpc_tx).into_rpc();
 

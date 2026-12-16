@@ -39,17 +39,29 @@
 //! the bare submissions of the others dropped. Callers are told apart by the address the RPC
 //! server sees, which behind a reverse proxy is the proxy's unless the server trusts its
 //! headers. Enough addresses together still spend the whole budget.
+//!
+//! [`bound_pending_extrinsics`] keeps `author_pendingExtrinsics` from encoding more of the pool
+//! than its response can hold.
 
 use async_trait::async_trait;
 use codec::{Compact, Decode, Encode, Output};
 use futures::{future::BoxFuture, FutureExt};
+use jsonrpsee::{
+	core::RegisterMethodError,
+	types::{
+		error::{OVERSIZED_RESPONSE_CODE, OVERSIZED_RESPONSE_MSG},
+		ErrorObject,
+	},
+	RpcModule,
+};
+use sc_rpc_server::MaxResponseSize;
 use sc_transaction_pool::{rpc_submission, ValidationBudget};
 use sc_transaction_pool_api::{
-	error::Error as PoolError, ImportNotificationStream, PoolStatus, ReadyTransactions,
-	TransactionFor, TransactionPool, TransactionSource, TransactionStatusStreamFor, TxHash,
-	TxInvalidityReportMap,
+	error::Error as PoolError, ImportNotificationStream, InPoolTransaction, PoolStatus,
+	ReadyTransactions, TransactionFor, TransactionPool, TransactionSource,
+	TransactionStatusStreamFor, TxHash, TxInvalidityReportMap,
 };
-use sp_core::traits::SpawnNamed;
+use sp_core::{traits::SpawnNamed, Bytes};
 use sp_runtime::traits::Block as BlockT;
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
@@ -342,13 +354,66 @@ where
 	}
 }
 
+/// The encoded ready transactions of `pool`, or `None` if a response of `max_response_size` bytes
+/// cannot hold them. A response holds two hex digits for each encoded byte.
+fn pending_extrinsics<P: TransactionPool>(
+	pool: &P,
+	max_response_size: usize,
+) -> Option<Vec<Bytes>> {
+	let mut remaining = max_response_size / 2;
+	// `ready` copies the index of the whole pool, so a pool that is too large is refused on its
+	// tracked size. The pool may grow before `ready` reads it, so the transactions are counted
+	// as well.
+	if pool.status().ready_bytes > remaining {
+		return None;
+	}
+	pool.ready()
+		.map(|transaction| {
+			let encoded = transaction.data().encode();
+			remaining = remaining.checked_sub(encoded.len())?;
+			Some(Bytes(encoded))
+		})
+		.collect()
+}
+
+/// Replaces the `author_pendingExtrinsics` handler of `author`, which encodes every ready
+/// transaction of `pool` before the server finds the response too big. The replacement answers
+/// with the server's error once the transactions no longer fit in a response of its endpoint. A
+/// request without [`MaxResponseSize`] is one from inside the node, whose response has no limit.
+pub fn bound_pending_extrinsics<Context, P>(
+	author: &mut RpcModule<Context>,
+	pool: Arc<P>,
+) -> Result<(), RegisterMethodError>
+where
+	Context: Send + Sync + 'static,
+	P: TransactionPool + 'static,
+{
+	const METHOD: &str = "author_pendingExtrinsics";
+	author.remove_method(METHOD);
+	author.register_method(METHOD, move |_, _, extensions| {
+		let max_response_size =
+			extensions.get::<MaxResponseSize>().map_or(usize::MAX, |max| max.0 as usize);
+		pending_extrinsics(&*pool, max_response_size).ok_or_else(|| {
+			ErrorObject::owned(
+				OVERSIZED_RESPONSE_CODE,
+				OVERSIZED_RESPONSE_MSG,
+				Some(format!("Exceeded max limit of {max_response_size}")),
+			)
+		})
+	})?;
+	Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
 	use super::*;
 	use futures::{channel::mpsc, future::BoxFuture, stream};
 	use jsonrpsee::{
-		core::client::{ClientT, SubscriptionClientT},
+		core::{
+			client::{ClientT, SubscriptionClientT},
+			ClientError,
+		},
 		rpc_params,
 		ws_client::{HeaderMap, WsClientBuilder},
 		ConnectionId, RpcModule,
@@ -365,7 +430,7 @@ mod tests {
 		Transaction as RpcTransaction, TransactionBroadcast as RpcTransactionBroadcast,
 		TransactionEvent,
 	};
-	use sc_transaction_pool_api::{InPoolTransaction, TransactionStatus};
+	use sc_transaction_pool_api::TransactionStatus;
 	use sp_api::ProvideRuntimeApi;
 	use sp_blockchain::{HeaderBackend, Info as BlockchainInfo};
 	use sp_core::{traits::SpawnNamed, Bytes, H256};
@@ -444,6 +509,11 @@ mod tests {
 		finished: Notify,
 		/// Whether `submit_one` validates the extrinsic and verifies it.
 		verifies: bool,
+		ready: Vec<OpaqueExtrinsic>,
+		/// The size of the ready transactions that `status` reports.
+		ready_bytes: usize,
+		/// Number of ready transactions that the iterators of `ready` have yielded.
+		ready_yielded: Arc<AtomicUsize>,
 	}
 
 	impl CountingPool {
@@ -457,6 +527,9 @@ mod tests {
 				release: None,
 				finished: Notify::new(),
 				verifies: false,
+				ready: Vec::new(),
+				ready_bytes: 0,
+				ready_yielded: Arc::default(),
 			}
 		}
 
@@ -464,14 +537,9 @@ mod tests {
 			let entered = Arc::new(Notify::new());
 			let release = Arc::new(Notify::new());
 			let pool = Self {
-				submit_one_calls: AtomicUsize::new(0),
-				submit_and_watch_calls: AtomicUsize::new(0),
-				submit_at_calls: AtomicUsize::new(0),
-				rpc_submissions: AtomicUsize::new(0),
 				entered: Arc::clone(&entered),
 				release: Some(Arc::clone(&release)),
-				finished: Notify::new(),
-				verifies: false,
+				..Self::new()
 			};
 			(pool, entered, release)
 		}
@@ -552,17 +620,25 @@ mod tests {
 		}
 
 		fn ready(&self) -> Box<dyn ReadyTransactions<Item = Arc<Self::InPoolTransaction>> + Send> {
-			struct Empty;
-			impl Iterator for Empty {
+			struct Ready {
+				transactions: std::vec::IntoIter<OpaqueExtrinsic>,
+				yielded: Arc<AtomicUsize>,
+			}
+			impl Iterator for Ready {
 				type Item = Arc<DummyInPoolTx>;
 				fn next(&mut self) -> Option<Self::Item> {
-					None
+					let data = Arc::new(self.transactions.next()?);
+					self.yielded.fetch_add(1, Ordering::SeqCst);
+					Some(Arc::new(DummyInPoolTx { hash: BlakeTwo256::hash_of(&data), data }))
 				}
 			}
-			impl ReadyTransactions for Empty {
+			impl ReadyTransactions for Ready {
 				fn report_invalid(&mut self, _tx: &Self::Item) {}
 			}
-			Box::new(Empty)
+			Box::new(Ready {
+				transactions: self.ready.clone().into_iter(),
+				yielded: Arc::clone(&self.ready_yielded),
+			})
 		}
 
 		async fn report_invalid(
@@ -578,7 +654,12 @@ mod tests {
 		}
 
 		fn status(&self) -> PoolStatus {
-			PoolStatus { ready: 0, ready_bytes: 0, future: 0, future_bytes: 0 }
+			PoolStatus {
+				ready: self.ready.len(),
+				ready_bytes: self.ready_bytes,
+				future: 0,
+				future_bytes: 0,
+			}
 		}
 
 		fn import_notification_stream(&self) -> ImportNotificationStream<H256> {
@@ -693,7 +774,8 @@ mod tests {
 		}
 	}
 
-	/// The handlers of the four public RPC submission methods, submitting to `rpc_pool`.
+	/// The handlers of the four public RPC submission methods, submitting to `rpc_pool`, and of
+	/// `author_pendingExtrinsics`, reading from it.
 	fn submission_rpc_module(
 		rpc_pool: Arc<RpcTransactionPool<CountingPool>>,
 		spawner: Arc<dyn SpawnNamed>,
@@ -724,10 +806,39 @@ mod tests {
 				.into_rpc(),
 			)
 			.unwrap();
+		let mut author = Author::new(client, Arc::clone(&rpc_pool), keystore, spawner).into_rpc();
+		bound_pending_extrinsics(&mut author, rpc_pool).unwrap();
+		module.merge(author).unwrap();
 		module
-			.merge(Author::new(client, rpc_pool, keystore, spawner).into_rpc())
-			.unwrap();
-		module
+	}
+
+	/// Serves `rpc_api` on an endpoint whose responses are limited to 1 MiB.
+	async fn serve(rpc_api: RpcModule<()>) -> sc_rpc_server::Server {
+		sc_rpc_server::start_server(sc_rpc_server::Config {
+			endpoints: vec![RpcEndpoint {
+				listen_addr: "127.0.0.1:0".parse().unwrap(),
+				batch_config: BatchRequestConfig::Unlimited,
+				max_connections: 16,
+				max_payload_in_mb: 1,
+				max_payload_out_mb: 1,
+				max_subscriptions_per_connection: 16,
+				max_buffer_capacity_per_connection: 64,
+				rate_limit: None,
+				rate_limit_trust_proxy_headers: true,
+				rate_limit_whitelisted_ips: Vec::new(),
+				cors: None,
+				rpc_methods: RpcMethods::Unsafe,
+				is_optional: false,
+				retry_random_port: false,
+			}],
+			metrics: None,
+			rpc_api,
+			id_provider: None,
+			tokio_handle: tokio::runtime::Handle::current(),
+			request_logger_limit: 1024,
+		})
+		.await
+		.unwrap()
 	}
 
 	#[derive(Clone)]
@@ -973,31 +1084,8 @@ mod tests {
 		let budget = ValidationBudget::new(100, Duration::from_secs(60))
 			.with_caller_allowance(1, Duration::from_secs(60));
 		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), Arc::new(budget)));
-		let server = sc_rpc_server::start_server(sc_rpc_server::Config {
-			endpoints: vec![RpcEndpoint {
-				listen_addr: "127.0.0.1:0".parse().unwrap(),
-				batch_config: BatchRequestConfig::Unlimited,
-				max_connections: 16,
-				max_payload_in_mb: 1,
-				max_payload_out_mb: 1,
-				max_subscriptions_per_connection: 16,
-				max_buffer_capacity_per_connection: 64,
-				rate_limit: None,
-				rate_limit_trust_proxy_headers: true,
-				rate_limit_whitelisted_ips: Vec::new(),
-				cors: None,
-				rpc_methods: RpcMethods::Unsafe,
-				is_optional: false,
-				retry_random_port: false,
-			}],
-			metrics: None,
-			rpc_api: submission_rpc_module(rpc_pool, Arc::new(CallerSpawner(TokioSpawner))),
-			id_provider: None,
-			tokio_handle: tokio::runtime::Handle::current(),
-			request_logger_limit: 1024,
-		})
-		.await
-		.unwrap();
+		let server =
+			serve(submission_rpc_module(rpc_pool, Arc::new(CallerSpawner(TokioSpawner)))).await;
 		let url = format!("ws://{}", server.listen_addrs()[0]);
 
 		let methods = [
@@ -1155,5 +1243,69 @@ mod tests {
 			5,
 			"all four signed submissions must reach the inner pool while bare budget is exhausted"
 		);
+	}
+
+	/// A response holds the ready transactions whose hex digits fill it. With one byte less, the
+	/// pool is refused on its tracked size, before it yields a transaction.
+	#[test]
+	fn pending_extrinsics_fit_in_a_response_or_are_not_read() {
+		let ready: Vec<_> = (0..3).map(signed_opaque_xt).collect();
+		let encoded: Vec<_> = ready.iter().map(|xt| Bytes(xt.encode())).collect();
+		let ready_bytes = encoded.iter().map(|xt| xt.len()).sum::<usize>();
+		let pool = CountingPool { ready, ready_bytes, ..CountingPool::new() };
+
+		assert_eq!(pending_extrinsics(&pool, 2 * ready_bytes), Some(encoded));
+		assert_eq!(pool.ready_yielded.swap(0, Ordering::SeqCst), 3);
+
+		assert_eq!(pending_extrinsics(&pool, 2 * ready_bytes - 1), None);
+		assert_eq!(pool.ready_yielded.load(Ordering::SeqCst), 0);
+	}
+
+	/// The pool has grown since its tracked size was read, which was nothing. A response holds
+	/// three of its transactions, and reading stops at the fourth.
+	#[test]
+	fn pending_extrinsics_of_a_pool_that_grew_are_read_up_to_the_response_size() {
+		let ready: Vec<_> = (0..10).map(signed_opaque_xt).collect();
+		let transaction_bytes = ready[0].encoded_size();
+		let pool = CountingPool { ready, ..CountingPool::new() };
+
+		assert_eq!(pending_extrinsics(&pool, 2 * 3 * transaction_bytes), None);
+		assert_eq!(pool.ready_yielded.load(Ordering::SeqCst), 4);
+	}
+
+	/// The ready transaction takes more than 1 MiB in hex. The node itself is answered with
+	/// it. An endpoint whose responses are limited to 1 MiB answers as the server does for a
+	/// response that is too big. That it never reads the transaction shows that the handler
+	/// knows the limit of its endpoint.
+	#[tokio::test]
+	async fn pending_extrinsics_beyond_the_response_limit_of_an_endpoint_are_not_read() {
+		let ready = TestUncheckedExtrinsic::new_bare(vec![0; 600_000]);
+		let ready = OpaqueExtrinsic::try_from_encoded_extrinsic(&ready.encode()).unwrap();
+		let inner = Arc::new(CountingPool {
+			ready_bytes: ready.encoded_size(),
+			ready: vec![ready.clone()],
+			..CountingPool::new()
+		});
+		let budget = Arc::new(ValidationBudget::new(1, Duration::from_secs(60)));
+		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
+		let module = submission_rpc_module(rpc_pool, Arc::new(TokioSpawner));
+
+		let in_node: Vec<Bytes> =
+			module.call("author_pendingExtrinsics", rpc_params![]).await.unwrap();
+		assert_eq!(in_node, [Bytes(ready.encode())]);
+		assert_eq!(inner.ready_yielded.swap(0, Ordering::SeqCst), 1);
+
+		let server = serve(module).await;
+		let url = format!("ws://{}", server.listen_addrs()[0]);
+		let client = WsClientBuilder::default().build(&url).await.unwrap();
+		let error = client
+			.request::<Vec<Bytes>, _>("author_pendingExtrinsics", rpc_params![])
+			.await
+			.unwrap_err();
+		assert!(
+			matches!(&error, ClientError::Call(error) if error.code() == OVERSIZED_RESPONSE_CODE),
+			"{error:?}"
+		);
+		assert_eq!(inner.ready_yielded.load(Ordering::SeqCst), 0);
 	}
 }

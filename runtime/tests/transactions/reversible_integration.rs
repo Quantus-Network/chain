@@ -1,7 +1,10 @@
 use crate::common::TestCommons;
 use frame_support::{assert_err, assert_ok, traits::Currency};
 use qp_scheduler::BlockNumberOrTimestamp;
-use quantus_runtime::{Balances, ReversibleTransfers, RuntimeOrigin, System, EXISTENTIAL_DEPOSIT};
+use quantus_runtime::{
+	configs::MinDelayPeriodBlocks, Balances, ReversibleTransfers, RuntimeOrigin, System,
+	EXISTENTIAL_DEPOSIT, TARGET_BLOCK_TIME_MS,
+};
 use sp_runtime::MultiAddress;
 
 fn acc(n: u8) -> sp_core::crypto::AccountId32 {
@@ -33,8 +36,8 @@ fn high_security_end_to_end_flow() {
         let a4_start = Balances::free_balance(acc(4));
 
         // 1) Enable high-security for account 1
-        // Use a small delay in blocks for reversible transfers; recovery delay must be >= 7 DAYS
-        let hs_delay = BlockNumberOrTimestamp::BlockNumber(5);
+        // Use the minimum delay in blocks for reversible transfers; recovery delay must be >= 7 DAYS
+        let hs_delay = BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get());
         assert_ok!(ReversibleTransfers::set_high_security(
             RuntimeOrigin::signed(high_security_account()),
             hs_delay,
@@ -88,7 +91,7 @@ fn high_security_end_to_end_flow() {
         assert_eq!(a4_after_cancel, a4_start, "recipient should not receive funds after cancel");
 
         // 4) HS account tries to schedule a one-time transfer with a custom delay -> should fail
-        let different_delay = BlockNumberOrTimestamp::BlockNumber(10);
+        let different_delay = BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get() + 1);
         assert_err!(
             ReversibleTransfers::schedule_transfer_with_delay(
                 RuntimeOrigin::signed(high_security_account()),
@@ -136,12 +139,53 @@ fn high_security_end_to_end_flow() {
     });
 }
 
+/// A runtime upgrade leaves its block no room for a `cancel`, so every delay must leave the
+/// guardian many more blocks than that one.
+#[test]
+fn delays_under_one_hundred_blocks_are_rejected() {
+	TestCommons::new_test_ext().execute_with(|| {
+		for too_short in [
+			BlockNumberOrTimestamp::BlockNumber(99),
+			BlockNumberOrTimestamp::Timestamp(100 * TARGET_BLOCK_TIME_MS - 1),
+		] {
+			assert_err!(
+				ReversibleTransfers::set_high_security(
+					RuntimeOrigin::signed(high_security_account()),
+					too_short,
+					guardian(),
+				),
+				pallet_reversible_transfers::Error::<quantus_runtime::Runtime>::DelayTooShort
+			);
+			assert_err!(
+				ReversibleTransfers::schedule_transfer_with_delay(
+					RuntimeOrigin::signed(acc(3)),
+					MultiAddress::Id(acc(4)),
+					EXISTENTIAL_DEPOSIT,
+					too_short,
+				),
+				pallet_reversible_transfers::Error::<quantus_runtime::Runtime>::DelayTooShort
+			);
+		}
+
+		assert_ok!(ReversibleTransfers::set_high_security(
+			RuntimeOrigin::signed(high_security_account()),
+			BlockNumberOrTimestamp::BlockNumber(100),
+			guardian(),
+		));
+		assert_ok!(ReversibleTransfers::set_high_security(
+			RuntimeOrigin::signed(acc(3)),
+			BlockNumberOrTimestamp::Timestamp(100 * TARGET_BLOCK_TIME_MS),
+			guardian(),
+		));
+	});
+}
+
 #[test]
 fn test_recover_funds_only_works_for_guardian() {
 	// Test that only the guardian can call recover_funds
 	let mut ext = TestCommons::new_test_ext();
 	ext.execute_with(|| {
-		let delay = BlockNumberOrTimestamp::BlockNumber(5);
+		let delay = BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get());
 		assert_ok!(ReversibleTransfers::set_high_security(
 			RuntimeOrigin::signed(high_security_account()),
 			delay,
@@ -209,7 +253,7 @@ fn chained_guardian_high_security_account_flow() {
 		let account_3 = acc(3); // Guardian of 2
 		let recipient = acc(4);
 
-		let delay = BlockNumberOrTimestamp::BlockNumber(5);
+		let delay = BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get());
 
 		// Step 1: Set up account 1 as high-security with account 2 as guardian
 		assert_ok!(ReversibleTransfers::set_high_security(
@@ -497,7 +541,7 @@ fn multisig_guardian_protects_high_security_account() {
 		// Enroll with the multisig address as guardian.
 		assert_ok!(ReversibleTransfers::set_high_security(
 			RuntimeOrigin::signed(acc(1)),
-			BlockNumberOrTimestamp::BlockNumber(5),
+			BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get()),
 			guardian_multisig.clone(),
 		));
 		assert_eq!(
@@ -649,7 +693,7 @@ fn high_security_multisig_guardian_is_immune_to_quota_lockout() {
 		// The multisig itself enrolls as high-security...
 		assert_ok!(ReversibleTransfers::set_high_security(
 			RuntimeOrigin::signed(guardian_multisig.clone()),
-			BlockNumberOrTimestamp::BlockNumber(5),
+			BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get()),
 			acc(3),
 		));
 		// ...and its own quota ring is filled to the brim: a single-key
@@ -663,7 +707,7 @@ fn high_security_multisig_guardian_is_immune_to_quota_lockout() {
 		// schedules a transfer.
 		assert_ok!(ReversibleTransfers::set_high_security(
 			RuntimeOrigin::signed(acc(1)),
-			BlockNumberOrTimestamp::BlockNumber(5),
+			BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get()),
 			guardian_multisig.clone(),
 		));
 		assert_ok!(ReversibleTransfers::schedule_transfer(

@@ -13,6 +13,7 @@ use pallet_reversible_transfers::Call as ReversibleCall;
 use qp_dilithium_crypto::Dilithium65Pair;
 use qp_scheduler::BlockNumberOrTimestamp;
 use quantus_runtime::{
+	configs::{MinDelayPeriodBlocks, MinDelayPeriodMoment},
 	AccountId, AllPalletsWithSystem, Balance, Balances, Executive, Header, Multisig, QPoW,
 	ReversibleTransfers, Runtime, RuntimeCall, Scheduler, System, UncheckedExtrinsic, ZkTree, UNIT,
 };
@@ -129,18 +130,18 @@ fn build_busy_state() -> Scenario {
 	alice.submit(transfer(&bob.account, 10 * UNIT));
 	alice.submit(transfer(&multisig, 50 * UNIT));
 	carol.submit(RuntimeCall::ReversibleTransfers(ReversibleCall::set_high_security {
-		delay: BlockNumberOrTimestamp::BlockNumber(5),
+		delay: BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get()),
 		guardian: dave.account.clone(),
 	}));
 	alice.submit(RuntimeCall::ReversibleTransfers(ReversibleCall::schedule_transfer_with_delay {
 		dest: MultiAddress::Id(bob.account.clone()),
 		amount: 20 * UNIT,
-		delay: BlockNumberOrTimestamp::BlockNumber(4),
+		delay: BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get()),
 	}));
 	alice.submit(RuntimeCall::ReversibleTransfers(ReversibleCall::schedule_transfer_with_delay {
 		dest: MultiAddress::Id(bob.account.clone()),
 		amount: 30 * UNIT,
-		delay: BlockNumberOrTimestamp::Timestamp(5 * BLOCK_TIME),
+		delay: BlockNumberOrTimestamp::Timestamp(MinDelayPeriodMoment::get()),
 	}));
 	end_block();
 
@@ -211,7 +212,7 @@ fn try_state_holds_across_a_full_block_scenario() {
 		end_block();
 
 		// Let the scheduler dispatch both of alice's delayed transfers.
-		for _ in 0..6 {
+		for _ in 0..MinDelayPeriodBlocks::get() {
 			begin_block();
 			end_block();
 		}

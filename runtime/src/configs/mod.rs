@@ -560,7 +560,10 @@ impl pallet_utility::Config for Runtime {
 parameter_types! {
 	pub const ReversibleTransfersPalletIdValue: PalletId = PalletId(*b"rtpallet");
 	pub const DefaultDelay: BlockNumberOrTimestamp<BlockNumber, Moment> = BlockNumberOrTimestamp::BlockNumber(DAYS);
-	pub const MinDelayPeriodBlocks: BlockNumber = 2;
+	/// Wide enough that the block a guardian loses to a runtime upgrade, which leaves no room
+	/// for a `cancel`, is a small part of the delay.
+	pub const MinDelayPeriodBlocks: BlockNumber = 100;
+	pub const MinDelayPeriodMoment: Moment = MinDelayPeriodBlocks::get() as Moment * TARGET_BLOCK_TIME_MS;
 	pub const MaxPendingPerAccount: u32 = 16;
 	/// Maximum leaf calls in a high-security `batch_all`. Deliberately its own
 	/// constant rather than reusing `MaxPendingPerAccount`: a future bump of
@@ -609,7 +612,7 @@ impl pallet_reversible_transfers::Config for Runtime {
 	type BlockNumberProvider = System;
 	type DefaultDelay = DefaultDelay;
 	type MinDelayPeriodBlocks = MinDelayPeriodBlocks;
-	type MinDelayPeriodMoment = TargetBlockTime;
+	type MinDelayPeriodMoment = MinDelayPeriodMoment;
 	type PalletId = ReversibleTransfersPalletIdValue;
 	type Preimages = Preimage;
 	type WeightInfo = pallet_reversible_transfers::weights::SubstrateWeight<Runtime>;
