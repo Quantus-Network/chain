@@ -689,6 +689,12 @@ fn set_code_drains_remaining_block_weight() {
 		assert_ok!(System::set_code(RawOrigin::Root.into(), vec![1, 2, 3, 4]));
 
 		assert_eq!(System::block_weight().total(), max_block);
+
+		assert!(!System::parent_block_drained());
+		System::set_block_number(System::block_number() + 1);
+		assert!(System::parent_block_drained());
+		System::set_block_number(System::block_number() + 1);
+		assert!(!System::parent_block_drained());
 	});
 }
 

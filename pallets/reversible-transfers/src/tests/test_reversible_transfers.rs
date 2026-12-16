@@ -1973,3 +1973,44 @@ fn scheduled_transfers_cannot_crowd_out_high_priority_tasks() {
 		));
 	});
 }
+
+/// A runtime upgrade drains its block, so a transfer due in the following block could not have
+/// been cancelled there. Its execution waits one block, in which the guardian can still cancel.
+#[test]
+fn execution_waits_one_block_after_runtime_upgrade() {
+	new_test_ext().execute_with(|| {
+		System::set_block_number(1);
+		let (user, guardian, recipient) = (charlie(), bob(), dave());
+		let amount = 10_000;
+		let recipient_balance = Balances::free_balance(&recipient);
+
+		assert_ok!(ReversibleTransfers::set_high_security(
+			RuntimeOrigin::signed(user.clone()),
+			BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get()),
+			guardian.clone(),
+		));
+		let schedule = || {
+			let tx_id =
+				calculate_tx_id::<Test>(user.clone(), &transfer_call(recipient.clone(), amount));
+			assert_ok!(ReversibleTransfers::schedule_transfer(
+				RuntimeOrigin::signed(user.clone()),
+				recipient.clone(),
+				amount,
+			));
+			tx_id
+		};
+		let cancelled = schedule();
+		let executed = schedule();
+
+		run_to_block(2);
+		assert_ok!(System::set_code_without_checks(RuntimeOrigin::root(), vec![]));
+
+		run_to_block(3);
+		assert_eq!(Balances::free_balance(&recipient), recipient_balance);
+		assert_ok!(ReversibleTransfers::cancel(RuntimeOrigin::signed(guardian), cancelled));
+
+		run_to_block(4);
+		assert!(PendingTransfers::<Test>::get(executed).is_none());
+		assert_eq!(Balances::free_balance(&recipient), recipient_balance + amount);
+	});
+}

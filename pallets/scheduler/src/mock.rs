@@ -264,6 +264,7 @@ impl Config for Test {
 	type Moment = Moment;
 	type TimeProvider = MockTimestamp;
 	type TimestampBucketSize = MaxTimestampBucketSize;
+	type Postponed = frame_support::traits::Nothing;
 }
 
 pub type LoggerCall = logger::Call<Test>;

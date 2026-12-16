@@ -390,6 +390,7 @@ impl pallet_scheduler::Config for Runtime {
 	type TimeProvider = Timestamp;
 	type Moment = u64;
 	type TimestampBucketSize = TimestampBucketSize;
+	type Postponed = pallet_reversible_transfers::ExecutionAfterRuntimeUpgrade<Runtime>;
 }
 
 // ============================================================================

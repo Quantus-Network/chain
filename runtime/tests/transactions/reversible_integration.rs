@@ -136,6 +136,36 @@ fn high_security_end_to_end_flow() {
     });
 }
 
+/// A runtime upgrade leaves its block no room for the guardian's cancel, so the runtime holds a
+/// transfer due in the following block back for one more.
+#[test]
+fn transfer_execution_waits_one_block_after_runtime_upgrade() {
+	TestCommons::new_test_ext().execute_with(|| {
+		System::set_block_number(1);
+		let recipient_start = Balances::free_balance(acc(4));
+		let amount = 10 * EXISTENTIAL_DEPOSIT;
+		assert_ok!(ReversibleTransfers::set_high_security(
+			RuntimeOrigin::signed(high_security_account()),
+			BlockNumberOrTimestamp::BlockNumber(2),
+			guardian(),
+		));
+		assert_ok!(ReversibleTransfers::schedule_transfer(
+			RuntimeOrigin::signed(high_security_account()),
+			MultiAddress::Id(acc(4)),
+			amount,
+		));
+
+		TestCommons::run_to_block(2);
+		assert_ok!(System::set_code_without_checks(RuntimeOrigin::root(), vec![]));
+
+		TestCommons::run_to_block(3);
+		assert_eq!(Balances::free_balance(acc(4)), recipient_start);
+
+		TestCommons::run_to_block(4);
+		assert_eq!(Balances::free_balance(acc(4)), recipient_start + amount);
+	});
+}
+
 #[test]
 fn test_recover_funds_only_works_for_guardian() {
 	// Test that only the guardian can call recover_funds

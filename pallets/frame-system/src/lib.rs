@@ -1128,6 +1128,10 @@ pub mod pallet {
 	#[pallet::unbounded]
 	pub type LastRuntimeUpgrade<T: Config> = StorageValue<_, LastRuntimeUpgradeInfo>;
 
+	/// The last block whose remaining weight a runtime upgrade drained.
+	#[pallet::storage]
+	pub type LastDrainedBlock<T: Config> = StorageValue<_, BlockNumberFor<T>>;
+
 	/// True if we have upgraded so that `type RefCount` is `u32`. False (default) if not.
 	#[pallet::storage]
 	pub(super) type UpgradedToU32RefCount<T: Config> = StorageValue<_, bool, ValueQuery>;
@@ -1980,6 +1984,14 @@ impl<T: Config> Pallet<T> {
 		let remaining = max_block.saturating_sub(Self::block_weight().total());
 		// `Operational` so the consumption also exceeds any operational `reserved` allowance.
 		Self::register_extra_weight_unchecked(remaining, DispatchClass::Operational);
+		LastDrainedBlock::<T>::put(Self::block_number());
+	}
+
+	/// Whether a runtime upgrade drained the parent block, leaving it no room for any transaction
+	/// after the upgrade.
+	pub fn parent_block_drained() -> bool {
+		LastDrainedBlock::<T>::get()
+			.is_some_and(|drained| drained.saturating_add(One::one()) == Self::block_number())
 	}
 
 	/// Start the execution of a particular block.

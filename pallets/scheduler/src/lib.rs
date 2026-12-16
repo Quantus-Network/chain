@@ -78,7 +78,7 @@ use frame_support::{
 	ensure,
 	traits::{
 		schedule::{self, DispatchTime as DispatchBlock},
-		Bounded, BoundedInline, CallerTrait, DefensiveOption, EnsureOrigin, Get, IsType,
+		Bounded, BoundedInline, CallerTrait, Contains, DefensiveOption, EnsureOrigin, Get, IsType,
 		OriginTrait, PrivilegeCmp, QueryPreimage, StorageVersion, StorePreimage, Time,
 	},
 	weights::{Weight, WeightMeter},
@@ -276,6 +276,10 @@ pub mod pallet {
 		/// Timestamp based dispatches are rounded to the nearest bucket of this precision.
 		#[pallet::constant]
 		type TimestampBucketSize: Get<Self::Moment>;
+
+		/// Calls that may not be dispatched in the current block. Their task stays in its agenda,
+		/// still cancellable by name, and is serviced again in the next block.
+		type Postponed: Contains<<Self as Config>::RuntimeCall>;
 	}
 
 	/// Tracks incomplete block-based agendas that need to be processed in a later block.
@@ -1173,6 +1177,8 @@ enum ServiceTaskError {
 	Unavailable,
 	/// Could not be executed due to weight limitations.
 	Overweight,
+	/// Held back for this block by [`Config::Postponed`].
+	Postponed,
 }
 use ServiceTaskError::*;
 
@@ -1354,8 +1360,8 @@ impl<T: Config> Pallet<T> {
 					*executed += 1;
 					slot
 				},
-				// Too heavy for this block but may fit next block.
-				Err((Overweight, slot)) => {
+				// Too heavy for this block but may fit next block, or held back until then.
+				Err((Overweight | Postponed, slot)) => {
 					postponed += 1;
 					slot
 				},
@@ -1431,6 +1437,10 @@ impl<T: Config> Pallet<T> {
 			lookup_len.map(|x| x as usize),
 			task.maybe_id.is_some(),
 		));
+
+		if T::Postponed::contains(&call) {
+			return Err((Postponed, Some(task)));
+		}
 
 		match Self::execute_dispatch(weight, task.origin.clone(), call) {
 			Err(()) if is_first => {
