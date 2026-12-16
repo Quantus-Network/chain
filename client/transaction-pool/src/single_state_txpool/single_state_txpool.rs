@@ -981,6 +981,12 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn finality_far_behind_best_block_reaches_watchers() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::finality_far_behind_best_block_reaches_watchers(&pool, &api).await;
+	}
+
+	#[tokio::test]
 	async fn only_rpc_submissions_are_validated_as_such() {
 		let (pool, api) = test_pool(Default::default());
 		pool_scenarios::only_rpc_submissions_are_validated_as_such(&pool, &api).await;
