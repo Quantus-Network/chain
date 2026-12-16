@@ -50,6 +50,11 @@ pub use utils::{RpcEndpoint, RpcMethods};
 
 const MEGABYTE: u32 = 1024 * 1024;
 
+/// The largest response, in bytes, of the endpoint that serves a request. The server sets it as
+/// an extension of the request.
+#[derive(Debug, Clone, Copy)]
+pub struct MaxResponseSize(pub u32);
+
 /// Type to encapsulate the server handle and listening address.
 pub struct Server {
 	/// Handle to the rpc server
@@ -166,6 +171,7 @@ where
 			cors,
 			rate_limit,
 		} = listener.rpc_settings();
+		let max_response_size = MaxResponseSize(max_payload_out_mb.saturating_mul(MEGABYTE));
 
 		let http_middleware = tower::ServiceBuilder::new()
 			.option_layer(host_filter)
@@ -176,7 +182,7 @@ where
 
 		let mut builder = jsonrpsee::server::Server::builder()
 			.max_request_body_size(max_payload_in_mb.saturating_mul(MEGABYTE))
-			.max_response_body_size(max_payload_out_mb.saturating_mul(MEGABYTE))
+			.max_response_body_size(max_response_size.0)
 			.max_connections(max_connections)
 			.max_subscriptions_per_connection(max_subscriptions_per_connection)
 			.enable_ws_ping(
@@ -222,6 +228,7 @@ where
 				let svc =
 					tower::service_fn(move |mut req: http::Request<hyper::body::Incoming>| {
 						req.extensions_mut().insert(deny_unsafe);
+						req.extensions_mut().insert(max_response_size);
 
 						let PerConnection { methods, metrics, tokio_handle, stop_handle } =
 							cfg2.clone();
