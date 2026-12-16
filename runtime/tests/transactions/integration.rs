@@ -1,6 +1,7 @@
 use codec::{Decode, Encode};
 use qp_dilithium_crypto::{
-	Dilithium65Pair, Dilithium87SignatureWithPublic, DilithiumSignatureScheme, PUB_KEY_BYTES,
+	Dilithium65Pair, Dilithium87SignatureWithPublic, DilithiumSignatureScheme, SlhDsa256sPair,
+	SlhDsa256sSignatureWithPublic, PUB_KEY_BYTES,
 };
 use sp_core::{ByteArray, Pair};
 use sp_runtime::{
@@ -434,5 +435,99 @@ mod tests {
 
 		let is_valid = signature.verify(&msg_decoded[..], &decoded_account_id);
 		assert!(!is_valid, "ML-DSA-65 signature verification unexpectedly succeeded");
+	}
+
+	#[test]
+	fn test_slh_dsa_256s_extrinsic() {
+		setup();
+
+		let pair = SlhDsa256sPair::from_seed_slice(&[0u8; 32]).expect("Failed to create pair");
+		let public = pair.public();
+		let account_id: AccountId32 = hash_bytes(public.as_ref()).into();
+		let id = Address::Id(account_id);
+		let signed_extra: SignedExtra = ();
+
+		let payload: RuntimeCall = 42;
+		let msg = payload.encode();
+		let sig_with_public = pair.sign(&msg);
+
+		let extrinsic = UncheckedExtrinsic::new_signed(
+			payload,
+			id,
+			DilithiumSignatureScheme::SlhDsa256s(sig_with_public),
+			signed_extra,
+		);
+
+		let encoded = extrinsic.encode();
+
+		let decoded: UncheckedExtrinsic<
+			MultiAddress<AccountId32, ()>,
+			RuntimeCall,
+			DilithiumSignatureScheme,
+			(),
+		> = UncheckedExtrinsic::decode(&mut &encoded[..]).expect("Decoding failed");
+
+		assert_eq!(decoded.function, payload, "Decoded function does not match original payload");
+
+		let Preamble::Signed(address, signature, _) = decoded.preamble else {
+			unreachable!("Test assumes Preamble::Signed")
+		};
+		let Address::Id(decoded_account_id) = address else {
+			unreachable!("Test assumes Address::Id")
+		};
+		let msg_decoded = decoded.function.encode();
+
+		let is_valid = signature.verify(&msg_decoded[..], &decoded_account_id);
+		assert!(
+			is_valid,
+			"SLH-DSA-SHA2-256s signature verification failed for AccountId: {:?}",
+			decoded_account_id
+		);
+	}
+
+	#[test]
+	fn test_slh_dsa_256s_extrinsic_fail_signature() {
+		setup();
+
+		let pair = SlhDsa256sPair::from_seed_slice(&[0u8; 32]).expect("Failed to create pair");
+		let public = pair.public();
+		let account_id: AccountId32 = hash_bytes(public.as_ref()).into();
+		let id = Address::Id(account_id);
+		let signed_extra: SignedExtra = ();
+
+		let payload: RuntimeCall = 99;
+		let msg = payload.encode();
+
+		let pair2 = SlhDsa256sPair::from_seed_slice(&[1u8; 32]).expect("Failed to create pair");
+		let wrong_sig = pair2.sign(&msg);
+		let sig_with_public =
+			SlhDsa256sSignatureWithPublic::from_parts(wrong_sig.signature_bytes(), public.as_ref())
+				.expect("valid signature and public key lengths");
+
+		let extrinsic = UncheckedExtrinsic::new_signed(
+			payload,
+			id,
+			DilithiumSignatureScheme::SlhDsa256s(sig_with_public),
+			signed_extra,
+		);
+
+		let encoded = extrinsic.encode();
+		let decoded: UncheckedExtrinsic<
+			MultiAddress<AccountId32, ()>,
+			RuntimeCall,
+			DilithiumSignatureScheme,
+			(),
+		> = UncheckedExtrinsic::decode(&mut &encoded[..]).expect("Decoding failed");
+
+		let Preamble::Signed(address, signature, _) = decoded.preamble else {
+			unreachable!("Test assumes Preamble::Signed")
+		};
+		let Address::Id(decoded_account_id) = address else {
+			unreachable!("Test assumes Address::Id")
+		};
+		let msg_decoded = decoded.function.encode();
+
+		let is_valid = signature.verify(&msg_decoded[..], &decoded_account_id);
+		assert!(!is_valid, "SLH-DSA-SHA2-256s signature verification unexpectedly succeeded");
 	}
 }

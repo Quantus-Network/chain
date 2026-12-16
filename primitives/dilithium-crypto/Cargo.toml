@@ -24,6 +24,7 @@ log = { workspace = true }
 qp-poseidon-core = { workspace = true }
 qp-rusty-crystals-dilithium = { workspace = true, default-features = false }
 qp-rusty-crystals-hdwallet = { workspace = true, optional = true }
+qp-rusty-crystals-sphincs = { workspace = true, default-features = false }
 scale-info = { workspace = true, default-features = false }
 sp-core = { workspace = true, default-features = false }
 sp-runtime = { workspace = true, default-features = false }
