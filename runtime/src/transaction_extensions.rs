@@ -932,6 +932,7 @@ impl<T: pallet_wormhole::Config + Send + Sync + alloc::fmt::Debug> TransactionEx
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::configs::MinDelayPeriodBlocks;
 	use frame_support::{assert_ok, pallet_prelude::TransactionValidityError};
 	use pallet_transaction_payment::WeightInfo;
 	use sp_runtime::{traits::TxBaseImplication, AccountId32};
@@ -1000,7 +1001,7 @@ mod tests {
 		// high security account is charlie
 		// guardian is alice
 		pallet_reversible_transfers::GenesisConfig::<Runtime> {
-			initial_high_security_accounts: vec![(charlie(), alice(), 10)],
+			initial_high_security_accounts: vec![(charlie(), alice(), MinDelayPeriodBlocks::get())],
 		}
 		.assimilate_storage(&mut t)
 		.unwrap();
@@ -2255,7 +2256,7 @@ mod tests {
 			));
 			assert_ok!(ReversibleTransfers::set_high_security(
 				RuntimeOrigin::signed(dave()),
-				qp_scheduler::BlockNumberOrTimestamp::BlockNumber(10),
+				qp_scheduler::BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get()),
 				multisig_address.clone(),
 			));
 
@@ -3304,7 +3305,7 @@ mod tests {
 				RuntimeOrigin::signed(sender.clone()),
 				MultiAddress::Id(dest),
 				amount,
-				qp_scheduler::BlockNumberOrTimestamp::BlockNumber(2),
+				qp_scheduler::BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get()),
 			));
 			let tx_id =
 				pallet_reversible_transfers::PendingTransfersBySender::<Runtime>::get(&sender)[0];
@@ -3423,8 +3424,7 @@ mod tests {
 				"scheduling holds funds and must not record a leaf"
 			);
 
-			// Charlie's genesis delay is 10 blocks; schedule at block 1 executes at 11.
-			run_scheduler_to(11);
+			run_scheduler_to(1 + MinDelayPeriodBlocks::get());
 
 			assert_eq!(
 				ZkTree::leaf_count(),
@@ -3459,10 +3459,10 @@ mod tests {
 				RuntimeOrigin::signed(sender.clone()),
 				MultiAddress::Id(sender.clone()),
 				amount,
-				qp_scheduler::BlockNumberOrTimestamp::BlockNumber(2),
+				qp_scheduler::BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get()),
 			));
 
-			run_scheduler_to(3);
+			run_scheduler_to(1 + MinDelayPeriodBlocks::get());
 
 			assert_eq!(
 				ZkTree::leaf_count(),

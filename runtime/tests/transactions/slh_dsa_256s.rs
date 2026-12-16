@@ -7,7 +7,9 @@ use frame_support::{assert_ok, dispatch::GetDispatchInfo, traits::Currency};
 use qp_dilithium_crypto::SlhDsa256sPair;
 use qp_scheduler::BlockNumberOrTimestamp;
 use quantus_runtime::{
-	configs::{MAX_HIGH_SECURITY_EXTRINSIC_LEN, MAX_HIGH_SECURITY_INCLUSION_FEE},
+	configs::{
+		MinDelayPeriodBlocks, MAX_HIGH_SECURITY_EXTRINSIC_LEN, MAX_HIGH_SECURITY_INCLUSION_FEE,
+	},
 	Balances, BalancesCall, Executive, ReversibleTransfers, Runtime, RuntimeCall, RuntimeOrigin,
 	System, UncheckedExtrinsic, UNIT,
 };
@@ -84,7 +86,7 @@ fn slh_dsa_256s_high_security_calls_fit_length_and_fee_ceilings() {
 	ext.execute_with(|| {
 		assert_ok!(ReversibleTransfers::set_high_security(
 			RuntimeOrigin::signed(account.clone()),
-			BlockNumberOrTimestamp::BlockNumber(10),
+			BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get()),
 			guardian.clone(),
 		));
 
