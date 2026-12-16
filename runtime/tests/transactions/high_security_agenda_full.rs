@@ -560,49 +560,89 @@ fn transfer_is_included_while_an_agenda_it_may_slide_to_has_room() {
 	}
 }
 
+/// A threshold-1 multisig of `executor`, enrolled as high-security with a five-block
+/// delay, holding the approved proposal 0 to `schedule_transfer`.
+fn multisig_with_approved_transfer(executor: &AccountId32) -> AccountId32 {
+	let signers = vec![executor.clone(), crate::common::TestCommons::account_id(1)];
+	assert_ok!(Multisig::create_multisig(
+		RuntimeOrigin::signed(executor.clone()),
+		signers.clone(),
+		1,
+		0,
+	));
+	let multisig = pallet_multisig::Pallet::<Runtime>::derive_multisig_address(&signers, 1, 0);
+	Balances::make_free_balance_be(&multisig, 10 * UNIT);
+	assert_ok!(ReversibleTransfers::set_high_security(
+		RuntimeOrigin::signed(multisig.clone()),
+		BlockNumberOrTimestamp::BlockNumber(5),
+		crate::common::TestCommons::account_id(2),
+	));
+	assert_ok!(Multisig::propose(
+		RuntimeOrigin::signed(executor.clone()),
+		multisig.clone(),
+		schedule_transfer().encode().try_into().unwrap(),
+		System::block_number() + 100,
+	));
+	multisig
+}
+
+fn execute_approved_transfer(multisig: &AccountId32) -> RuntimeCall {
+	RuntimeCall::Multisig(pallet_multisig::Call::execute {
+		multisig_address: multisig.clone(),
+		proposal_id: 0,
+		call: Box::new(schedule_transfer()),
+	})
+}
+
 /// The agenda gate never sees a high-security multisig's transfer: the executor
-/// signs `Multisig::execute`, which removes the approved proposal before it
-/// dispatches the transfer as the multisig. With the multisig's target agenda
-/// full, the transfer slides to the next one instead of failing and leaving the
-/// consumed proposal with nothing scheduled.
+/// signs `Multisig::execute`, which dispatches the transfer as the multisig. With
+/// the multisig's target agenda full, the transfer slides to the next one.
 #[test]
 fn high_security_multisig_transfer_slides_past_a_full_agenda() {
 	let executor_pair = pair();
 	let executor = executor_pair.public().into_account();
 	funded_ext(&executor, false).execute_with(|| {
-		let signers = vec![executor.clone(), crate::common::TestCommons::account_id(1)];
-		assert_ok!(Multisig::create_multisig(
-			RuntimeOrigin::signed(executor.clone()),
-			signers.clone(),
-			1,
-			0,
-		));
-		let multisig = pallet_multisig::Pallet::<Runtime>::derive_multisig_address(&signers, 1, 0);
-		Balances::make_free_balance_be(&multisig, 10 * UNIT);
-		assert_ok!(ReversibleTransfers::set_high_security(
-			RuntimeOrigin::signed(multisig.clone()),
-			BlockNumberOrTimestamp::BlockNumber(5),
-			crate::common::TestCommons::account_id(2),
-		));
-		assert_ok!(Multisig::propose(
-			RuntimeOrigin::signed(executor.clone()),
-			multisig.clone(),
-			schedule_transfer().encode().try_into().unwrap(),
-			System::block_number() + 100,
-		));
+		let multisig = multisig_with_approved_transfer(&executor);
 		fill_victim_agenda(&multisig);
 		let full_agenda = victim_agenda(&multisig);
 
-		let execute = RuntimeCall::Multisig(pallet_multisig::Call::execute {
-			multisig_address: multisig.clone(),
-			proposal_id: 0,
-			call: Box::new(schedule_transfer()),
-		});
+		let execute = execute_approved_transfer(&multisig);
 		let xt = signed_call(&executor_pair, executor.clone(), execute, 0, 0);
 		assert_ok!(Executive::apply_extrinsic(xt).expect("the executor is not gated"));
 
 		assert!(pallet_multisig::Proposals::<Runtime>::get(&multisig, 0).is_none());
 		let tx_id = PendingTransfersBySender::<Runtime>::get(&multisig)[0];
 		assert_eq!(agenda_of(tx_id), Some(following(full_agenda)));
+	});
+}
+
+/// With every agenda the multisig's transfer may land in full, the transfer cannot
+/// be scheduled and `Multisig::execute` fails with it: the approved proposal
+/// survives, and is executed once an agenda has room.
+#[test]
+fn high_security_multisig_proposal_survives_a_full_window() {
+	let executor_pair = pair();
+	let executor = executor_pair.public().into_account();
+	funded_ext(&executor, false).execute_with(|| {
+		let multisig = multisig_with_approved_transfer(&executor);
+		fill_victim_window(&multisig, 0);
+		let proposal = pallet_multisig::Proposals::<Runtime>::get(&multisig, 0);
+		assert!(proposal.is_some());
+
+		let execute = execute_approved_transfer(&multisig);
+		let xt = signed_call(&executor_pair, executor.clone(), execute.clone(), 0, 0);
+		assert_eq!(
+			Executive::apply_extrinsic(xt).expect("the executor is not gated"),
+			Err(pallet_reversible_transfers::Error::<Runtime>::SchedulingFailed.into())
+		);
+		assert_eq!(pallet_multisig::Proposals::<Runtime>::get(&multisig, 0), proposal);
+		assert!(PendingTransfersBySender::<Runtime>::get(&multisig).is_empty());
+
+		// A block later the transfer may slide one agenda further, which is free.
+		System::set_block_number(System::block_number() + 1);
+		let xt = signed_call(&executor_pair, executor.clone(), execute, 1, 0);
+		assert_ok!(Executive::apply_extrinsic(xt).expect("the executor is not gated"));
+		assert!(pallet_multisig::Proposals::<Runtime>::get(&multisig, 0).is_none());
+		assert_eq!(PendingTransfersBySender::<Runtime>::get(&multisig).len(), 1);
 	});
 }

@@ -153,11 +153,11 @@ Dispatches an **Approved** proposal. Can be called by any signer of the multisig
 
 **Effects:**
 - The submitted (= approved) call is dispatched with multisig_address as origin after wrapper-level validation
-- Proposal is **always removed** from storage (regardless of inner call success/failure)
+- Proposal is removed from storage
 - ProposalDeposit is returned to the proposer
-- `ProposalExecuted` event is emitted with the inner call's `result` (Ok or Err)
+- `ProposalExecuted` event is emitted
 
-**Important:** After wrapper-level validation succeeds, the `execute` extrinsic itself succeeds even if the inner call fails. The proposal is removed and deposit returned in both cases. Check the `ProposalExecuted` event's `result` field to determine if the inner call succeeded.
+**Important:** If the inner call fails, the `execute` extrinsic fails with the inner call's error and nothing changes: the proposal stays **Approved** with its deposit reserved, no `ProposalExecuted` event is emitted, and any signer can execute it again until it expires. The executor still pays the fee for the failed attempt.
 
 **Economic Costs:** Declared weight is multisig bookkeeping (reserved at `MaxCallSize`, since the stored proposal bytes are read and their length is unknown pre-dispatch) plus the inner call's own declared weight; both are refunded post-dispatch based on actual bookkeeping and the inner call's post-dispatch weight.
 
@@ -429,7 +429,7 @@ Event::ProposalExecuted {
     proposer: T::AccountId,            // Who originally proposed it
     call: Vec<u8>,                     // The encoded call that was executed
     approvers: Vec<T::AccountId>,      // All accounts that approved
-    result: DispatchResult,            // Whether execution succeeded or failed
+    result: DispatchResult,            // Always Ok: a failed inner call fails `execute`
 }
 ```
 
@@ -438,7 +438,7 @@ Event::ProposalExecuted {
 This event structure is optimized for indexing by SubSquid and similar indexers:
 - **Complete data**: All information needed to reconstruct the full proposal history
 - **Queryable**: Indexers can efficiently query by multisig address, proposer, approvers, etc.
-- **Execution result**: Both successful and failed executions are recorded
+- **Execution result**: Only successful executions are recorded; a failed one is a failed `execute` extrinsic
 - **No storage bloat**: Events don't consume on-chain storage long-term
 
 **All events** for complete history:
@@ -494,7 +494,7 @@ This event structure is optimized for indexing by SubSquid and similar indexers:
 - High-security whitelist enforcement runs at proposal creation for currently high-security multisigs and again at execution time
 - Allowed calls execute with multisig_address as origin
 - Standard multisigs can call any pallet (including recursive multisig calls) as long as the call fits size and weight limits
-- Failed inner calls emit `ProposalExecuted` with an `Err` result, but `execute()` itself succeeds after wrapper-level validation so proposal removal and deposit return persist
+- A failed inner call fails `execute()` with the same error, which rolls back the proposal removal and deposit return, so the approved proposal can be executed again
 
 ## Configuration Example
 
