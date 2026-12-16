@@ -251,18 +251,6 @@ impl Time for MockTimestamp {
 	}
 }
 
-parameter_types! {
-	/// The `i` of the `Logger::log` calls the scheduler holds back.
-	pub static PostponedLog: Option<u32> = None;
-}
-
-pub struct PostponedCalls;
-impl Contains<RuntimeCall> for PostponedCalls {
-	fn contains(call: &RuntimeCall) -> bool {
-		matches!(call, RuntimeCall::Logger(LoggerCall::log { i, .. }) if Some(*i) == PostponedLog::get())
-	}
-}
-
 impl Config for Test {
 	type RuntimeOrigin = RuntimeOrigin;
 	type PalletsOrigin = OriginCaller;
@@ -276,7 +264,6 @@ impl Config for Test {
 	type Moment = Moment;
 	type TimeProvider = MockTimestamp;
 	type TimestampBucketSize = MaxTimestampBucketSize;
-	type Postponed = PostponedCalls;
 }
 
 pub type LoggerCall = logger::Call<Test>;

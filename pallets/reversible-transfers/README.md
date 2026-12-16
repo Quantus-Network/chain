@@ -22,8 +22,6 @@ Pallet uses the `Scheduler` pallet internally to handle scheduling transfer exec
 
 NOTE: Failed transfers are not retried in this version.
 
-NOTE: A runtime upgrade leaves no room in its block for any later extrinsic, including a `cancel`. A transfer due in the block after an upgrade therefore executes one block later (`ExecutionAfterRuntimeUpgrade`, wired as the scheduler's `Postponed` filter), so the upgrade does not cost the guardian a block of the delay.
-
 ### Delay Policy
 
 High-security accounts **must** use the pallet's transfer extrinsics. Direct balance transfers are blocked by the `ReversibleTransactionExtension` which validates that high-security accounts only call whitelisted operations.

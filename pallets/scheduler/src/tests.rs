@@ -1223,50 +1223,6 @@ fn unavailable_task_does_not_cause_next_task_loss() {
 	});
 }
 
-/// A task held back by `Config::Postponed` counts as serviced work, so a following task that
-/// only exceeds the *remaining* weight is kept for a later block instead of being
-/// misclassified as permanently overweight and deleted.
-#[test]
-fn postponed_task_does_not_cause_next_task_loss() {
-	let max_weight: Weight = <Test as Config>::MaximumWeight::get();
-	new_test_ext().execute_with(|| {
-		PostponedLog::set(Some(1));
-		let held_back =
-			RuntimeCall::Logger(LoggerCall::log { i: 1, weight: Weight::from_parts(10, 0) });
-		let held_back_address = Scheduler::do_schedule(
-			DispatchTime::At(4),
-			0,
-			root(),
-			Preimage::bound(held_back).unwrap(),
-		)
-		.unwrap();
-
-		// Fits the scheduler's budget on its own, but not once the task ahead of it has been
-		// serviced.
-		let heavy = RuntimeCall::Logger(LoggerCall::log {
-			i: 2,
-			weight: max_weight - Weight::from_parts(500, 0),
-		});
-		assert_ok!(Scheduler::do_schedule(
-			DispatchTime::At(4),
-			1,
-			root(),
-			Preimage::bound(heavy).unwrap(),
-		));
-
-		run_to_block(4);
-		assert!(logger::log().is_empty());
-		assert!(!System::events().iter().any(|e| matches!(
-			e.event,
-			RuntimeEvent::Scheduler(crate::Event::PermanentlyOverweight { .. })
-		)));
-
-		assert_ok!(Scheduler::do_cancel(None, held_back_address));
-		run_to_block(5);
-		assert_eq!(logger::log(), vec![(root(), 2u32)]);
-	});
-}
-
 #[test]
 fn scheduler_respects_priority_ordering() {
 	let max_weight: Weight = <Test as Config>::MaximumWeight::get();

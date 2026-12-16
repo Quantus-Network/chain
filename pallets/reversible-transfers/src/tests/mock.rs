@@ -292,7 +292,6 @@ impl pallet_scheduler::Config for Test {
 	type Moment = Moment;
 	type TimeProvider = MockTimestamp<Test>;
 	type TimestampBucketSize = TimestampBucketSize;
-	type Postponed = pallet_reversible_transfers::ExecutionAfterRuntimeUpgrade<Test>;
 }
 
 impl pallet_utility::Config for Test {

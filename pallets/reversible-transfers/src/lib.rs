@@ -27,10 +27,7 @@ pub use weights::WeightInfo;
 use alloc::vec::Vec;
 use frame_support::{
 	pallet_prelude::*,
-	traits::{
-		tokens::{Fortitude, Restriction},
-		Contains, IsSubType,
-	},
+	traits::tokens::{Fortitude, Restriction},
 };
 use frame_system::pallet_prelude::*;
 use qp_scheduler::{BlockNumberOrTimestamp, DispatchTime, ScheduleNamed};
@@ -125,23 +122,6 @@ impl<T: Config> Pallet<T> {
 			let _ = recent.remove(0);
 		}
 		recent.try_push(now).map_err(|_| Error::<T>::HighSecurityTxQuotaExceeded.into())
-	}
-}
-
-/// Matches `execute_transfer` in the block after a runtime upgrade.
-///
-/// The upgrade drained its block, so a `cancel` could not be included there. Used as the
-/// scheduler's `Postponed` filter, this holds the execution back one block and so returns that
-/// block to the guardian.
-pub struct ExecutionAfterRuntimeUpgrade<T>(PhantomData<T>);
-
-impl<T: Config> Contains<RuntimeCallOf<T>> for ExecutionAfterRuntimeUpgrade<T>
-where
-	RuntimeCallOf<T>: IsSubType<Call<T>>,
-{
-	fn contains(call: &RuntimeCallOf<T>) -> bool {
-		matches!(call.is_sub_type(), Some(Call::execute_transfer { .. })) &&
-			frame_system::Pallet::<T>::parent_block_drained()
 	}
 }
 
