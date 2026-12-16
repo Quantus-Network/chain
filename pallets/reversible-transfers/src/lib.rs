@@ -937,9 +937,6 @@ pub mod pallet {
 		}
 
 		/// When a transfer scheduled now with `delay` is handed to the scheduler.
-		///
-		/// Public so the runtime's transaction extension can ask the scheduler, before an
-		/// extrinsic is included, whether the agenda it would land in has room.
 		pub fn dispatch_time_for(
 			delay: &BlockNumberOrTimestampOf<T>,
 		) -> DispatchTime<BlockNumberFor<T>, T::Moment> {
@@ -953,6 +950,22 @@ pub mod pallet {
 						T::TimeProvider::now().saturating_add(*millis),
 					)),
 			}
+		}
+
+		/// The dispatch times a transfer scheduled now with `delay` is tried at, in order:
+		/// the one from [`Self::dispatch_time_for`], then those of the
+		/// `MAX_SCHEDULE_RETRIES` agendas after it, which the transfer slides to while
+		/// every agenda before has no `LOWEST_PRIORITY` slot left.
+		///
+		/// Public so the runtime's transaction extension can ask the scheduler, before an
+		/// extrinsic is included, whether any agenda it could land in has room.
+		pub fn dispatch_times_for(
+			delay: &BlockNumberOrTimestampOf<T>,
+		) -> impl Iterator<Item = DispatchTime<BlockNumberFor<T>, T::Moment>> {
+			core::iter::successors(Some(Self::dispatch_time_for(delay)), |dispatch_time| {
+				Some(T::Scheduler::following_agenda(*dispatch_time))
+			})
+			.take(MAX_SCHEDULE_RETRIES as usize + 1)
 		}
 
 		/// Internal logic to schedule a transfer with a given delay.
@@ -983,9 +996,7 @@ pub mod pallet {
 			log::debug!(target: "reversible-transfers", "Reversible transfer scheduled with delay: {delay:?}");
 			log::debug!(target: "reversible-transfers", "Reversible transfer tx_id: {tx_id:?}");
 
-			let mut dispatch_time = Self::dispatch_time_for(&delay);
 			log::debug!(target: "reversible-transfers", "Now time: {:?}", T::TimeProvider::now());
-			log::debug!(target: "reversible-transfers", "dispatch_time: {dispatch_time:?}");
 
 			let new_pending = PendingTransfer {
 				from: from.clone(),
@@ -1018,24 +1029,25 @@ pub mod pallet {
 			// transfer whose agenda is full slides to the first of the following
 			// `MAX_SCHEDULE_RETRIES` agendas that has room. Sliding only lengthens the
 			// delay, leaving the guardian more time to cancel, never less.
-			let mut retries = 0..MAX_SCHEDULE_RETRIES;
-			let scheduled = loop {
-				match T::Scheduler::schedule_named(
-					schedule_id,
-					dispatch_time,
-					frame_support::traits::schedule::LOWEST_PRIORITY,
-					frame_support::dispatch::RawOrigin::Signed(Self::account_id()).into(),
-					bounded_call.clone(),
-				) {
-					Err(DispatchError::Exhausted) if retries.next().is_some() =>
-						dispatch_time = T::Scheduler::following_agenda(dispatch_time),
-					outcome => break outcome,
-				}
-			};
-			scheduled.map_err(|e| {
-				log::error!("Failed to schedule transaction: {e:?}");
-				Error::<T>::SchedulingFailed
-			})?;
+			let dispatch_time = Self::dispatch_times_for(&delay)
+				.find_map(|dispatch_time| {
+					match T::Scheduler::schedule_named(
+						schedule_id,
+						dispatch_time,
+						frame_support::traits::schedule::LOWEST_PRIORITY,
+						frame_support::dispatch::RawOrigin::Signed(Self::account_id()).into(),
+						bounded_call.clone(),
+					) {
+						Err(DispatchError::Exhausted) => None,
+						outcome => Some(outcome.map(|_| dispatch_time)),
+					}
+				})
+				.unwrap_or(Err(DispatchError::Exhausted))
+				.map_err(|e| {
+					log::error!("Failed to schedule transaction: {e:?}");
+					Error::<T>::SchedulingFailed
+				})?;
+			log::debug!(target: "reversible-transfers", "dispatch_time: {dispatch_time:?}");
 
 			pallet_balances::Pallet::<T>::hold(
 				&HoldReason::ScheduledTransfer.into(),

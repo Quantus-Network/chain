@@ -33,9 +33,9 @@ pub const HIGH_SECURITY_EXTRINSIC_TOO_LARGE: u8 = 4;
 /// would cost more than `MAX_HIGH_SECURITY_INCLUSION_FEE` at zero tip.
 pub const HIGH_SECURITY_FEE_LIMIT_EXCEEDED: u8 = 5;
 
-/// `InvalidTransaction::Custom` code when the scheduler agenda at `now + delay`
-/// has no `LOWEST_PRIORITY` slot left for a high-security signer's
-/// `schedule_transfer`.
+/// `InvalidTransaction::Custom` code when neither the scheduler agenda at
+/// `now + delay` nor any agenda the transfer may slide to has a `LOWEST_PRIORITY`
+/// slot left for a high-security signer's `schedule_transfer`.
 pub const HIGH_SECURITY_AGENDA_FULL: u8 = 6;
 
 /// Transaction extension for reversible accounts
@@ -78,9 +78,10 @@ impl<T: pallet_reversible_transfers::Config + Send + Sync + alloc::fmt::Debug>
 		//      1r `Timestamp::Now`, 1r `Scheduler::Agenda`
 		//      for the agenda-room check                    (validate)
 		//   1r+1w `HighSecurityTxQuota` ring, recording     (prepare)
-		// plus, for a batch that schedules a transfer after a `cancel` or
-		// `recover_funds`, the reads that credit the slots those give back
-		// (`agenda_fits_reads`, zero for every other call shape).
+		// plus, for a call that schedules a transfer, the `Scheduler::Agenda`
+		// reads of the agendas it may slide to and, after a `cancel` or
+		// `recover_funds` in the same batch, the reads that credit the slots
+		// those give back (`agenda_fits_reads`, zero for every other call shape).
 		// The pallet helpers (`hs_quota_has_room` / `record_hs_quota`) do
 		// not re-read `HighSecurityAccounts`, so it is read exactly once.
 		// All other traffic
@@ -185,40 +186,32 @@ impl<T: pallet_reversible_transfers::Config + Send + Sync + alloc::fmt::Debug>
 			)));
 		}
 
-		// A high-security transfer aims at the agenda at `now + delay`, whose
-		// `LOWEST_PRIORITY` slots anyone can fill in advance with one-time
-		// transfers. The pallet slides a transfer past a full agenda, but only
-		// a bounded number of agendas, which can be filled the same way:
-		// included with all of them full, the transfer pays its fee and spends
-		// a quota slot for nothing, and sixteen such attempts lock the account
-		// out for a day. This gate admits a transfer only while its first
-		// agenda has room. Rejected here it costs the signer nothing,
-		// and the quota keeps bounding fee drain from a stolen key because no
-		// fee is paid. `cancel` and `recover_funds` take no agenda slot; walked
-		// in dispatch order, each pending transfer they remove from that same
-		// agenda is a slot a later `schedule_transfer` in the batch may take.
+		// A high-security transfer aims at the agenda at `now + delay` and slides
+		// to the first of the next `MAX_SCHEDULE_RETRIES` agendas with room when
+		// that one is full. Anyone can fill the `LOWEST_PRIORITY` slots of all of
+		// them in advance with one-time transfers. Included, a transfer that
+		// cannot be scheduled pays its fee and spends a quota slot for nothing,
+		// and sixteen such attempts lock the account out for a day. Rejected
+		// here it costs the signer nothing, and the quota keeps bounding fee
+		// drain from a stolen key because no fee is paid. `cancel` and
+		// `recover_funds` take no agenda slot; walked in dispatch order, each
+		// pending transfer they remove from one of those agendas is a slot a
+		// later `schedule_transfer` in the batch may take.
 		//
 		// A timestamp delay is checked at inclusion only. The pool validates on
 		// the parent's state, before the next block's timestamp inherent, and
 		// that block may stamp any time from `Now + MinimumPeriod` on: its upper
 		// limit is the importer's clock, not chain state. The transfer may then
-		// land in this agenda or any later one, so a full agenda does not show
+		// aim at this agenda or any later one, so full agendas do not show
 		// it unschedulable. A block delay resolves against the block number,
 		// which the pool already sees as the next block's.
 		if let Some(data) = high_security.filter(|data| Self::target_agenda_is_known(&data.delay)) {
-			let when = pallet_scheduler::Pallet::<Runtime>::agenda_for(
-				pallet_reversible_transfers::Pallet::<Runtime>::dispatch_time_for(&data.delay),
-			);
-			let fits = when.is_some_and(|when| {
-				crate::configs::HighSecurityConfig::agenda_fits(
-					who,
-					call,
-					when,
-					pallet_scheduler::Pallet::<Runtime>::occupied_slots(when),
-					pallet_scheduler::Pallet::<Runtime>::agenda_capacity(
-						frame_support::traits::schedule::LOWEST_PRIORITY,
-					),
-				)
+			let window: Option<alloc::vec::Vec<_>> =
+				pallet_reversible_transfers::Pallet::<Runtime>::dispatch_times_for(&data.delay)
+					.map(pallet_scheduler::Pallet::<Runtime>::agenda_for)
+					.collect();
+			let fits = window.is_some_and(|window| {
+				crate::configs::HighSecurityConfig::agenda_fits(who, call, &window)
 			});
 			if !fits {
 				return Err(TransactionValidityError::Invalid(InvalidTransaction::Custom(
@@ -248,8 +241,8 @@ impl<T: pallet_reversible_transfers::Config + Send + Sync + alloc::fmt::Debug>
 
 impl<T: pallet_reversible_transfers::Config + Send + Sync> ReversibleTransactionExtension<T> {
 	/// Reads `validate` performs for `call` beyond the fixed seven of `weight()`:
-	/// crediting the agenda slots a `cancel` or `recover_funds` frees ahead of a
-	/// `schedule_transfer` in the same batch.
+	/// the agendas a `schedule_transfer` may slide to, and crediting the agenda
+	/// slots a `cancel` or `recover_funds` frees ahead of it in the same batch.
 	fn agenda_fits_reads(call: &RuntimeCall) -> u64 {
 		crate::configs::HighSecurityConfig::agenda_fits_reads(call)
 	}
@@ -1407,9 +1400,10 @@ mod tests {
 			refund
 		);
 
-		// A batch that schedules after a `cancel` or `recover_funds` also pays
-		// for the reads that credit the slots those free: two per `cancel`, two
-		// plus `MaxPendingPerAccount` per `recover_funds`. A batch that schedules
+		// A call that schedules a transfer also pays for reading the agendas it
+		// may slide to, and after a `cancel` or `recover_funds` for the reads that
+		// credit the slots those free: two per `cancel`, two plus
+		// `MaxPendingPerAccount` per `recover_funds`. A batch that schedules
 		// nothing is not walked and pays nothing extra.
 		let schedule = RuntimeCall::ReversibleTransfers(
 			pallet_reversible_transfers::Call::schedule_transfer {
@@ -1435,16 +1429,17 @@ mod tests {
 		let per_recover = 2 + u64::from(
 			<Runtime as pallet_reversible_transfers::Config>::MaxPendingPerAccount::get(),
 		);
-		assert_eq!(weight_of(&schedule), db.reads_writes(8, 1));
+		let slide = u64::from(pallet_reversible_transfers::MAX_SCHEDULE_RETRIES);
+		assert_eq!(weight_of(&schedule), db.reads_writes(8, 1).saturating_add(db.reads(slide)));
 		assert_eq!(weight_of(&batch(vec![cancel.clone(), recover.clone()])), db.reads_writes(8, 1));
 		let mixed = batch(vec![cancel.clone(), recover.clone(), schedule.clone(), cancel.clone()]);
 		assert_eq!(
 			weight_of(&mixed),
-			db.reads_writes(8, 1).saturating_add(db.reads(4 + per_recover))
+			db.reads_writes(8, 1).saturating_add(db.reads(slide + 4 + per_recover))
 		);
 		assert_eq!(
 			ReversibleTransactionExtension::<Runtime>::non_high_security_refund(&mixed),
-			db.reads_writes(7, 1).saturating_add(db.reads(4 + per_recover))
+			db.reads_writes(7, 1).saturating_add(db.reads(slide + 4 + per_recover))
 		);
 
 		// A tipped transaction additionally reads `HighSecurityAccounts` in
@@ -1459,11 +1454,57 @@ mod tests {
 		);
 	}
 
-	/// A high-security `schedule_transfer` whose target agenda has no
-	/// `LOWEST_PRIORITY` slot left is rejected before `prepare` records the
-	/// quota. Anyone can fill that agenda with one-unit one-time transfers, so an
-	/// included-and-failed attempt would otherwise cost the owner a fee and one of
-	/// sixteen daily quota slots per try.
+	/// The `LOWEST_PRIORITY` slots still free across the agendas a transfer
+	/// scheduled now with `delay` is tried at.
+	fn free_window_slots(
+		delay: pallet_reversible_transfers::BlockNumberOrTimestampOf<Runtime>,
+	) -> u32 {
+		ReversibleTransfers::dispatch_times_for(&delay)
+			.map(|when| {
+				pallet_scheduler::Pallet::<Runtime>::free_slots(
+					when,
+					frame_support::traits::schedule::LOWEST_PRIORITY,
+				)
+			})
+			.sum()
+	}
+
+	/// Ordinary accounts fill those agendas down to `leave` free slots with
+	/// one-unit one-time self-transfers, sixteen each: aimed at the first agenda,
+	/// they slide into the ones after it.
+	fn fill_window(
+		delay: pallet_reversible_transfers::BlockNumberOrTimestampOf<Runtime>,
+		leave: u32,
+	) {
+		let per_account =
+			<Runtime as pallet_reversible_transfers::Config>::MaxPendingPerAccount::get() as usize;
+		let mut seed = 100u8;
+		while free_window_slots(delay) > leave {
+			let who = AccountId32::from([seed; 32]);
+			if pallet_reversible_transfers::PendingTransfersBySender::<Runtime>::get(&who).len() ==
+				per_account
+			{
+				seed += 1;
+				continue;
+			}
+			<Balances as frame_support::traits::Currency<AccountId>>::make_free_balance_be(
+				&who,
+				EXISTENTIAL_DEPOSIT * 100,
+			);
+			assert_ok!(ReversibleTransfers::schedule_transfer_with_delay(
+				RuntimeOrigin::signed(who.clone()),
+				MultiAddress::Id(who),
+				1,
+				delay,
+			));
+		}
+	}
+
+	/// A high-security `schedule_transfer` is admitted while its target agenda or
+	/// one it may slide to has a `LOWEST_PRIORITY` slot left, and rejected before
+	/// `prepare` records the quota once none has. Anyone can fill those agendas
+	/// with one-unit one-time transfers, so an included-and-failed attempt would
+	/// otherwise cost the owner a fee and one of sixteen daily quota slots per try.
 	#[test]
 	fn test_high_security_unschedulable_transfer_is_rejected_without_quota() {
 		use frame_support::traits::schedule::LOWEST_PRIORITY;
@@ -1481,70 +1522,35 @@ mod tests {
 				RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
 					tx_id: sp_core::H256::default(),
 				});
+			let two = RuntimeCall::Utility(pallet_utility::Call::batch_all {
+				calls: vec![schedule.clone(), schedule.clone()],
+			});
+			let agenda_full = TransactionValidityError::Invalid(InvalidTransaction::Custom(
+				HIGH_SECURITY_AGENDA_FULL,
+			));
 
-			// Ordinary accounts fill the agenda Charlie's transfers must use, sixteen
-			// one-unit self-transfers each.
-			let filler = |seed: u8| {
-				let who = AccountId32::from([seed; 32]);
-				<Balances as frame_support::traits::Currency<AccountId>>::make_free_balance_be(
-					&who,
-					EXISTENTIAL_DEPOSIT * 100,
-				);
-				who
-			};
-			let mut seed = 100u8;
-			while pallet_scheduler::Pallet::<Runtime>::free_slots(when, LOWEST_PRIORITY) > 1 {
-				let who = filler(seed);
-				seed += 1;
-				for _ in
-					0..<Runtime as pallet_reversible_transfers::Config>::MaxPendingPerAccount::get()
-				{
-					if pallet_scheduler::Pallet::<Runtime>::free_slots(when, LOWEST_PRIORITY) == 1 {
-						break;
-					}
-					assert_ok!(ReversibleTransfers::schedule_transfer_with_delay(
-						RuntimeOrigin::signed(who.clone()),
-						MultiAddress::Id(who.clone()),
-						1,
-						delay,
-					));
-				}
-			}
-			// One slot left: a single transfer fits, a batch of two does not.
+			// The target agenda alone is full: the transfers slide past it.
+			let capacity = pallet_scheduler::Pallet::<Runtime>::agenda_capacity(LOWEST_PRIORITY);
+			fill_window(delay, free_window_slots(delay) - capacity);
+			assert_eq!(pallet_scheduler::Pallet::<Runtime>::free_slots(when, LOWEST_PRIORITY), 0);
+			assert_ok!(check_call(two.clone()));
+
+			// One slot left in the last agenda: a single transfer fits, a batch of
+			// two does not.
+			fill_window(delay, 1);
 			assert_ok!(check_call(schedule.clone()));
-			assert_eq!(
-				check_call(RuntimeCall::Utility(pallet_utility::Call::batch_all {
-					calls: vec![schedule.clone(), schedule.clone()],
-				}))
-				.unwrap_err(),
-				TransactionValidityError::Invalid(InvalidTransaction::Custom(
-					HIGH_SECURITY_AGENDA_FULL
-				))
-			);
+			assert_eq!(check_call(two).unwrap_err(), agenda_full);
 			assert_eq!(
 				pallet_reversible_transfers::HighSecurityTxQuota::<Runtime>::get(charlie()).len(),
-				1
+				2
 			);
-
-			let last = filler(seed);
-			assert_ok!(ReversibleTransfers::schedule_transfer_with_delay(
-				RuntimeOrigin::signed(last.clone()),
-				MultiAddress::Id(last),
-				1,
-				delay,
-			));
-			assert_eq!(pallet_scheduler::Pallet::<Runtime>::free_slots(when, LOWEST_PRIORITY), 0);
 
 			// Full: the transfer is refused and no quota slot is spent.
-			assert_eq!(
-				check_call(schedule.clone()).unwrap_err(),
-				TransactionValidityError::Invalid(InvalidTransaction::Custom(
-					HIGH_SECURITY_AGENDA_FULL
-				))
-			);
+			fill_window(delay, 0);
+			assert_eq!(check_call(schedule.clone()).unwrap_err(), agenda_full);
 			assert_eq!(
 				pallet_reversible_transfers::HighSecurityTxQuota::<Runtime>::get(charlie()).len(),
-				1
+				2
 			);
 
 			// Calls that take no agenda slot pass, and the gate is not applied to
@@ -1552,7 +1558,7 @@ mod tests {
 			assert_ok!(check_call(cancel));
 			assert_ok!(validate_with_len(alice(), &schedule, 0));
 
-			// The next block's agenda has room again.
+			// A block later the transfer may slide one agenda further, which has room.
 			System::set_block_number(2);
 			assert_ok!(check_call(schedule));
 		});
@@ -1560,11 +1566,12 @@ mod tests {
 
 	/// The agenda gate walks a batch in dispatch order: a `cancel` or
 	/// `recover_funds` the signer is entitled to frees the slots of the pending
-	/// transfers it removes from the target agenda for a `schedule_transfer` that
-	/// follows it, and nothing else does. Charlie is high-security and guardian of
-	/// Dave and Eve; Dave's transfers land in Charlie's target agenda, Eve's in
-	/// the next one. `check_call` runs `validate` and `prepare` only, so the state
-	/// is the same for every shape checked.
+	/// transfers it removes from the agendas a `schedule_transfer` that follows it
+	/// may land in, and nothing else does. Charlie is high-security and guardian of
+	/// Dave, Eve and Ferdie; Dave's transfers land in Charlie's target agenda,
+	/// Ferdie's in the next one, which Charlie's may slide to, and Eve's in the
+	/// first one past those. `check_call` runs `validate` and `prepare` only, so
+	/// the state is the same for every shape checked.
 	#[test]
 	fn test_high_security_batch_credits_slots_freed_earlier_in_the_batch() {
 		use frame_support::traits::schedule::LOWEST_PRIORITY;
@@ -1606,26 +1613,25 @@ mod tests {
 					.collect()
 			};
 
-			// Dave: two transfers in Charlie's target agenda. Eve: one in the next.
+			// Dave: two transfers in Charlie's target agenda. Ferdie: one in the next.
+			// Eve: one in the first agenda Charlie's transfers cannot slide to.
 			let eve = AccountId32::from([5; 32]);
-			fund(&dave());
-			fund(&eve);
-			assert_ok!(ReversibleTransfers::set_high_security(
-				RuntimeOrigin::signed(dave()),
-				delay,
-				charlie(),
-			));
-			let next_delay = match delay {
-				qp_scheduler::BlockNumberOrTimestamp::BlockNumber(blocks) =>
-					qp_scheduler::BlockNumberOrTimestamp::BlockNumber(blocks + 1),
-				other => panic!("genesis high-security delay is block-based: {other:?}"),
+			let ferdie = AccountId32::from([6; 32]);
+			let qp_scheduler::BlockNumberOrTimestamp::BlockNumber(blocks) = delay else {
+				panic!("genesis high-security delay is block-based: {delay:?}");
 			};
-			assert_ok!(ReversibleTransfers::set_high_security(
-				RuntimeOrigin::signed(eve.clone()),
-				next_delay,
-				charlie(),
-			));
-			for who in [dave(), dave(), eve.clone()] {
+			let window = pallet_reversible_transfers::MAX_SCHEDULE_RETRIES + 1;
+			for (ward, ward_blocks) in
+				[(dave(), blocks), (ferdie.clone(), blocks + 1), (eve.clone(), blocks + window)]
+			{
+				fund(&ward);
+				assert_ok!(ReversibleTransfers::set_high_security(
+					RuntimeOrigin::signed(ward),
+					qp_scheduler::BlockNumberOrTimestamp::BlockNumber(ward_blocks),
+					charlie(),
+				));
+			}
+			for who in [dave(), dave(), ferdie.clone(), eve.clone()] {
 				assert_ok!(ReversibleTransfers::schedule_transfer(
 					RuntimeOrigin::signed(who),
 					MultiAddress::Id(bob()),
@@ -1633,32 +1639,14 @@ mod tests {
 				));
 			}
 			let dave_txs = pending_of(&dave());
+			let ferdie_tx = pending_of(&ferdie)[0];
 			let eve_tx = pending_of(&eve)[0];
 			assert_eq!(dave_txs.len(), 2);
 
-			// Ordinary accounts fill the rest of Charlie's target agenda.
-			let mut seed = 100u8;
-			let mut filler_tx = None;
-			while pallet_scheduler::Pallet::<Runtime>::free_slots(when, LOWEST_PRIORITY) > 0 {
-				let who = AccountId32::from([seed; 32]);
-				seed += 1;
-				fund(&who);
-				for _ in
-					0..<Runtime as pallet_reversible_transfers::Config>::MaxPendingPerAccount::get()
-				{
-					if pallet_scheduler::Pallet::<Runtime>::free_slots(when, LOWEST_PRIORITY) == 0 {
-						break;
-					}
-					assert_ok!(ReversibleTransfers::schedule_transfer_with_delay(
-						RuntimeOrigin::signed(who.clone()),
-						MultiAddress::Id(who.clone()),
-						1,
-						delay,
-					));
-					filler_tx = Some(pending_of(&who)[0]);
-				}
-			}
-			let filler_tx = filler_tx.expect("the agenda needed filling");
+			// Ordinary accounts fill the rest of the agendas Charlie's transfers
+			// may land in.
+			fill_window(delay, 0);
+			let filler_tx = pending_of(&AccountId32::from([100; 32]))[0];
 
 			// A slot freed earlier in the batch is taken by a later schedule; the
 			// other way round the schedule would fail at dispatch, so it is refused.
@@ -1680,8 +1668,17 @@ mod tests {
 				schedule.clone(),
 			])));
 
+			// A slot freed in an agenda the transfer may slide to is taken as well.
+			assert_ok!(check_call(batch(vec![cancel(ferdie_tx), schedule.clone()])));
+			assert_eq!(
+				check_call(batch(vec![cancel(ferdie_tx), schedule.clone(), schedule.clone()]))
+					.unwrap_err(),
+				agenda_full
+			);
+
 			// A pending transfer is credited once however often it is named, only
-			// when the signer may cancel it, and only when it sits in this agenda.
+			// when the signer may cancel it, and only when it sits in one of the
+			// agendas the scheduled transfer may land in.
 			assert_eq!(
 				check_call(batch(vec![
 					cancel(dave_txs[0]),
@@ -1701,7 +1698,7 @@ mod tests {
 				agenda_full
 			);
 
-			// Recovery frees every pending transfer of the ward in this agenda, and
+			// Recovery frees every pending transfer of the ward in those agendas, and
 			// nothing for an account the signer does not guard or has already
 			// recovered in the same batch.
 			assert_ok!(check_call(batch(vec![
@@ -1768,7 +1765,7 @@ mod tests {
 			// Only the admitted shapes spent quota.
 			assert_eq!(
 				pallet_reversible_transfers::HighSecurityTxQuota::<Runtime>::get(charlie()).len(),
-				4
+				5
 			);
 		});
 	}

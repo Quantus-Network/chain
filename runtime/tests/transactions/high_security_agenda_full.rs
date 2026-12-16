@@ -1,13 +1,14 @@
 //! A high-security account can only move funds through `schedule_transfer`, which
-//! aims at the scheduler agenda at `now + delay`. Anyone can fill that agenda's
-//! `LOWEST_PRIORITY` slots in advance with one-unit one-time transfers, and the
-//! agendas the transfer would slide to after it. A transfer included with all of
-//! them full pays a fee and spends one of the account's sixteen daily quota slots,
-//! and sixteen of them lock the account out of every extrinsic for a day after
-//! the attacker stops.
+//! aims at the scheduler agenda at `now + delay` and slides to the first of the
+//! next `MAX_SCHEDULE_RETRIES` agendas with room when that one is full. Anyone
+//! can fill the `LOWEST_PRIORITY` slots of all of them in advance with one-unit
+//! one-time transfers. The transfer then cannot be scheduled, which is a
+//! public-chain availability property, but a doomed attempt must not be included:
+//! included, it pays a fee and spends one of the account's sixteen daily quota
+//! slots, and sixteen of them lock the account out of every extrinsic for a day
+//! after the attacker stops.
 //!
-//! `ReversibleTransactionExtension::validate` therefore admits the extrinsic only
-//! while the agenda at `now + delay` itself has room, and otherwise rejects it
+//! `ReversibleTransactionExtension::validate` therefore rejects the extrinsic
 //! before `prepare` records the quota. Everything here goes through
 //! `Executive::apply_extrinsic`, and `Executive::validate_transaction` for what
 //! the pool sees, with real signed extrinsics.
@@ -19,7 +20,9 @@ use frame_support::{
 	pallet_prelude::{InvalidTransaction, TransactionValidityError},
 	traits::{schedule::LOWEST_PRIORITY, Currency},
 };
-use pallet_reversible_transfers::{HighSecurityTxQuota, PendingTransfersBySender};
+use pallet_reversible_transfers::{
+	HighSecurityTxQuota, PendingTransfersBySender, MAX_SCHEDULE_RETRIES,
+};
 use qp_scheduler::{BlockNumberOrTimestamp, DispatchTime};
 use quantus_runtime::{
 	transaction_extensions::HIGH_SECURITY_AGENDA_FULL, Balances, Executive, Multisig,
@@ -62,35 +65,66 @@ fn victim_target(
 	(delay, ReversibleTransfers::dispatch_time_for(&delay))
 }
 
-/// Occupy all but `leave` of the `LOWEST_PRIORITY` slots at the victim's target agenda
-/// with one-unit one-time self-transfers from ordinary accounts, as the attacker does.
-fn fill_victim_agenda(victim: &AccountId32, leave: u32) {
-	fill_agenda(victim_target(victim).0, leave);
+/// Occupy all but `leave` of the `LOWEST_PRIORITY` slots in the first `agendas`
+/// agendas a transfer scheduled now with `delay` is tried at, with one-unit one-time
+/// self-transfers from ordinary accounts, as the attacker does: aimed at the first
+/// agenda, they slide into the ones after it.
+fn fill_agendas(delay: BlockNumberOrTimestamp<u32, u64>, agendas: usize, leave: u32) {
+	let free = || -> u32 {
+		ReversibleTransfers::dispatch_times_for(&delay)
+			.take(agendas)
+			.map(|when| pallet_scheduler::Pallet::<Runtime>::free_slots(when, LOWEST_PRIORITY))
+			.sum()
+	};
+	let per_account =
+		<Runtime as pallet_reversible_transfers::Config>::MaxPendingPerAccount::get() as usize;
+	let mut seed = 101u8;
+	while free() > leave {
+		let attacker = crate::common::TestCommons::account_id(seed);
+		if PendingTransfersBySender::<Runtime>::get(&attacker).len() == per_account {
+			seed += 1;
+			continue;
+		}
+		Balances::make_free_balance_be(&attacker, 10 * UNIT);
+		assert_ok!(ReversibleTransfers::schedule_transfer_with_delay(
+			RuntimeOrigin::signed(attacker.clone()),
+			MultiAddress::Id(attacker),
+			1,
+			delay,
+		));
+	}
 }
 
-/// As [`fill_victim_agenda`], for the agenda a transfer scheduled now with `delay`
-/// lands in.
-fn fill_agenda(delay: BlockNumberOrTimestamp<u32, u64>, leave: u32) {
-	let when = ReversibleTransfers::dispatch_time_for(&delay);
-	let per_account = <Runtime as pallet_reversible_transfers::Config>::MaxPendingPerAccount::get();
-	let mut seed = 101u8;
-	while pallet_scheduler::Pallet::<Runtime>::free_slots(when, LOWEST_PRIORITY) > leave {
-		let attacker = crate::common::TestCommons::account_id(seed);
-		Balances::make_free_balance_be(&attacker, 10 * UNIT);
-		for _ in 0..per_account {
-			if pallet_scheduler::Pallet::<Runtime>::free_slots(when, LOWEST_PRIORITY) == leave {
-				break;
-			}
-			assert_ok!(ReversibleTransfers::schedule_transfer_with_delay(
-				RuntimeOrigin::signed(attacker.clone()),
-				MultiAddress::Id(attacker.clone()),
-				1,
-				delay,
-			));
-		}
-		seed += 1;
+/// Fill every agenda a transfer scheduled now with `delay` may land in, down to
+/// `leave` free slots in the last one.
+fn fill_window(delay: BlockNumberOrTimestamp<u32, u64>, leave: u32) {
+	fill_agendas(delay, MAX_SCHEDULE_RETRIES as usize + 1, leave);
+}
+
+/// As [`fill_window`], for the transfers the victim schedules now.
+fn fill_victim_window(victim: &AccountId32, leave: u32) {
+	fill_window(victim_target(victim).0, leave);
+}
+
+/// Fill only the agenda the victim's transfers scheduled now aim at.
+fn fill_victim_agenda(victim: &AccountId32) {
+	fill_agendas(victim_target(victim).0, 1, 0);
+}
+
+/// The agenda right after `agenda`.
+fn following(agenda: BlockNumberOrTimestamp<u32, u64>) -> BlockNumberOrTimestamp<u32, u64> {
+	match agenda {
+		BlockNumberOrTimestamp::BlockNumber(block) =>
+			BlockNumberOrTimestamp::BlockNumber(block + 1),
+		BlockNumberOrTimestamp::Timestamp(time) =>
+			BlockNumberOrTimestamp::Timestamp(time + bucket()),
 	}
-	assert_eq!(pallet_scheduler::Pallet::<Runtime>::free_slots(when, LOWEST_PRIORITY), leave);
+}
+
+/// The agenda the task of pending transfer `tx_id` sits in.
+fn agenda_of(tx_id: H256) -> Option<BlockNumberOrTimestamp<u32, u64>> {
+	let task = ReversibleTransfers::make_schedule_id(&tx_id).expect("a hash names a task");
+	pallet_scheduler::Pallet::<Runtime>::agenda_of(&task)
 }
 
 fn assert_untouched(victim: &AccountId32, free_before: u128, quota_before: usize) {
@@ -104,7 +138,7 @@ fn unschedulable_high_security_transfer_is_rejected_before_inclusion() {
 	let victim_pair = pair();
 	let victim = victim_pair.public().into_account();
 	funded_ext(&victim, true).execute_with(|| {
-		fill_victim_agenda(&victim, 0);
+		fill_victim_window(&victim, 0);
 		let free_before = Balances::free_balance(&victim);
 
 		// Sixteen attempts, as many as the daily quota: none is included, none costs anything.
@@ -116,12 +150,13 @@ fn unschedulable_high_security_transfer_is_rejected_before_inclusion() {
 			assert_untouched(&victim, free_before, 0);
 		}
 
-		// Calls that take no agenda slot are unaffected while the agenda is full.
+		// Calls that take no agenda slot are unaffected while the agendas are full.
 		let xt = signed_call(&victim_pair, victim.clone(), bogus_cancel(), 0, 0);
 		assert!(Executive::apply_extrinsic(xt).is_ok(), "cancel is still included");
 		assert_eq!(HighSecurityTxQuota::<Runtime>::get(&victim).len(), 1);
 
-		// The next block's agenda is free, and so is the account: the transfer goes through.
+		// A block later the transfer may slide one agenda further, which is free, and
+		// so is the account: the transfer goes through.
 		System::set_block_number(System::block_number() + 1);
 		let xt = signed_call(&victim_pair, victim.clone(), schedule_transfer(), 1, 0);
 		assert_ok!(Executive::apply_extrinsic(xt).expect("included"));
@@ -134,7 +169,7 @@ fn batch_needs_a_slot_per_scheduled_transfer() {
 	let victim_pair = pair();
 	let victim = victim_pair.public().into_account();
 	funded_ext(&victim, true).execute_with(|| {
-		fill_victim_agenda(&victim, 1);
+		fill_victim_window(&victim, 1);
 		let free_before = Balances::free_balance(&victim);
 
 		let two = batch_of(vec![schedule_transfer(), schedule_transfer()]);
@@ -182,9 +217,10 @@ fn enroll_ward(ward: &AccountId32, guardian: &AccountId32, transfers: u32) -> Ve
 }
 
 /// A guardian that is itself high-security may cancel one of its ward's pending
-/// transfers and schedule its own in one atomic `batch_all`, even when the agenda
-/// both sit in is full: the cancel frees the slot the schedule takes. In the
-/// opposite order the schedule would fail at dispatch, so that batch is refused.
+/// transfers and schedule its own in one atomic `batch_all`, even when every agenda
+/// its transfer may land in is full: the cancel frees the slot the schedule takes.
+/// In the opposite order the schedule would fail at dispatch, so that batch is
+/// refused.
 #[test]
 fn cancel_then_schedule_is_admitted_at_capacity() {
 	let guardian_pair = pair();
@@ -192,7 +228,7 @@ fn cancel_then_schedule_is_admitted_at_capacity() {
 	funded_ext(&guardian, true).execute_with(|| {
 		let ward = crate::common::TestCommons::account_id(7);
 		let ward_txs = enroll_ward(&ward, &guardian, 1);
-		fill_victim_agenda(&guardian, 0);
+		fill_victim_window(&guardian, 0);
 		let (_, when) = victim_target(&guardian);
 		let free_before = Balances::free_balance(&guardian);
 
@@ -229,7 +265,7 @@ fn recover_funds_then_schedule_is_admitted_at_capacity() {
 	funded_ext(&guardian, true).execute_with(|| {
 		let ward = crate::common::TestCommons::account_id(7);
 		let ward_txs = enroll_ward(&ward, &guardian, 2);
-		fill_victim_agenda(&guardian, 0);
+		fill_victim_window(&guardian, 0);
 		let (_, when) = victim_target(&guardian);
 		let free_before = Balances::free_balance(&guardian);
 
@@ -283,9 +319,9 @@ fn occupy_reserve(victim: &AccountId32, tasks: u32) {
 }
 
 /// Tasks in the reserve above the low-priority cap count towards occupancy, so a
-/// cancel does not free a low-priority slot until the excess is gone. With the
-/// cap full and one reserve task, cancelling one ward transfer still leaves the
-/// agenda full; recovering two makes exactly one slot.
+/// cancel does not free a low-priority slot until the excess is gone. With every
+/// agenda at the cap and one reserve task in the first, cancelling one ward
+/// transfer still leaves that agenda full; recovering two makes exactly one slot.
 #[test]
 fn reserve_occupancy_must_be_cancelled_away_too() {
 	let guardian_pair = pair();
@@ -293,7 +329,7 @@ fn reserve_occupancy_must_be_cancelled_away_too() {
 	funded_ext(&guardian, true).execute_with(|| {
 		let ward = crate::common::TestCommons::account_id(7);
 		let ward_txs = enroll_ward(&ward, &guardian, 2);
-		fill_victim_agenda(&guardian, 0);
+		fill_victim_window(&guardian, 0);
 		occupy_reserve(&guardian, 1);
 		let (_, when) = victim_target(&guardian);
 		let cap = pallet_scheduler::Pallet::<Runtime>::agenda_capacity(LOWEST_PRIORITY);
@@ -330,7 +366,7 @@ fn cancelling_someone_elses_transfer_frees_nothing() {
 	let victim_pair = pair();
 	let victim = victim_pair.public().into_account();
 	funded_ext(&victim, true).execute_with(|| {
-		fill_victim_agenda(&victim, 0);
+		fill_victim_window(&victim, 0);
 		let free_before = Balances::free_balance(&victim);
 		let attacker = crate::common::TestCommons::account_id(101);
 		let attacker_tx = PendingTransfersBySender::<Runtime>::get(&attacker)[0];
@@ -417,7 +453,7 @@ fn timestamp_inherent_moves_the_transfer_to_an_agenda_with_room() {
 	let victim_pair = pair();
 	let victim = victim_pair.public().into_account();
 	timestamp_delay_ext(&victim).execute_with(|| {
-		fill_victim_agenda(&victim, 0);
+		fill_victim_agenda(&victim);
 		let stale_agenda = victim_agenda(&victim);
 
 		let xt = signed_call(&victim_pair, victim.clone(), schedule_transfer(), 0, 0);
@@ -442,15 +478,16 @@ fn timestamp_inherent_moves_the_transfer_to_an_agenda_with_room() {
 /// What decides is the agenda the stamped block resolves the delay to. The pool
 /// cannot rule the transfer out on the parent's state: a block stamped the minimum
 /// period later still schedules it into the parent's bucket. A block stamped a
-/// target block time later finds its agenda full, and the transfer stays out of
-/// that block at no cost.
+/// target block time later finds every agenda the transfer may land in full, and
+/// the transfer stays out of that block at no cost.
 #[test]
 fn full_agenda_at_the_block_timestamp_is_rejected_at_inclusion() {
 	let victim_pair = pair();
 	let victim = victim_pair.public().into_account();
 	timestamp_delay_ext(&victim).execute_with(|| {
-		// The attacker fills the agenda after the one the parent's timestamp resolves to.
-		fill_agenda(BlockNumberOrTimestamp::Timestamp(HS_DELAY_MS + bucket()), 0);
+		// The attacker fills the agendas a transfer may land in from the one after the
+		// agenda the parent's timestamp resolves to.
+		fill_window(BlockNumberOrTimestamp::Timestamp(HS_DELAY_MS + bucket()), 0);
 		let free_before = Balances::free_balance(&victim);
 
 		let xt = signed_call(&victim_pair, victim.clone(), schedule_transfer(), 0, 0);
@@ -476,8 +513,8 @@ fn full_agenda_at_the_block_timestamp_is_rejected_at_inclusion() {
 }
 
 /// A block delay resolves against the block number, which the pool already sees as
-/// the next block's: the transfer has one agenda it can land in, and a full one
-/// keeps it out of the pool as well as out of the block.
+/// the next block's: the agendas the transfer can land in are known, and full ones
+/// keep it out of the pool as well as out of the block.
 #[test]
 fn full_agenda_of_a_block_delay_is_rejected_by_the_pool_too() {
 	let victim_pair = pair();
@@ -487,8 +524,8 @@ fn full_agenda_of_a_block_delay_is_rejected_by_the_pool_too() {
 		let BlockNumberOrTimestamp::BlockNumber(blocks) = delay else {
 			panic!("the test victim's delay is block-based: {delay:?}");
 		};
-		// The agenda a transfer included in the next block lands in.
-		fill_agenda(BlockNumberOrTimestamp::BlockNumber(blocks + 1), 0);
+		// The agendas a transfer included in the next block may land in.
+		fill_window(BlockNumberOrTimestamp::BlockNumber(blocks + 1), 0);
 		let free_before = Balances::free_balance(&victim);
 
 		let xt = signed_call(&victim_pair, victim.clone(), schedule_transfer(), 0, 0);
@@ -498,6 +535,29 @@ fn full_agenda_of_a_block_delay_is_rejected_by_the_pool_too() {
 		assert_eq!(Executive::apply_extrinsic(xt).unwrap_err(), agenda_full());
 		assert_untouched(&victim, free_before, 0);
 	});
+}
+
+/// With only the agenda it aims at full, a high-security signer's transfer is
+/// included and slides to the next agenda, for a block delay and a timestamp delay
+/// alike.
+#[test]
+fn transfer_is_included_while_an_agenda_it_may_slide_to_has_room() {
+	let victim_pair = pair();
+	let victim = victim_pair.public().into_account();
+	let mut stamped = timestamp_delay_ext(&victim);
+	stamped.execute_with(|| next_block(parent_timestamp() + TARGET_BLOCK_TIME_MS));
+	for mut ext in [funded_ext(&victim, true), stamped] {
+		ext.execute_with(|| {
+			fill_victim_agenda(&victim);
+			let full_agenda = victim_agenda(&victim);
+
+			let xt = signed_call(&victim_pair, victim.clone(), schedule_transfer(), 0, 0);
+			assert_ok!(Executive::apply_extrinsic(xt).expect("the next agenda has room"));
+			let tx_id = PendingTransfersBySender::<Runtime>::get(&victim)[0];
+			assert_eq!(agenda_of(tx_id), Some(following(full_agenda)));
+			assert_eq!(HighSecurityTxQuota::<Runtime>::get(&victim).len(), 1);
+		});
+	}
 }
 
 /// The agenda gate never sees a high-security multisig's transfer: the executor
@@ -530,7 +590,7 @@ fn high_security_multisig_transfer_slides_past_a_full_agenda() {
 			schedule_transfer().encode().try_into().unwrap(),
 			System::block_number() + 100,
 		));
-		fill_victim_agenda(&multisig, 0);
+		fill_victim_agenda(&multisig);
 		let full_agenda = victim_agenda(&multisig);
 
 		let execute = RuntimeCall::Multisig(pallet_multisig::Call::execute {
@@ -543,13 +603,6 @@ fn high_security_multisig_transfer_slides_past_a_full_agenda() {
 
 		assert!(pallet_multisig::Proposals::<Runtime>::get(&multisig, 0).is_none());
 		let tx_id = PendingTransfersBySender::<Runtime>::get(&multisig)[0];
-		let schedule_id = ReversibleTransfers::make_schedule_id(&tx_id).unwrap();
-		let BlockNumberOrTimestamp::BlockNumber(full_block) = full_agenda else {
-			panic!("the multisig's delay is block-based: {full_agenda:?}");
-		};
-		assert_eq!(
-			pallet_scheduler::Pallet::<Runtime>::agenda_of(&schedule_id),
-			Some(BlockNumberOrTimestamp::BlockNumber(full_block + 1))
-		);
+		assert_eq!(agenda_of(tx_id), Some(following(full_agenda)));
 	});
 }

@@ -808,14 +808,16 @@ impl HighSecurityConfig {
 	}
 
 	/// Whether every `schedule_transfer` in `call` finds a `LOWEST_PRIORITY` slot in
-	/// the scheduler agenda `when`, replaying the leaves in dispatch order against
-	/// the agenda's `occupied` task count exactly as `push_to_agenda` will see it: a
-	/// `schedule_transfer` is refused once `occupied` has reached `capacity` and
-	/// otherwise adds one, and a `cancel` or `recover_funds` that `who` is entitled
-	/// to dispatch subtracts each pending transfer it removes from that same agenda.
-	/// A guardian's atomic `batch_all([cancel, schedule_transfer])` at capacity is
-	/// therefore admitted, while `[schedule_transfer, cancel]` is not: in that order
-	/// the schedule finds the agenda full. A pending transfer is credited
+	/// one of the scheduler agendas of `window`, the agendas the pallet tries in order
+	/// for a transfer `who` schedules now. The leaves are replayed in dispatch order
+	/// against each agenda's task count exactly as `push_to_agenda` will see it: a
+	/// `schedule_transfer` adds one to the first agenda still below the
+	/// `LOWEST_PRIORITY` capacity and is refused when there is none, and a `cancel` or
+	/// `recover_funds` that `who` is entitled to dispatch subtracts each pending
+	/// transfer it removes from the agenda of `window` that transfer sits in. A
+	/// guardian's atomic `batch_all([cancel, schedule_transfer])` with every agenda at
+	/// capacity is therefore admitted, while `[schedule_transfer, cancel]` is not: in
+	/// that order the schedule finds them all full. A pending transfer is credited
 	/// once however often the batch names it. Always true for a call that schedules
 	/// nothing, which is then not walked at all.
 	///
@@ -827,46 +829,37 @@ impl HighSecurityConfig {
 	///
 	/// A credit is a prediction of what the dispatch will remove; a credit that does
 	/// not materialise (a hold release fails inside `recover_funds`) only means the
-	/// signer's own extrinsic is included and meets the full agenda at dispatch.
+	/// signer's own extrinsic is included and meets the full agendas at dispatch.
 	pub fn agenda_fits(
 		who: &AccountId,
 		call: &RuntimeCall,
-		when: pallet_scheduler::BlockNumberOrTimestampOf<Runtime>,
-		mut occupied: u32,
-		capacity: u32,
+		window: &[pallet_scheduler::BlockNumberOrTimestampOf<Runtime>],
 	) -> bool {
 		if !Self::schedules_transfers(call) {
 			return true;
 		}
+		let capacity = pallet_scheduler::Pallet::<Runtime>::agenda_capacity(
+			frame_support::traits::schedule::LOWEST_PRIORITY,
+		);
+		let mut occupancy: Vec<_> = window
+			.iter()
+			.map(|agenda| (*agenda, pallet_scheduler::Pallet::<Runtime>::occupied_slots(*agenda)))
+			.collect();
 		let mut credited: Vec<Hash> = Vec::new();
 		for leaf in Self::leaves(call) {
 			match leaf {
 				RuntimeCall::ReversibleTransfers(
 					pallet_reversible_transfers::Call::schedule_transfer { .. },
-				) => {
-					if occupied >= capacity {
-						return false;
-					}
-					occupied = occupied.saturating_add(1);
+				) => match occupancy.iter_mut().find(|(_, occupied)| *occupied < capacity) {
+					Some((_, occupied)) => *occupied = occupied.saturating_add(1),
+					None => return false,
 				},
 				RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
 					tx_id,
-				}) =>
-					occupied = occupied.saturating_sub(Self::freed_by_cancel(
-						who,
-						tx_id,
-						when,
-						&mut credited,
-					)),
+				}) => Self::credit_cancel(who, tx_id, &mut occupancy, &mut credited),
 				RuntimeCall::ReversibleTransfers(
 					pallet_reversible_transfers::Call::recover_funds { account },
-				) =>
-					occupied = occupied.saturating_sub(Self::freed_by_recovery(
-						who,
-						account,
-						when,
-						&mut credited,
-					)),
+				) => Self::credit_recovery(who, account, &mut occupancy, &mut credited),
 				_ => {},
 			}
 		}
@@ -874,7 +867,8 @@ impl HighSecurityConfig {
 	}
 
 	/// Database reads [`Self::agenda_fits`] performs for `call` on top of resolving
-	/// and reading the target agenda: two per `cancel` (`PendingTransfers`,
+	/// and reading the target agenda: one per agenda a transfer may slide to
+	/// (`MAX_SCHEDULE_RETRIES`), two per `cancel` (`PendingTransfers`,
 	/// `Scheduler::Lookup`), two plus `MaxPendingPerAccount` per `recover_funds`
 	/// (`HighSecurityAccounts`, `PendingTransfersBySender`, one `Lookup` per pending
 	/// transfer), and none when `call` schedules nothing.
@@ -893,73 +887,74 @@ impl HighSecurityConfig {
 				) => 2 + u64::from(MaxPendingPerAccount::get()),
 				_ => 0,
 			})
-			.sum()
+			.sum::<u64>()
+			.saturating_add(pallet_reversible_transfers::MAX_SCHEDULE_RETRIES.into())
 	}
 
-	/// Slots `who`'s `cancel(tx_id)` gives back to the agenda `when`: one when the
-	/// pending transfer exists, sits in that agenda, and `who` holds the authority
-	/// `cancel_transfer` checks (the stored guardian of a high-security schedule, the
-	/// sender of a one-time one). Two reads.
-	fn freed_by_cancel(
+	/// Credits the slot `who`'s `cancel(tx_id)` gives back: one when the pending
+	/// transfer exists and `who` holds the authority `cancel_transfer` checks (the
+	/// stored guardian of a high-security schedule, the sender of a one-time one).
+	/// Two reads.
+	fn credit_cancel(
 		who: &AccountId,
 		tx_id: &Hash,
-		when: pallet_scheduler::BlockNumberOrTimestampOf<Runtime>,
+		occupancy: &mut [(pallet_scheduler::BlockNumberOrTimestampOf<Runtime>, u32)],
 		credited: &mut Vec<Hash>,
-	) -> u32 {
+	) {
 		let Some(pending) = pallet_reversible_transfers::PendingTransfers::<Runtime>::get(tx_id)
 		else {
-			return 0;
+			return;
 		};
 		let entitled = if pending.guardian != pending.from {
 			*who == pending.guardian
 		} else {
 			*who == pending.from
 		};
-		if !entitled {
-			return 0;
+		if entitled {
+			Self::credit_slot(tx_id, occupancy, credited);
 		}
-		Self::credit_if_in_agenda(tx_id, when, credited)
 	}
 
-	/// Slots `who`'s `recover_funds(account)` gives back to the agenda `when`: one
-	/// per pending transfer of `account` scheduled there, when `who` is `account`'s
-	/// guardian. Two reads plus one per pending transfer.
-	fn freed_by_recovery(
+	/// Credits the slots `who`'s `recover_funds(account)` gives back: one per pending
+	/// transfer of `account`, when `who` is `account`'s guardian. Two reads plus one
+	/// per pending transfer.
+	fn credit_recovery(
 		who: &AccountId,
 		account: &AccountId,
-		when: pallet_scheduler::BlockNumberOrTimestampOf<Runtime>,
+		occupancy: &mut [(pallet_scheduler::BlockNumberOrTimestampOf<Runtime>, u32)],
 		credited: &mut Vec<Hash>,
-	) -> u32 {
+	) {
 		if pallet_reversible_transfers::Pallet::<Runtime>::get_guardian(account).as_ref() !=
 			Some(who)
 		{
-			return 0;
+			return;
 		}
-		pallet_reversible_transfers::PendingTransfersBySender::<Runtime>::get(account)
-			.iter()
-			.map(|tx_id| Self::credit_if_in_agenda(tx_id, when, credited))
-			.sum()
+		for tx_id in pallet_reversible_transfers::PendingTransfersBySender::<Runtime>::get(account)
+		{
+			Self::credit_slot(&tx_id, occupancy, credited);
+		}
 	}
 
-	/// One if the task of pending transfer `tx_id` sits in the agenda `when` and has
-	/// not been credited yet, else zero. One `Lookup` read.
-	fn credit_if_in_agenda(
+	/// Takes one task off the agenda in `occupancy` that the task of pending transfer
+	/// `tx_id` sits in, unless it sits in none of them or has been credited already.
+	/// One `Lookup` read.
+	fn credit_slot(
 		tx_id: &Hash,
-		when: pallet_scheduler::BlockNumberOrTimestampOf<Runtime>,
+		occupancy: &mut [(pallet_scheduler::BlockNumberOrTimestampOf<Runtime>, u32)],
 		credited: &mut Vec<Hash>,
-	) -> u32 {
+	) {
 		if credited.contains(tx_id) {
-			return 0;
+			return;
 		}
 		let Ok(task) = pallet_reversible_transfers::Pallet::<Runtime>::make_schedule_id(tx_id)
 		else {
-			return 0;
+			return;
 		};
-		if pallet_scheduler::Pallet::<Runtime>::agenda_of(&task) != Some(when) {
-			return 0;
+		let agenda = pallet_scheduler::Pallet::<Runtime>::agenda_of(&task);
+		if let Some((_, occupied)) = occupancy.iter_mut().find(|(slot, _)| Some(*slot) == agenda) {
+			*occupied = occupied.saturating_sub(1);
+			credited.push(*tx_id);
 		}
-		credited.push(*tx_id);
-		1
 	}
 }
 
