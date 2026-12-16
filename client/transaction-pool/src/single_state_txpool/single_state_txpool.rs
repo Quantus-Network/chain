@@ -157,10 +157,12 @@ where
 			true.into(),
 			pool_api.clone(),
 		));
+		let enactment_state =
+			Arc::new(Mutex::new(EnactmentState::new(best_block_hash, finalized_hash)));
 		let (revalidation_queue, background_task) = revalidation::RevalidationQueue::new_background(
 			pool_api.clone(),
 			pool.clone(),
-			finalized_hash,
+			enactment_state.clone(),
 		);
 		(
 			Self {
@@ -170,10 +172,7 @@ where
 				revalidation_strategy: Arc::new(Mutex::new(RevalidationStrategy::Always)),
 				ready_poll: Default::default(),
 				metrics: Default::default(),
-				enactment_state: Arc::new(Mutex::new(EnactmentState::new(
-					best_block_hash,
-					finalized_hash,
-				))),
+				enactment_state,
 			},
 			background_task,
 		)
@@ -197,14 +196,22 @@ where
 			is_validator,
 			pool_api.clone(),
 		));
+		let enactment_state =
+			Arc::new(Mutex::new(EnactmentState::new(best_block_hash, finalized_hash)));
 		let (revalidation_queue, background_task) = match revalidation_type {
-			RevalidationType::Light =>
-				(revalidation::RevalidationQueue::new(pool_api.clone(), pool.clone()), None),
+			RevalidationType::Light => (
+				revalidation::RevalidationQueue::new(
+					pool_api.clone(),
+					pool.clone(),
+					enactment_state.clone(),
+				),
+				None,
+			),
 			RevalidationType::Full => {
 				let (queue, background) = revalidation::RevalidationQueue::new_background(
 					pool_api.clone(),
 					pool.clone(),
-					finalized_hash,
+					enactment_state.clone(),
 				);
 				(queue, Some(background))
 			},
@@ -225,10 +232,7 @@ where
 			})),
 			ready_poll: Arc::new(Mutex::new(ReadyPoll::new(best_block_number))),
 			metrics: PrometheusMetrics::new(prometheus),
-			enactment_state: Arc::new(Mutex::new(EnactmentState::new(
-				best_block_hash,
-				finalized_hash,
-			))),
+			enactment_state,
 		}
 	}
 
@@ -240,6 +244,22 @@ where
 	/// Get access to the underlying api
 	pub fn api(&self) -> &PoolApi {
 		&self.api
+	}
+
+	/// Returns a predicate that holds for each further transaction of a batch for as long as
+	/// the pool could hold the whole batch, by count and by cumulative bytes. Taking a batch
+	/// only while it holds bounds the validation work and the memory of the batch before the
+	/// pool storage limits, which are enforced only after validation, can engage.
+	fn admission(&self) -> impl FnMut(&RawExtrinsicFor<PoolApi>) -> bool + '_ {
+		let options = self.pool.validated_pool().options();
+		let max_count = options.total_count();
+		let max_bytes = options.ready.total_bytes.saturating_add(options.future.total_bytes);
+		let (mut count, mut bytes) = (0usize, 0usize);
+		move |xt| {
+			count += 1;
+			bytes = bytes.saturating_add(self.api.hash_and_length(xt).1);
+			count <= max_count && bytes <= max_bytes
+		}
 	}
 
 	async fn ready_at_with_timeout_internal(
@@ -275,26 +295,15 @@ where
 		let pool = self.pool.clone();
 
 		// Pre-validation admission control: accept only as many transactions as the pool
-		// could possibly hold (count and cumulative bytes) and reject the excess up front.
-		// This bounds the validation work and the memory retained by a single batch before
-		// the pool storage limits (which are enforced only after validation) can engage.
-		let options = pool.validated_pool().options();
-		let max_count = options.total_count();
-		let max_bytes = options.ready.total_bytes.saturating_add(options.future.total_bytes);
-
+		// could possibly hold and reject the excess up front.
 		let total_count = xts.len();
-		let mut cumulative_bytes = 0usize;
-		let mut accepted = Vec::with_capacity(total_count.min(max_count));
-		for xt in xts {
-			cumulative_bytes = cumulative_bytes.saturating_add(self.api.hash_and_length(&xt).1);
-			if accepted.len() >= max_count || cumulative_bytes > max_bytes {
-				break;
-			}
-			accepted.push((
-				TimedTransactionSource::from_transaction_source(source, false),
-				Arc::from(xt),
-			));
-		}
+		let accepted = xts
+			.into_iter()
+			.take_while(self.admission())
+			.map(|xt| {
+				(TimedTransactionSource::from_transaction_source(source, false), Arc::from(xt))
+			})
+			.collect::<Vec<_>>();
 		let rejected_count = total_count - accepted.len();
 		if rejected_count > 0 {
 			warn!(
@@ -744,9 +753,14 @@ where
 			.report(|metrics| metrics.block_transactions_pruned.inc_by(pruned_log.len() as u64));
 
 		if next_action.resubmit {
+			let mut admit = self.admission();
+			let mut admitted_all = true;
 			let mut resubmit_transactions = Vec::new();
 
 			for retracted in tree_route.retracted().iter().rev() {
+				if !admitted_all {
+					break;
+				}
 				let hash = retracted.hash;
 
 				let block_transactions = api
@@ -763,25 +777,32 @@ where
 
 				resubmit_transactions.extend(
 					//todo: arctx - we need to get ref from somewhere
-					block_transactions.into_iter().map(Arc::from).filter_map(|tx| {
-						let tx_hash = pool.hash_of(&tx);
-						let contains = pruned_log.contains(&tx_hash);
+					block_transactions
+						.into_iter()
+						.map(Arc::from)
+						.filter_map(|tx| {
+							let tx_hash = pool.hash_of(&tx);
+							let contains = pruned_log.contains(&tx_hash);
 
-						// need to count all transactions, not just filtered, here
-						resubmitted_to_report += 1;
+							// need to count all transactions, not just filtered, here
+							resubmitted_to_report += 1;
 
-						if !contains {
-							trace!(target: LOG_TARGET, ?tx_hash, ?hash, "Resubmitting from retracted block.");
-							Some((
-								// These transactions are coming from retracted blocks, we should
-								// simply consider them external.
-								TimedTransactionSource::new_external(false),
-								tx,
-							))
-						} else {
-							None
-						}
-					}),
+							if !contains {
+								trace!(target: LOG_TARGET, ?tx_hash, ?hash, "Resubmitting from retracted block.");
+								Some((
+									// These transactions are coming from retracted blocks, we
+									// should simply consider them external.
+									TimedTransactionSource::new_external(false),
+									tx,
+								))
+							} else {
+								None
+							}
+						})
+						.take_while(|(_, tx)| {
+							admitted_all = admit(tx);
+							admitted_all
+						}),
 				);
 
 				self.metrics.report(|metrics| {
@@ -789,6 +810,12 @@ where
 				});
 			}
 
+			if !admitted_all {
+				warn!(
+					target: LOG_TARGET,
+					"Not resubmitting retracted transactions exceeding pool capacity."
+				);
+			}
 			pool.resubmit_at(
 				&hash_and_number,
 				resubmit_transactions,
@@ -993,6 +1020,27 @@ mod tests {
 			revalidation,
 		)
 		.await;
+	}
+
+	#[tokio::test]
+	async fn reorg_resubmits_within_pool_capacity() {
+		let limit = graph::base_pool::Limit { count: 2, total_bytes: 1024 * 1024 };
+		let api = Arc::new(MockChainApi::default());
+		let genesis = H256::from_low_u64_be(0);
+		// Background revalidation is left unstarted, so that only the reorg validates.
+		let (pool, _revalidation) = BasicPool::new_test(
+			api.clone(),
+			genesis,
+			genesis,
+			graph::Options { ready: limit.clone(), future: limit, ..Default::default() },
+		);
+		pool_scenarios::reorg_resubmits_within_pool_capacity(&pool, &api, 4).await;
+	}
+
+	#[tokio::test]
+	async fn skipped_reorg_outlives_revalidation_at_old_tip() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::skipped_reorg_outlives_revalidation_at_old_tip(&pool, &api).await;
 	}
 
 	#[tokio::test]

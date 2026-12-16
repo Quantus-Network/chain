@@ -43,6 +43,7 @@ use std::{
 	collections::HashMap,
 	sync::atomic::{AtomicUsize, Ordering},
 };
+use tokio::sync::watch;
 
 /// Extrinsic type used with [`MockChainApi`].
 pub(crate) type Extrinsic = sp_runtime::testing::TestXt<MockCallU64, ()>;
@@ -79,6 +80,8 @@ pub(crate) struct MockChainApi {
 	rpc_validation_count: AtomicUsize,
 	/// Known blocks: hash to parent hash and body.
 	blocks: Mutex<HashMap<H256, (H256, Vec<Extrinsic>)>>,
+	/// Block at which `validate_transaction` calls wait instead of returning.
+	held_validations: watch::Sender<Option<H256>>,
 }
 
 impl MockChainApi {
@@ -95,6 +98,12 @@ impl MockChainApi {
 	/// Returns the number of `validate_transaction` calls that an RPC submission made.
 	pub(crate) fn rpc_validation_count(&self) -> usize {
 		self.rpc_validation_count.load(Ordering::Relaxed)
+	}
+
+	/// Makes `validate_transaction` calls at `block` wait until this is called with another
+	/// block or `None`.
+	pub(crate) fn hold_validations_at(&self, block: Option<H256>) {
+		self.held_validations.send_replace(block);
 	}
 
 	/// Registers a block so `block_body` and `block_header` know it.
@@ -139,6 +148,7 @@ impl graph::ChainApi for MockChainApi {
 		self.rpc_validation_count
 			.fetch_add(is_rpc_submission().into(), Ordering::Relaxed);
 		self.validation_count.fetch_add(1, Ordering::Relaxed);
+		let _ = self.held_validations.subscribe().wait_for(|held| *held != Some(at)).await;
 		let value = uxt.function.0;
 		let tag_is_included = {
 			let blocks = self.blocks.lock();

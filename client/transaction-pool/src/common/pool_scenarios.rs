@@ -56,6 +56,16 @@ async fn next_event(watcher: &mut (impl Stream<Item = Status> + Unpin)) -> Optio
 		.expect("watcher must emit an event")
 }
 
+async fn wait_for(condition: impl Fn() -> bool) {
+	tokio::time::timeout(Duration::from_secs(10), async {
+		while !condition() {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("the condition must come to hold")
+}
+
 async fn remaining_events(watcher: impl Stream<Item = Status>) -> Vec<Status> {
 	tokio::time::timeout(Duration::from_secs(10), watcher.collect())
 		.await
@@ -190,6 +200,25 @@ pub(crate) async fn skipped_reorg_resubmits_retracted_transactions<P: TestPool>(
 	assert_eq!(ready, txs.iter().map(|tx| pool.hash_of(tx)).collect::<Vec<_>>());
 }
 
+/// A reorg validates and resubmits no more retracted transactions than the `capacity` of the
+/// pool, taking them in execution order.
+pub(crate) async fn reorg_resubmits_within_pool_capacity<P: TestPool>(
+	pool: &P,
+	api: &MockChainApi,
+	capacity: usize,
+) {
+	let (txs, old_tip, new_tip) = api.reorg(10, 11);
+	let admitted: Vec<_> = txs[..capacity].iter().map(|tx| pool.hash_of(tx)).collect();
+
+	pool.maintain(new_best_block(old_tip)).await;
+	let validations = api.validation_count();
+	pool.maintain(new_best_block(new_tip)).await;
+
+	assert_eq!(api.validation_count() - validations, capacity);
+	assert!(pool.ready().all(|tx| admitted.contains(tx.hash())));
+	assert_ne!(pool.status().ready, 0);
+}
+
 /// A transaction waiting for background revalidation when a skipped reorg retracts its block is
 /// revalidated at the new tip, where it is valid, and not at the old one, where it is stale.
 /// `revalidation` is the pool's background task, started only after the reorg so that the
@@ -211,15 +240,41 @@ pub(crate) async fn skipped_reorg_moves_pending_revalidation_to_new_best<P: Test
 	}
 	let validations = api.validation_count();
 	tokio::spawn(revalidation);
-	tokio::time::timeout(Duration::from_secs(10), async {
-		while api.validation_count() == validations {
-			tokio::time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.expect("the waiting transaction must be revalidated");
+	wait_for(|| api.validation_count() > validations).await;
 
 	assert!(pool.ready_transaction(&waiting).is_some());
+}
+
+/// A background revalidation batch that is still validating at the old tip, where a transaction
+/// is stale, when a skipped reorg retracts that transaction's block does not remove it.
+pub(crate) async fn skipped_reorg_outlives_revalidation_at_old_tip<P: TestPool>(
+	pool: &P,
+	api: &MockChainApi,
+) {
+	let (txs, old_tip, new_tip) = api.reorg(11, 12);
+	let new_fork_block = H256::from_low_u64_be(21);
+	let retracted = pool
+		.submit_one(GENESIS, TransactionSource::External, txs[0].clone())
+		.await
+		.expect("submit_one succeeds");
+
+	// The skipped switch to the old fork leaves the transaction in the pool, although the
+	// old fork includes it, for the revalidation that is then held.
+	pool.maintain(new_best_block(new_fork_block)).await;
+	api.hold_validations_at(Some(old_tip));
+	let validations = api.validation_count();
+	pool.maintain(new_best_block(old_tip)).await;
+	wait_for(|| api.validation_count() > validations).await;
+
+	pool.maintain(new_best_block(new_tip)).await;
+	let validations = api.validation_count();
+	api.hold_validations_at(None);
+	wait_for(|| {
+		api.validation_count() > validations || pool.ready_transaction(&retracted).is_none()
+	})
+	.await;
+
+	assert!(pool.ready_transaction(&retracted).is_some());
 }
 
 /// Transactions included in a block report their position in the block body with both `InBlock`
