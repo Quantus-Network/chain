@@ -17,15 +17,15 @@ use qp_dilithium_crypto::Dilithium65Pair;
 use qp_scheduler::BlockNumberOrTimestamp;
 use qp_wormhole::{derive_wormhole_address, POW_ENGINE_ID};
 use quantus_runtime::{
-	scale_fee, transaction_extensions::HIGH_SECURITY_TIP_FORBIDDEN, Balances, Executive,
-	MiningRewards, ReversibleTransfers, Runtime, RuntimeCall, RuntimeEvent, RuntimeOrigin, System,
-	UncheckedExtrinsic, EXISTENTIAL_DEPOSIT, MILLI_UNIT, UNIT,
+	configs::MinDelayPeriodBlocks, scale_fee, transaction_extensions::HIGH_SECURITY_TIP_FORBIDDEN,
+	Balances, Executive, MiningRewards, ReversibleTransfers, Runtime, RuntimeCall, RuntimeEvent,
+	RuntimeOrigin, System, UncheckedExtrinsic, EXISTENTIAL_DEPOSIT, MILLI_UNIT, UNIT,
 };
 use sp_core::Pair;
 use sp_runtime::{generic::DigestItem, traits::IdentifyAccount, AccountId32, MultiAddress};
 
 const STARTING_BALANCE: u128 = 1000 * UNIT;
-const HS_DELAY_BLOCKS: u32 = 5;
+const HS_DELAY_BLOCKS: u32 = MinDelayPeriodBlocks::get();
 
 pub(crate) fn pair() -> Dilithium65Pair {
 	Dilithium65Pair::from_seed_slice(&[42u8; 32]).expect("valid seed")
