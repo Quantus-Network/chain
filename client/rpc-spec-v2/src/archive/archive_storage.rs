@@ -18,10 +18,7 @@
 
 //! Implementation of the `archive_storage` method.
 
-use std::{
-	collections::{hash_map::Entry, HashMap},
-	sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use itertools::Itertools;
 use sc_client_api::{Backend, ChildInfo, StorageKey, StorageProvider};
@@ -309,6 +306,11 @@ where
 		let this = ArchiveStorageDiff { client: self.client.clone() };
 
 		tokio::task::spawn_blocking(move || {
+			// The subscriber may have left while this task waited for a blocking thread.
+			if tx.is_closed() {
+				return
+			}
+
 			// Deduplicate the items.
 			let mut trie_items = match deduplicate_storage_diff_items(items) {
 				Ok(items) => items,
@@ -322,6 +324,18 @@ where
 				trie_items.push(Vec::new());
 			}
 			log::trace!(target: LOG_TARGET, "Storage diff deduplicated items: {:?}", trie_items);
+
+			// A block does not differ from itself. Opening its trie instead of walking it still
+			// reports a block that has no state.
+			if hash == previous_hash {
+				let event = match this.client.raw_keys_iter(hash, &StorageKey(Vec::new()), None) {
+					Ok(_) => ArchiveStorageDiffEvent::StorageDiffDone,
+					Err(error) => ArchiveStorageDiffEvent::err(error),
+				};
+				let _ = tx.blocking_send(event);
+
+				return
+			}
 
 			for items in trie_items {
 				log::trace!(
@@ -444,59 +458,27 @@ fn deduplicate_storage_diff_items(
 			.transpose()?
 			.map(ChildInfo::new_default_from_vec);
 
-		let diff_item = DiffDetails {
+		deduplicated.entry(child_trie_key.clone()).or_default().push(DiffDetails {
 			key,
 			return_type: diff_item.return_type,
-			child_trie_key: child_trie_key.clone(),
+			child_trie_key,
 			child_trie_key_string,
-		};
-
-		match deduplicated.entry(child_trie_key.clone()) {
-			Entry::Occupied(mut entry) => {
-				let mut should_insert = true;
-
-				for existing in entry.get() {
-					// This points to a different return type.
-					if existing.return_type != diff_item.return_type {
-						continue
-					}
-					// Keys and return types are identical.
-					if existing.key == diff_item.key {
-						should_insert = false;
-						break
-					}
-
-					// The following two conditions ensure that we keep the shortest key.
-
-					// The current key is a longer prefix of the existing key.
-					if diff_item.key.as_ref().starts_with(&existing.key.as_ref()) {
-						should_insert = false;
-						break
-					}
-
-					// The existing key is a longer prefix of the current key.
-					// We need to keep the current key and remove the existing one.
-					if existing.key.as_ref().starts_with(&diff_item.key.as_ref()) {
-						let to_remove = existing.clone();
-						entry.get_mut().retain(|item| item != &to_remove);
-						break;
-					}
-				}
-
-				if should_insert {
-					entry.get_mut().push(diff_item);
-				}
-			},
-			Entry::Vacant(entry) => {
-				entry.insert(vec![diff_item]);
-			},
-		}
+		});
 	}
 
 	Ok(deduplicated
 		.into_iter()
 		.sorted_by_key(|(child_trie_key, _)| child_trie_key.clone())
-		.map(|(_, values)| values)
+		.map(|(_, mut items)| {
+			// In this order the keys that a shorter key of the same return type covers
+			// directly follow it, so only the shortest is kept.
+			items.sort_by(|a, b| (a.return_type as u8, &a.key).cmp(&(b.return_type as u8, &b.key)));
+			items.dedup_by(|item, shorter| {
+				item.return_type == shorter.return_type &&
+					item.key.as_ref().starts_with(shorter.key.as_ref())
+			});
+			items
+		})
 		.collect())
 }
 
@@ -532,6 +514,14 @@ mod tests {
 		subscriber: Mutex<Option<mpsc::Receiver<ArchiveStorageDiffEvent>>>,
 	}
 
+	impl Client {
+		fn state(&self, hash: Hash) -> sp_blockchain::Result<&State> {
+			self.states
+				.get(&hash)
+				.ok_or_else(|| sp_blockchain::Error::UnknownBlock(hash.to_string()))
+		}
+	}
+
 	impl StorageProvider<Block, Backend> for Client {
 		fn storage(
 			&self,
@@ -540,7 +530,7 @@ mod tests {
 		) -> sp_blockchain::Result<Option<StorageData>> {
 			self.values_read.fetch_add(1, Ordering::Relaxed);
 			self.subscriber.lock().take();
-			Ok(self.states[&hash].storage(&key.0).unwrap().map(StorageData))
+			Ok(self.state(hash)?.storage(&key.0).unwrap().map(StorageData))
 		}
 
 		fn storage_hash(
@@ -548,7 +538,7 @@ mod tests {
 			hash: Hash,
 			key: &StorageKey,
 		) -> sp_blockchain::Result<Option<Hash>> {
-			Ok(self.states[&hash].storage_hash(&key.0).unwrap())
+			Ok(self.state(hash)?.storage_hash(&key.0).unwrap())
 		}
 
 		fn storage_keys(
@@ -557,7 +547,7 @@ mod tests {
 			prefix: Option<&StorageKey>,
 			start_key: Option<&StorageKey>,
 		) -> sp_blockchain::Result<KeysIter<State, Block>> {
-			Ok(KeysIter::new(self.states[&hash].clone(), prefix, start_key).unwrap())
+			Ok(KeysIter::new(self.state(hash)?.clone(), prefix, start_key).unwrap())
 		}
 
 		fn storage_pairs(
@@ -646,16 +636,17 @@ mod tests {
 	#[test]
 	fn walk_stops_when_the_subscriber_disconnects() {
 		let (tx, rx) = mpsc::channel(1);
-		let hash = Hash::default();
+		let (previous_hash, hash) = (Hash::repeat_byte(1), Hash::repeat_byte(2));
+		let unchanged = || state(&[(&[1], &[0]), (&[2], &[0]), (&[3], &[0])]);
 		let client = Arc::new(Client {
-			states: [(hash, state(&[(&[1], &[0]), (&[2], &[0]), (&[3], &[0])]))].into(),
+			states: [(previous_hash, unchanged()), (hash, unchanged())].into(),
 			subscriber: Mutex::new(Some(rx)),
 			..Default::default()
 		});
 
-		// No key differs between a block and itself, so the walk sends no event.
+		// No key differs between the two blocks, so the walk sends no event.
 		ArchiveStorageDiff::new(client.clone())
-			.handle_trie_queries_inner(hash, hash, vec![], &tx)
+			.handle_trie_queries_inner(hash, previous_hash, vec![], &tx)
 			.unwrap();
 
 		// Only the first key was compared, at both blocks.
@@ -665,12 +656,43 @@ mod tests {
 	#[test]
 	fn dead_subscription_opens_no_trie() {
 		let (tx, _) = mpsc::channel(1);
-		// A client without blocks panics when asked for the keys of one.
+		// A client without blocks fails to open the trie of one.
 		let client = Arc::new(Client::default());
 
 		ArchiveStorageDiff::new(client)
-			.handle_trie_queries_inner(Hash::default(), Hash::default(), vec![], &tx)
+			.handle_trie_queries_inner(Hash::repeat_byte(2), Hash::repeat_byte(1), vec![], &tx)
 			.unwrap();
+	}
+
+	#[tokio::test]
+	async fn block_is_not_walked_against_itself() {
+		let (tx, mut rx) = mpsc::channel(1);
+		let hash = Hash::repeat_byte(1);
+		let client = Arc::new(Client {
+			states: [(hash, state(&[(&[1], &[0]), (&[2], &[0])]))].into(),
+			..Default::default()
+		});
+
+		ArchiveStorageDiff::new(client.clone())
+			.handle_trie_queries(hash, vec![], hash, tx)
+			.await
+			.unwrap();
+
+		assert_eq!(rx.recv().await, Some(ArchiveStorageDiffEvent::StorageDiffDone));
+		assert_eq!(client.values_read.load(Ordering::Relaxed), 0);
+	}
+
+	#[tokio::test]
+	async fn unknown_block_against_itself_is_an_error() {
+		let (tx, mut rx) = mpsc::channel(1);
+		let hash = Hash::repeat_byte(1);
+
+		ArchiveStorageDiff::new(Arc::new(Client::default()))
+			.handle_trie_queries(hash, vec![], hash, tx)
+			.await
+			.unwrap();
+
+		assert!(rx.recv().await.unwrap().is_err());
 	}
 
 	#[test]
@@ -961,6 +983,38 @@ mod tests {
 			child_trie_key_string: None,
 		}];
 		assert_eq!(result[0], expected);
+	}
+
+	#[test]
+	fn dedup_with_shorter_key_after_longer_keys() {
+		let item = |key: &str, return_type| ArchiveStorageDiffItem {
+			key: key.into(),
+			return_type,
+			child_trie_key: None,
+		};
+		let items = vec![
+			item("0x01aa", ArchiveStorageDiffType::Value),
+			item("0x01bb", ArchiveStorageDiffType::Value),
+			item("0x01cc", ArchiveStorageDiffType::Hash),
+			item("0x01", ArchiveStorageDiffType::Value),
+		];
+		let result = deduplicate_storage_diff_items(items).unwrap();
+
+		let expected = vec![vec![
+			DiffDetails {
+				key: StorageKey(vec![1]),
+				return_type: ArchiveStorageDiffType::Value,
+				child_trie_key: None,
+				child_trie_key_string: None,
+			},
+			DiffDetails {
+				key: StorageKey(vec![1, 0xcc]),
+				return_type: ArchiveStorageDiffType::Hash,
+				child_trie_key: None,
+				child_trie_key_string: None,
+			},
+		]];
+		assert_eq!(result, expected);
 	}
 
 	#[test]
