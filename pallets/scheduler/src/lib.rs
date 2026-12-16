@@ -1360,8 +1360,15 @@ impl<T: Config> Pallet<T> {
 					*executed += 1;
 					slot
 				},
-				// Too heavy for this block but may fit next block, or held back until then.
-				Err((Overweight | Postponed, slot)) => {
+				// Too heavy for this block but may fit next block.
+				Err((Overweight, slot)) => {
+					postponed += 1;
+					slot
+				},
+				// Held back until the next block. Its servicing was charged, so like
+				// `Unavailable` it counts as serviced work for the tasks after it.
+				Err((Postponed, slot)) => {
+					*executed += 1;
 					postponed += 1;
 					slot
 				},
