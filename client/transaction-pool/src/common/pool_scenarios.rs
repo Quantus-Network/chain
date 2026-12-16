@@ -66,6 +66,15 @@ async fn wait_for(condition: impl Fn() -> bool) {
 	.expect("the condition must come to hold")
 }
 
+/// Polls `maintenance`, which a held validation keeps from finishing, until background
+/// revalidation has had the time to end a batch or to run another.
+async fn overlap_revalidation(maintenance: &mut (impl Future<Output = ()> + Unpin)) {
+	// Nothing reports a batch that changes nothing, so this is several times the interval of
+	// background revalidation.
+	let held = tokio::time::timeout(Duration::from_secs(1), maintenance).await;
+	assert!(held.is_err(), "the maintenance must wait for the held validation");
+}
+
 async fn remaining_events(watcher: impl Stream<Item = Status>) -> Vec<Status> {
 	tokio::time::timeout(Duration::from_secs(10), watcher.collect())
 		.await
@@ -201,7 +210,7 @@ pub(crate) async fn skipped_reorg_resubmits_retracted_transactions<P: TestPool>(
 }
 
 /// A reorg validates and resubmits no more retracted transactions than the `capacity` of the
-/// pool, taking them in execution order.
+/// pool's ready queue, taking them in execution order, and reports the rest as dropped.
 pub(crate) async fn reorg_resubmits_within_pool_capacity<P: TestPool>(
 	pool: &P,
 	api: &MockChainApi,
@@ -209,14 +218,61 @@ pub(crate) async fn reorg_resubmits_within_pool_capacity<P: TestPool>(
 ) {
 	let (txs, old_tip, new_tip) = api.reorg(10, 11);
 	let admitted: Vec<_> = txs[..capacity].iter().map(|tx| pool.hash_of(tx)).collect();
+	let first_block = H256::from_low_u64_be(1);
+	let excluded_block = H256::from_low_u64_be(capacity as u64 + 1);
+	let mut resubmitted = watch(pool, txs[0].clone()).await;
+	let excluded = watch(pool, txs[capacity].clone()).await;
 
 	pool.maintain(new_best_block(old_tip)).await;
 	let validations = api.validation_count();
 	pool.maintain(new_best_block(new_tip)).await;
 
 	assert_eq!(api.validation_count() - validations, capacity);
-	assert!(pool.ready().all(|tx| admitted.contains(tx.hash())));
-	assert_ne!(pool.status().ready, 0);
+	assert_eq!(pool.ready().map(|tx| *tx.hash()).collect::<Vec<_>>(), admitted);
+	for status in [
+		TransactionStatus::InBlock((first_block, 0)),
+		TransactionStatus::Retracted(first_block),
+		TransactionStatus::Ready,
+	] {
+		assert_eq!(next_event(&mut resubmitted).await, Some(status));
+	}
+	assert_eq!(
+		remaining_events(excluded).await,
+		vec![
+			TransactionStatus::InBlock((excluded_block, 0)),
+			TransactionStatus::Retracted(excluded_block),
+			TransactionStatus::Dropped,
+		]
+	);
+}
+
+/// A retracted transaction that the pool has no capacity to resubmit is not reported as
+/// dropped if the new fork includes it: its watcher goes on to see it finalized there.
+pub(crate) async fn reorg_beyond_pool_capacity_keeps_reincluded_transaction<P: TestPool>(
+	pool: &P,
+	api: &MockChainApi,
+	capacity: usize,
+) {
+	let (txs, old_tip, _) = api.reorg(capacity as u64 + 2, 0);
+	let reincluded = txs[capacity + 1].clone();
+	let new_tip = H256::from_low_u64_be(capacity as u64 + 3);
+	api.add_block(new_tip, GENESIS, vec![reincluded.clone()]);
+	let watcher = watch(pool, reincluded).await;
+
+	for block in [old_tip, new_tip] {
+		pool.maintain(new_best_block(block)).await;
+	}
+	pool.maintain(finalized(new_tip)).await;
+
+	assert_eq!(
+		remaining_events(watcher).await,
+		vec![
+			TransactionStatus::InBlock((old_tip, 0)),
+			TransactionStatus::Retracted(old_tip),
+			TransactionStatus::InBlock((new_tip, 0)),
+			TransactionStatus::Finalized((new_tip, 0)),
+		]
+	);
 }
 
 /// A transaction waiting for background revalidation when a skipped reorg retracts its block is
@@ -246,10 +302,12 @@ pub(crate) async fn skipped_reorg_moves_pending_revalidation_to_new_best<P: Test
 }
 
 /// A background revalidation batch that is still validating at the old tip, where a transaction
-/// is stale, when a skipped reorg retracts that transaction's block does not remove it.
+/// is stale, when a skipped reorg retracts that transaction's block does not remove it, whether
+/// the batch ends after the reorg or, if `ends_during_reorg`, while the pool is handling it.
 pub(crate) async fn skipped_reorg_outlives_revalidation_at_old_tip<P: TestPool>(
 	pool: &P,
 	api: &MockChainApi,
+	ends_during_reorg: bool,
 ) {
 	let (txs, old_tip, new_tip) = api.reorg(11, 12);
 	let new_fork_block = H256::from_low_u64_be(21);
@@ -266,15 +324,56 @@ pub(crate) async fn skipped_reorg_outlives_revalidation_at_old_tip<P: TestPool>(
 	pool.maintain(new_best_block(old_tip)).await;
 	wait_for(|| api.validation_count() > validations).await;
 
-	pool.maintain(new_best_block(new_tip)).await;
-	let validations = api.validation_count();
-	api.hold_validations_at(None);
-	wait_for(|| {
-		api.validation_count() > validations || pool.ready_transaction(&retracted).is_none()
-	})
-	.await;
+	if ends_during_reorg {
+		// Releases the batch and makes the reorg wait to validate the retracted transactions.
+		api.hold_validations_at(Some(new_tip));
+		let reorg = pool.maintain(new_best_block(new_tip));
+		futures::pin_mut!(reorg);
+		overlap_revalidation(&mut reorg).await;
+		api.hold_validations_at(None);
+		reorg.await;
+	} else {
+		pool.maintain(new_best_block(new_tip)).await;
+		let validations = api.validation_count();
+		api.hold_validations_at(None);
+		wait_for(|| {
+			api.validation_count() > validations || pool.ready_transaction(&retracted).is_none()
+		})
+		.await;
+	}
 
 	assert!(pool.ready_transaction(&retracted).is_some());
+}
+
+/// A background revalidation batch that falls while a block is still being pruned leaves the
+/// block's transactions to the pruning, although they are already stale at that block.
+/// `revalidation` is the pool's background task, started only once the pruning is held.
+pub(crate) async fn revalidation_during_pruning_leaves_block_transactions<P: TestPool>(
+	pool: &P,
+	api: &MockChainApi,
+	revalidation: impl Future<Output = ()> + Send + 'static,
+) {
+	let (parent, block) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+	api.add_block(parent, GENESIS, vec![]);
+	api.add_block(block, parent, vec![xt(1), xt(2)]);
+	let watcher = watch(pool, xt(2)).await;
+
+	// Maintaining the parent queues the transaction for revalidation. Pruning the block then
+	// waits to validate at the parent the transaction that the pool does not know.
+	pool.maintain(new_best_block(parent)).await;
+	api.hold_validations_at(Some(parent));
+	let pruning = pool.maintain(new_best_block(block));
+	futures::pin_mut!(pruning);
+	tokio::spawn(revalidation);
+	overlap_revalidation(&mut pruning).await;
+	api.hold_validations_at(None);
+	pruning.await;
+	pool.maintain(finalized(block)).await;
+
+	assert_eq!(
+		remaining_events(watcher).await,
+		vec![TransactionStatus::InBlock((block, 1)), TransactionStatus::Finalized((block, 1))]
+	);
 }
 
 /// Transactions included in a block report their position in the block body with both `InBlock`

@@ -157,12 +157,10 @@ where
 			true.into(),
 			pool_api.clone(),
 		));
-		let enactment_state =
-			Arc::new(Mutex::new(EnactmentState::new(best_block_hash, finalized_hash)));
 		let (revalidation_queue, background_task) = revalidation::RevalidationQueue::new_background(
 			pool_api.clone(),
 			pool.clone(),
-			enactment_state.clone(),
+			finalized_hash,
 		);
 		(
 			Self {
@@ -172,7 +170,10 @@ where
 				revalidation_strategy: Arc::new(Mutex::new(RevalidationStrategy::Always)),
 				ready_poll: Default::default(),
 				metrics: Default::default(),
-				enactment_state,
+				enactment_state: Arc::new(Mutex::new(EnactmentState::new(
+					best_block_hash,
+					finalized_hash,
+				))),
 			},
 			background_task,
 		)
@@ -196,22 +197,14 @@ where
 			is_validator,
 			pool_api.clone(),
 		));
-		let enactment_state =
-			Arc::new(Mutex::new(EnactmentState::new(best_block_hash, finalized_hash)));
 		let (revalidation_queue, background_task) = match revalidation_type {
-			RevalidationType::Light => (
-				revalidation::RevalidationQueue::new(
-					pool_api.clone(),
-					pool.clone(),
-					enactment_state.clone(),
-				),
-				None,
-			),
+			RevalidationType::Light =>
+				(revalidation::RevalidationQueue::new(pool_api.clone(), pool.clone()), None),
 			RevalidationType::Full => {
 				let (queue, background) = revalidation::RevalidationQueue::new_background(
 					pool_api.clone(),
 					pool.clone(),
-					enactment_state.clone(),
+					finalized_hash,
 				);
 				(queue, Some(background))
 			},
@@ -232,7 +225,10 @@ where
 			})),
 			ready_poll: Arc::new(Mutex::new(ReadyPoll::new(best_block_number))),
 			metrics: PrometheusMetrics::new(prometheus),
-			enactment_state,
+			enactment_state: Arc::new(Mutex::new(EnactmentState::new(
+				best_block_hash,
+				finalized_hash,
+			))),
 		}
 	}
 
@@ -725,9 +721,15 @@ where
 			Some(20u32.into()),
 		);
 
+		// Revalidation must not see the pool partly maintained. Queuing the ready
+		// transactions for it below resumes it.
+		self.revalidation_queue.suspend();
+
 		// We keep track of everything we prune so that later we won't add
 		// transactions with those hashes from the retracted blocks.
 		let mut pruned_log = HashSet::<ExtrinsicHash<PoolApi>>::new();
+		// The transactions that are told of the retraction of their block.
+		let mut retracted_log = Vec::new();
 
 		// If there is a tree route, we use this to prune known tx based on the enacted
 		// blocks. Before pruning enacted transactions, we inform the listeners about
@@ -736,7 +738,7 @@ where
 		// send first the retract and then the prune event.
 		for retracted in tree_route.retracted() {
 			// notify txs awaiting finality that it has been retracted
-			pool.validated_pool().on_block_retracted(retracted.hash);
+			retracted_log.extend(pool.validated_pool().on_block_retracted(retracted.hash));
 		}
 
 		let enacted = if prune_enacted { tree_route.enacted() } else { &[] };
@@ -815,6 +817,14 @@ where
 					target: LOG_TARGET,
 					"Not resubmitting retracted transactions exceeding pool capacity."
 				);
+				// Retraction is not a final status, and nothing else would give them one.
+				let resubmitted = resubmit_transactions
+					.iter()
+					.map(|(_, tx)| pool.hash_of(tx))
+					.collect::<HashSet<_>>();
+				pool.validated_pool().on_dropped(retracted_log.into_iter().filter(|tx_hash| {
+					!pruned_log.contains(tx_hash) && !resubmitted.contains(tx_hash)
+				}));
 			}
 			pool.resubmit_at(
 				&hash_and_number,
@@ -1022,25 +1032,55 @@ mod tests {
 		.await;
 	}
 
+	/// Options of a pool that holds `capacity` transactions, all of them ready.
+	fn capacity(capacity: usize) -> graph::Options {
+		graph::Options {
+			ready: graph::base_pool::Limit { count: capacity, total_bytes: 1024 * 1024 },
+			future: graph::base_pool::Limit { count: 0, total_bytes: 0 },
+			..Default::default()
+		}
+	}
+
 	#[tokio::test]
 	async fn reorg_resubmits_within_pool_capacity() {
-		let limit = graph::base_pool::Limit { count: 2, total_bytes: 1024 * 1024 };
 		let api = Arc::new(MockChainApi::default());
 		let genesis = H256::from_low_u64_be(0);
 		// Background revalidation is left unstarted, so that only the reorg validates.
-		let (pool, _revalidation) = BasicPool::new_test(
-			api.clone(),
-			genesis,
-			genesis,
-			graph::Options { ready: limit.clone(), future: limit, ..Default::default() },
-		);
+		let (pool, _revalidation) = BasicPool::new_test(api.clone(), genesis, genesis, capacity(4));
 		pool_scenarios::reorg_resubmits_within_pool_capacity(&pool, &api, 4).await;
+	}
+
+	#[tokio::test]
+	async fn reorg_beyond_pool_capacity_keeps_reincluded_transaction() {
+		let (pool, api) = test_pool(capacity(2));
+		pool_scenarios::reorg_beyond_pool_capacity_keeps_reincluded_transaction(&pool, &api, 2)
+			.await;
+	}
+
+	#[tokio::test]
+	async fn revalidation_during_pruning_leaves_block_transactions() {
+		let api = Arc::new(MockChainApi::default());
+		let genesis = H256::from_low_u64_be(0);
+		let (pool, revalidation) =
+			BasicPool::new_test(api.clone(), genesis, genesis, Default::default());
+		pool_scenarios::revalidation_during_pruning_leaves_block_transactions(
+			&pool,
+			&api,
+			revalidation,
+		)
+		.await;
 	}
 
 	#[tokio::test]
 	async fn skipped_reorg_outlives_revalidation_at_old_tip() {
 		let (pool, api) = test_pool(Default::default());
-		pool_scenarios::skipped_reorg_outlives_revalidation_at_old_tip(&pool, &api).await;
+		pool_scenarios::skipped_reorg_outlives_revalidation_at_old_tip(&pool, &api, false).await;
+	}
+
+	#[tokio::test]
+	async fn skipped_reorg_outlives_revalidation_ending_during_it() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::skipped_reorg_outlives_revalidation_at_old_tip(&pool, &api, true).await;
 	}
 
 	#[tokio::test]

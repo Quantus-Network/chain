@@ -18,11 +18,8 @@
 
 //! Pool periodic revalidation.
 
-use crate::{
-	common::enactment_state::EnactmentState,
-	graph::{
-		BlockHash, ChainApi, ExtrinsicHash, ValidateTransactionPriority, ValidatedTransaction,
-	},
+use crate::graph::{
+	BlockHash, ChainApi, ExtrinsicHash, ValidateTransactionPriority, ValidatedTransaction,
 };
 use futures::prelude::*;
 use indexmap::IndexMap;
@@ -47,7 +44,9 @@ const LOG_TARGET: &str = "txpool::revalidation";
 
 type Pool<Api> = crate::graph::Pool<Api, ()>;
 
-type SharedEnactmentState<Api> = Arc<Mutex<EnactmentState<<Api as ChainApi>::Block>>>;
+/// The best block that the pool has finished maintaining, at which revalidation runs, or `None`
+/// while the pool is maintaining a block.
+type BestBlock<Api> = Arc<Mutex<Option<BlockHash<Api>>>>;
 
 /// Payload from queue to worker.
 struct WorkerPayload<Api: ChainApi> {
@@ -61,7 +60,7 @@ struct WorkerPayload<Api: ChainApi> {
 struct RevalidationWorker<Api: ChainApi> {
 	api: Arc<Api>,
 	pool: Arc<Pool<Api>>,
-	enactment_state: SharedEnactmentState<Api>,
+	best_block: BestBlock<Api>,
 	block_ordered: BTreeMap<BlockHash<Api>, HashSet<ExtrinsicHash<Api>>>,
 	members: HashMap<ExtrinsicHash<Api>, BlockHash<Api>>,
 }
@@ -70,17 +69,19 @@ impl<Api: ChainApi> Unpin for RevalidationWorker<Api> {}
 
 /// Revalidate batch of transaction.
 ///
-/// Each transaction is validated against the pool's best block, and invalid are
-/// removed from the `pool`, while valid are resubmitted. The pool's transactions
-/// are valid at its best block, so the batch changes nothing if the best block
-/// moves before it is done.
+/// Each transaction is validated against `best_block`, and invalid are
+/// removed from the `pool`, while valid are resubmitted. The batch changes
+/// nothing if the pool maintains a block before it is done.
 async fn batch_revalidate<Api: ChainApi>(
 	pool: Arc<Pool<Api>>,
 	api: Arc<Api>,
-	enactment_state: &Mutex<EnactmentState<Api::Block>>,
+	best_block: &Mutex<Option<BlockHash<Api>>>,
 	batch: impl IntoIterator<Item = ExtrinsicHash<Api>>,
 ) {
-	let at = enactment_state.lock().recent_best_block();
+	let Some(at) = *best_block.lock() else {
+		trace!(target: LOG_TARGET, "Revalidation skipped: pool is maintaining a block.");
+		return;
+	};
 
 	// This conversion should work. Otherwise, for unknown block the revalidation shall be skipped,
 	// all the transactions will be kept in the validated pool, and can be scheduled for
@@ -168,14 +169,10 @@ async fn batch_revalidate<Api: ChainApi>(
 		}
 	}
 
-	// Holding the lock keeps the best block in place while the results are applied.
-	let enactment_state = enactment_state.lock();
-	if enactment_state.recent_best_block() != at {
-		trace!(
-			target: LOG_TARGET,
-			?at,
-			"Revalidation dropped: best block moved."
-		);
+	// Holding the lock keeps the pool from maintaining a block while the results are applied.
+	let best_block = best_block.lock();
+	if *best_block != Some(at) {
+		trace!(target: LOG_TARGET, ?at, "Revalidation dropped: pool maintained a block.");
 		return;
 	}
 
@@ -186,15 +183,11 @@ async fn batch_revalidate<Api: ChainApi>(
 }
 
 impl<Api: ChainApi> RevalidationWorker<Api> {
-	fn new(
-		api: Arc<Api>,
-		pool: Arc<Pool<Api>>,
-		enactment_state: SharedEnactmentState<Api>,
-	) -> Self {
+	fn new(api: Arc<Api>, pool: Arc<Pool<Api>>, best_block: BestBlock<Api>) -> Self {
 		Self {
 			api,
 			pool,
-			enactment_state,
+			best_block,
 			block_ordered: Default::default(),
 			members: Default::default(),
 		}
@@ -295,7 +288,7 @@ impl<Api: ChainApi> RevalidationWorker<Api> {
 					let next_batch = this.prepare_batch();
 					let batch_len = next_batch.len();
 
-					batch_revalidate(this.pool.clone(), this.api.clone(), &this.enactment_state, next_batch).await;
+					batch_revalidate(this.pool.clone(), this.api.clone(), &this.best_block, next_batch).await;
 
 					if batch_len > 0 || this.len() > 0 {
 						trace!(
@@ -311,11 +304,13 @@ impl<Api: ChainApi> RevalidationWorker<Api> {
 				workload = from_queue.next() => {
 					match workload {
 						Some(worker_payload) => {
+							let at = worker_payload.at;
 							this.push(worker_payload);
 
 							if this.members.len() > 0 {
 								trace!(
 									target: LOG_TARGET,
+									?at,
 									transactions = ?this.members,
 									"Updated revalidation queue."
 								);
@@ -339,7 +334,7 @@ impl<Api: ChainApi> RevalidationWorker<Api> {
 pub struct RevalidationQueue<Api: ChainApi> {
 	pool: Arc<Pool<Api>>,
 	api: Arc<Api>,
-	enactment_state: SharedEnactmentState<Api>,
+	best_block: BestBlock<Api>,
 	background: Option<TracingUnboundedSender<WorkerPayload<Api>>>,
 }
 
@@ -348,12 +343,8 @@ where
 	Api: 'static,
 {
 	/// New revalidation queue without background worker.
-	pub fn new(
-		api: Arc<Api>,
-		pool: Arc<Pool<Api>>,
-		enactment_state: SharedEnactmentState<Api>,
-	) -> Self {
-		Self { api, pool, enactment_state, background: None }
+	pub fn new(api: Arc<Api>, pool: Arc<Pool<Api>>) -> Self {
+		Self { api, pool, best_block: Default::default(), background: None }
 	}
 
 	/// New revalidation queue with background worker.
@@ -361,13 +352,14 @@ where
 		api: Arc<Api>,
 		pool: Arc<Pool<Api>>,
 		interval: Duration,
-		enactment_state: SharedEnactmentState<Api>,
+		best_block: BlockHash<Api>,
 	) -> (Self, Pin<Box<dyn Future<Output = ()> + Send>>) {
 		let (to_worker, from_queue) = tracing_unbounded("mpsc_revalidation_queue", 100_000);
 
-		let worker = RevalidationWorker::new(api.clone(), pool.clone(), enactment_state.clone());
+		let best_block = Arc::new(Mutex::new(Some(best_block)));
+		let worker = RevalidationWorker::new(api.clone(), pool.clone(), best_block.clone());
 
-		let queue = Self { api, pool, enactment_state, background: Some(to_worker) };
+		let queue = Self { api, pool, best_block, background: Some(to_worker) };
 
 		(queue, worker.run(from_queue, interval).boxed())
 	}
@@ -376,12 +368,19 @@ where
 	pub fn new_background(
 		api: Arc<Api>,
 		pool: Arc<Pool<Api>>,
-		enactment_state: SharedEnactmentState<Api>,
+		best_block: BlockHash<Api>,
 	) -> (Self, Pin<Box<dyn Future<Output = ()> + Send>>) {
-		Self::new_with_interval(api, pool, BACKGROUND_REVALIDATION_INTERVAL, enactment_state)
+		Self::new_with_interval(api, pool, BACKGROUND_REVALIDATION_INTERVAL, best_block)
 	}
 
-	/// Queue some transaction for later revalidation.
+	/// Stops revalidation, and drops the results of a batch that is being validated, until
+	/// [`Self::revalidate_later`] resumes it. The pool calls this before it maintains a block.
+	pub fn suspend(&self) {
+		*self.best_block.lock() = None;
+	}
+
+	/// Queue some transaction for later revalidation at `at`, the block that the pool has
+	/// finished maintaining.
 	///
 	/// If queue configured with background worker, this will return immediately.
 	/// If queue configured without background worker, this will resolve after
@@ -399,6 +398,8 @@ where
 			);
 		}
 
+		*self.best_block.lock() = Some(at);
+
 		if let Some(ref to_worker) = self.background {
 			if let Err(error) = to_worker.unbounded_send(WorkerPayload { at, transactions }) {
 				warn!(
@@ -414,7 +415,7 @@ where
 			);
 			let pool = self.pool.clone();
 			let api = self.api.clone();
-			batch_revalidate(pool, api, &self.enactment_state, transactions).await
+			batch_revalidate(pool, api, &self.best_block, transactions).await
 		}
 	}
 }
@@ -428,7 +429,6 @@ mod tests {
 		TimedTransactionSource,
 	};
 	use futures::executor::block_on;
-	use sc_transaction_pool_api::ChainEvent;
 	use substrate_test_runtime::{AccountId, Transfer, H256};
 	use substrate_test_runtime_client::Sr25519Keyring::{Alice, Bob};
 
@@ -440,10 +440,7 @@ mod tests {
 			true.into(),
 			api.clone(),
 		));
-		let han_of_block0 = api.expect_hash_and_number(0);
-		let enactment_state =
-			Arc::new(Mutex::new(EnactmentState::new(han_of_block0.hash, han_of_block0.hash)));
-		let queue = Arc::new(RevalidationQueue::new(api.clone(), pool.clone(), enactment_state));
+		let queue = Arc::new(RevalidationQueue::new(api.clone(), pool.clone()));
 
 		let uxt = uxt(Transfer {
 			from: Alice.into(),
@@ -451,6 +448,8 @@ mod tests {
 			amount: 5,
 			nonce: 0,
 		});
+
+		let han_of_block0 = api.expect_hash_and_number(0);
 
 		let uxt_hash = block_on(pool.submit_one(
 			&han_of_block0,
@@ -476,11 +475,7 @@ mod tests {
 			true.into(),
 			api.clone(),
 		));
-		let han_of_block0 = api.expect_hash_and_number(0);
-		let enactment_state =
-			Arc::new(Mutex::new(EnactmentState::new(han_of_block0.hash, han_of_block0.hash)));
-		let queue =
-			Arc::new(RevalidationQueue::new(api.clone(), pool.clone(), enactment_state.clone()));
+		let queue = Arc::new(RevalidationQueue::new(api.clone(), pool.clone()));
 
 		let uxt0 = uxt(Transfer {
 			from: Alice.into(),
@@ -495,6 +490,7 @@ mod tests {
 			nonce: 1,
 		});
 
+		let han_of_block0 = api.expect_hash_and_number(0);
 		let unknown_block = H256::repeat_byte(0x13);
 
 		let source = TimedTransactionSource::new_external(false);
@@ -516,9 +512,6 @@ mod tests {
 		assert_eq!(pool.validated_pool().status().ready, 2);
 
 		// revalidation shall be skipped for unknown block:
-		enactment_state
-			.lock()
-			.force_update(&ChainEvent::NewBestBlock { hash: unknown_block, tree_route: None });
 		block_on(queue.revalidate_later(unknown_block, uxt_hashes));
 		// no revalidation shall be done
 		assert_eq!(api.validation_requests().len(), 4);
