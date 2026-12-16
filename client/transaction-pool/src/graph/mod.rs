@@ -39,14 +39,10 @@ pub mod watcher;
 
 pub use self::pool::{
 	BlockHash, ChainApi, ExtrinsicFor, ExtrinsicHash, NumberFor, Options, Pool, RawExtrinsicFor,
-	TransactionFor, ValidateTransactionPriority, ValidatedTransactionFor,
+	ValidateTransactionPriority,
 };
-pub use validated_pool::{
-	BaseSubmitOutcome, EventDispatcher, IsValidator, ValidatedPoolSubmitOutcome,
-	ValidatedTransaction,
-};
+pub use validated_pool::{IsValidator, ValidatedPoolSubmitOutcome, ValidatedTransaction};
 
-pub(crate) use self::pool::CheckBannedBeforeVerify;
 pub(crate) use listener::EventHandler;
 
 #[cfg(doc)]

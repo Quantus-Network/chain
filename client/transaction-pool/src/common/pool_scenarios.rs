@@ -16,12 +16,10 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! End-to-end scenarios shared by the single-state and fork-aware pool tests.
+//! End-to-end scenarios for the pool tests.
 
 use super::mock_api::{signed_xt, xt, Extrinsic, MockChainApi, TestBlock, INVALID_CALL_THRESHOLD};
-use crate::{
-	api::rpc_submission, fork_aware_txpool::TXMEMPOOL_REVALIDATION_PERIOD, ValidationBudget,
-};
+use crate::{api::rpc_submission, ValidationBudget};
 use futures::{Stream, StreamExt};
 use sc_transaction_pool_api::{
 	ChainEvent, InPoolTransaction, MaintainedTransactionPool, TransactionSource, TransactionStatus,
@@ -76,19 +74,15 @@ async fn watch<P: TestPool>(pool: &P, xt: Extrinsic) -> Watcher<P> {
 
 /// A watched transaction pruned by a block holding a different transaction with the same tag was
 /// never included: it must not be reported `InBlock` and ends with `Invalid` instead of staying at
-/// `Ready`. The finalized block lies beyond the mempool revalidation period so the fork-aware pool
-/// revalidates its mempool.
+/// `Ready`.
 pub(crate) async fn replaced_transaction_ends_invalid<P: TestPool>(pool: &P, api: &MockChainApi) {
 	let block = H256::from_low_u64_be(1);
-	let finalized_block = H256::from_low_u64_be(TXMEMPOOL_REVALIDATION_PERIOD + 2);
 	let replaced = signed_xt(1, 1);
 	api.add_block(block, GENESIS, vec![signed_xt(1, 2)]);
-	api.add_block(finalized_block, block, vec![]);
 
 	let watcher = watch(pool, replaced).await;
 
 	pool.maintain(new_best_block(block)).await;
-	pool.maintain(finalized(finalized_block)).await;
 
 	assert_eq!(remaining_events(watcher).await, vec![TransactionStatus::Invalid]);
 }

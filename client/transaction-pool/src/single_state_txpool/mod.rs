@@ -22,5 +22,4 @@ mod metrics;
 mod revalidation;
 pub(crate) mod single_state_txpool;
 
-pub(crate) use single_state_txpool::prune_known_txs_for_block;
 pub use single_state_txpool::{BasicPool, RevalidationType};

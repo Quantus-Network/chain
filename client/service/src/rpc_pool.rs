@@ -66,8 +66,7 @@ pub const DEFAULT_UNSIGNED_RPC_BURST: u32 = 8;
 pub const DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Burst of validations that one RPC caller may spend of [`DEFAULT_UNSIGNED_RPC_BURST`]: a
-/// quarter. The pool validates a submission once per active view, so with two views or more a
-/// caller whose submission fails in each has to wait before its next one.
+/// quarter.
 pub const DEFAULT_UNSIGNED_RPC_BURST_PER_CALLER: u32 = 2;
 
 /// Refill interval per token of one RPC caller: a quarter of the rate of
