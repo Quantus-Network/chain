@@ -1,17 +1,19 @@
 //! A high-security account can only move funds through `schedule_transfer`, which
-//! always lands in the scheduler agenda at `now + delay`. Anyone can fill that
-//! agenda's `LOWEST_PRIORITY` slots in advance with one-unit one-time transfers.
-//! The transfer then cannot be scheduled, which is a public-chain availability
-//! property, but a doomed attempt must not be included: included, it pays a fee
-//! and spends one of the account's sixteen daily quota slots, and sixteen of them
-//! lock the account out of every extrinsic for a day after the attacker stops.
+//! aims at the scheduler agenda at `now + delay`. Anyone can fill that agenda's
+//! `LOWEST_PRIORITY` slots in advance with one-unit one-time transfers, and the
+//! agendas the transfer would slide to after it. A transfer included with all of
+//! them full pays a fee and spends one of the account's sixteen daily quota slots,
+//! and sixteen of them lock the account out of every extrinsic for a day after
+//! the attacker stops.
 //!
-//! `ReversibleTransactionExtension::validate` therefore rejects the extrinsic
+//! `ReversibleTransactionExtension::validate` therefore admits the extrinsic only
+//! while the agenda at `now + delay` itself has room, and otherwise rejects it
 //! before `prepare` records the quota. Everything here goes through
 //! `Executive::apply_extrinsic`, and `Executive::validate_transaction` for what
 //! the pool sees, with real signed extrinsics.
 
 use super::high_security_tip::{bogus_cancel, funded_ext, pair, signed_call};
+use codec::Encode;
 use frame_support::{
 	assert_ok,
 	pallet_prelude::{InvalidTransaction, TransactionValidityError},
@@ -20,8 +22,9 @@ use frame_support::{
 use pallet_reversible_transfers::{HighSecurityTxQuota, PendingTransfersBySender};
 use qp_scheduler::{BlockNumberOrTimestamp, DispatchTime};
 use quantus_runtime::{
-	transaction_extensions::HIGH_SECURITY_AGENDA_FULL, Balances, Executive, ReversibleTransfers,
-	Runtime, RuntimeCall, RuntimeOrigin, System, UncheckedExtrinsic, TARGET_BLOCK_TIME_MS, UNIT,
+	transaction_extensions::HIGH_SECURITY_AGENDA_FULL, Balances, Executive, Multisig,
+	ReversibleTransfers, Runtime, RuntimeCall, RuntimeOrigin, System, UncheckedExtrinsic,
+	TARGET_BLOCK_TIME_MS, UNIT,
 };
 use sp_core::{Pair, H256};
 use sp_runtime::{
@@ -494,5 +497,59 @@ fn full_agenda_of_a_block_delay_is_rejected_by_the_pool_too() {
 		System::set_block_number(System::block_number() + 1);
 		assert_eq!(Executive::apply_extrinsic(xt).unwrap_err(), agenda_full());
 		assert_untouched(&victim, free_before, 0);
+	});
+}
+
+/// The agenda gate never sees a high-security multisig's transfer: the executor
+/// signs `Multisig::execute`, which removes the approved proposal before it
+/// dispatches the transfer as the multisig. With the multisig's target agenda
+/// full, the transfer slides to the next one instead of failing and leaving the
+/// consumed proposal with nothing scheduled.
+#[test]
+fn high_security_multisig_transfer_slides_past_a_full_agenda() {
+	let executor_pair = pair();
+	let executor = executor_pair.public().into_account();
+	funded_ext(&executor, false).execute_with(|| {
+		let signers = vec![executor.clone(), crate::common::TestCommons::account_id(1)];
+		assert_ok!(Multisig::create_multisig(
+			RuntimeOrigin::signed(executor.clone()),
+			signers.clone(),
+			1,
+			0,
+		));
+		let multisig = pallet_multisig::Pallet::<Runtime>::derive_multisig_address(&signers, 1, 0);
+		Balances::make_free_balance_be(&multisig, 10 * UNIT);
+		assert_ok!(ReversibleTransfers::set_high_security(
+			RuntimeOrigin::signed(multisig.clone()),
+			BlockNumberOrTimestamp::BlockNumber(5),
+			crate::common::TestCommons::account_id(2),
+		));
+		assert_ok!(Multisig::propose(
+			RuntimeOrigin::signed(executor.clone()),
+			multisig.clone(),
+			schedule_transfer().encode().try_into().unwrap(),
+			System::block_number() + 100,
+		));
+		fill_victim_agenda(&multisig, 0);
+		let full_agenda = victim_agenda(&multisig);
+
+		let execute = RuntimeCall::Multisig(pallet_multisig::Call::execute {
+			multisig_address: multisig.clone(),
+			proposal_id: 0,
+			call: Box::new(schedule_transfer()),
+		});
+		let xt = signed_call(&executor_pair, executor.clone(), execute, 0, 0);
+		assert_ok!(Executive::apply_extrinsic(xt).expect("the executor is not gated"));
+
+		assert!(pallet_multisig::Proposals::<Runtime>::get(&multisig, 0).is_none());
+		let tx_id = PendingTransfersBySender::<Runtime>::get(&multisig)[0];
+		let schedule_id = ReversibleTransfers::make_schedule_id(&tx_id).unwrap();
+		let BlockNumberOrTimestamp::BlockNumber(full_block) = full_agenda else {
+			panic!("the multisig's delay is block-based: {full_agenda:?}");
+		};
+		assert_eq!(
+			pallet_scheduler::Pallet::<Runtime>::agenda_of(&schedule_id),
+			Some(BlockNumberOrTimestamp::BlockNumber(full_block + 1))
+		);
 	});
 }

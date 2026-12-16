@@ -33,9 +33,9 @@ pub const HIGH_SECURITY_EXTRINSIC_TOO_LARGE: u8 = 4;
 /// would cost more than `MAX_HIGH_SECURITY_INCLUSION_FEE` at zero tip.
 pub const HIGH_SECURITY_FEE_LIMIT_EXCEEDED: u8 = 5;
 
-/// `InvalidTransaction::Custom` code when a high-security signer's
-/// `schedule_transfer` would fail because the scheduler agenda at
-/// `now + delay` has no `LOWEST_PRIORITY` slot left for it.
+/// `InvalidTransaction::Custom` code when the scheduler agenda at `now + delay`
+/// has no `LOWEST_PRIORITY` slot left for a high-security signer's
+/// `schedule_transfer`.
 pub const HIGH_SECURITY_AGENDA_FULL: u8 = 6;
 
 /// Transaction extension for reversible accounts
@@ -185,11 +185,14 @@ impl<T: pallet_reversible_transfers::Config + Send + Sync + alloc::fmt::Debug>
 			)));
 		}
 
-		// A high-security transfer can only land in the agenda at `now + delay`,
-		// whose `LOWEST_PRIORITY` slots anyone can fill in advance with one-time
-		// transfers. Included, a transfer that cannot be scheduled pays its fee
-		// and spends a quota slot for nothing, and sixteen such attempts lock
-		// the account out for a day. Rejected here it costs the signer nothing,
+		// A high-security transfer aims at the agenda at `now + delay`, whose
+		// `LOWEST_PRIORITY` slots anyone can fill in advance with one-time
+		// transfers. The pallet slides a transfer past a full agenda, but only
+		// a bounded number of agendas, which can be filled the same way:
+		// included with all of them full, the transfer pays its fee and spends
+		// a quota slot for nothing, and sixteen such attempts lock the account
+		// out for a day. This gate admits a transfer only while its first
+		// agenda has room. Rejected here it costs the signer nothing,
 		// and the quota keeps bounding fee drain from a stolen key because no
 		// fee is paid. `cancel` and `recover_funds` take no agenda slot; walked
 		// in dispatch order, each pending transfer they remove from that same

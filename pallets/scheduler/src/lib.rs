@@ -1772,6 +1772,22 @@ impl<T: Config>
 		}
 		when.as_block_number().ok_or(DispatchError::Unavailable)
 	}
+
+	fn following_agenda(
+		when: DispatchTime<BlockNumberFor<T>, T::Moment>,
+	) -> DispatchTime<BlockNumberFor<T>, T::Moment> {
+		match when {
+			DispatchTime::At(block) => DispatchTime::At(block.saturating_add(One::one())),
+			DispatchTime::After(BlockNumberOrTimestamp::BlockNumber(blocks)) =>
+				DispatchTime::After(BlockNumberOrTimestamp::BlockNumber(
+					blocks.saturating_add(One::one()),
+				)),
+			DispatchTime::After(BlockNumberOrTimestamp::Timestamp(target)) =>
+				DispatchTime::After(BlockNumberOrTimestamp::Timestamp(
+					target.saturating_add(T::TimestampBucketSize::get()),
+				)),
+		}
+	}
 }
 
 /// Maps a pallet error to an `schedule::v3` error.

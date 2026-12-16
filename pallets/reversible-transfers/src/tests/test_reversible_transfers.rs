@@ -1,8 +1,8 @@
 use crate::tests::mock::*; // Import mock runtime and types
 use crate::*; // Import items from parent module (lib.rs)
 use frame_support::{
-	assert_err, assert_ok,
-	traits::{fungible::InspectHold, Time},
+	assert_err, assert_noop, assert_ok,
+	traits::{fungible::InspectHold, schedule::LOWEST_PRIORITY, Time},
 };
 use pallet_scheduler::Agenda;
 use qp_scheduler::{BlockNumberOrTimestamp, ScheduleNamed};
@@ -1952,16 +1952,15 @@ fn scheduled_transfers_cannot_crowd_out_high_priority_tasks() {
 		}
 		assert_eq!(Agenda::<Test>::get(execute_block).len() as u32, max - reserved);
 
-		// Further transfers targeting the same block are rejected.
-		assert_err!(
-			ReversibleTransfers::schedule_transfer_with_delay(
-				RuntimeOrigin::signed(sender.clone()),
-				recipient.clone(),
-				amount,
-				delay,
-			),
-			Error::<Test>::SchedulingFailed
-		);
+		// A further transfer targeting the same block slides to the next one.
+		assert_ok!(ReversibleTransfers::schedule_transfer_with_delay(
+			RuntimeOrigin::signed(sender.clone()),
+			recipient.clone(),
+			amount,
+			delay,
+		));
+		assert_eq!(Agenda::<Test>::get(execute_block).len() as u32, max - reserved);
+		assert_eq!(Agenda::<Test>::get(agenda_after(execute_block, 1)).len(), 1);
 
 		// A high-priority task (governance enactment is scheduled at priority 63) still
 		// fits into the reserved headroom of the same block.
@@ -1972,4 +1971,84 @@ fn scheduled_transfers_cannot_crowd_out_high_priority_tasks() {
 			Box::new(RuntimeCall::System(frame_system::Call::remark { remark: vec![] })),
 		));
 	});
+}
+
+/// The agenda `agendas` after `first`.
+fn agenda_after(
+	first: BlockNumberOrTimestamp<u64, u64>,
+	agendas: u64,
+) -> BlockNumberOrTimestamp<u64, u64> {
+	match first {
+		BlockNumberOrTimestamp::BlockNumber(block) =>
+			BlockNumberOrTimestamp::BlockNumber(block + agendas),
+		BlockNumberOrTimestamp::Timestamp(bucket) =>
+			BlockNumberOrTimestamp::Timestamp(bucket + agendas * TimestampBucketSize::get()),
+	}
+}
+
+/// Anyone can fill the agenda a high-security account's transfers target with
+/// one-time transfers. The account's transfer then slides to the first later agenda
+/// with room, for block and timestamp delays alike, and fails only once the
+/// `MAX_SCHEDULE_RETRIES` agendas after the target are full as well.
+#[test]
+fn transfer_slides_past_full_agendas() {
+	for delay in [
+		BlockNumberOrTimestamp::BlockNumber(10),
+		BlockNumberOrTimestamp::Timestamp(10 * TimestampBucketSize::get()),
+	] {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			let victim = charlie();
+			assert_ok!(ReversibleTransfers::set_high_security(
+				RuntimeOrigin::signed(victim.clone()),
+				delay,
+				bob(),
+			));
+			let schedule = || {
+				ReversibleTransfers::schedule_transfer(
+					RuntimeOrigin::signed(victim.clone()),
+					ferdie(),
+					100,
+				)
+			};
+			let target =
+				Scheduler::agenda_for(ReversibleTransfers::dispatch_time_for(&delay)).unwrap();
+			let last = agenda_after(target, MAX_SCHEDULE_RETRIES.into());
+			let capacity = Scheduler::agenda_capacity(LOWEST_PRIORITY);
+
+			// Aimed at the target, the filler transfers slide into the agendas after it.
+			for transfer in 0..MAX_SCHEDULE_RETRIES * capacity {
+				let filler = account_id(100 + (transfer / MaxPendingPerAccount::get()) as u8);
+				assert_ok!(ReversibleTransfers::schedule_transfer_with_delay(
+					RuntimeOrigin::signed(filler.clone()),
+					filler,
+					1,
+					delay,
+				));
+			}
+			assert_eq!(Scheduler::free_slots_in(last, LOWEST_PRIORITY), capacity);
+
+			assert_ok!(schedule());
+			let tx_id = PendingTransfersBySender::<Test>::get(&victim)[0];
+			let schedule_id = ReversibleTransfers::make_schedule_id(&tx_id).unwrap();
+			assert_eq!(Scheduler::agenda_of(&schedule_id), Some(last));
+			let execute_at = System::events()
+				.into_iter()
+				.rev()
+				.find_map(|record| match record.event {
+					RuntimeEvent::ReversibleTransfers(Event::TransactionScheduled {
+						execute_at,
+						..
+					}) => Some(execute_at),
+					_ => None,
+				})
+				.unwrap();
+			assert_eq!(Scheduler::agenda_for(execute_at), Some(last));
+
+			for _ in 1..capacity {
+				assert_ok!(schedule());
+			}
+			assert_noop!(schedule(), Error::<Test>::SchedulingFailed);
+		});
+	}
 }

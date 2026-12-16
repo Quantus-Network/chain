@@ -815,7 +815,7 @@ impl HighSecurityConfig {
 	/// to dispatch subtracts each pending transfer it removes from that same agenda.
 	/// A guardian's atomic `batch_all([cancel, schedule_transfer])` at capacity is
 	/// therefore admitted, while `[schedule_transfer, cancel]` is not: in that order
-	/// the schedule really would fail at dispatch. A pending transfer is credited
+	/// the schedule finds the agenda full. A pending transfer is credited
 	/// once however often the batch names it. Always true for a call that schedules
 	/// nothing, which is then not walked at all.
 	///
@@ -827,7 +827,7 @@ impl HighSecurityConfig {
 	///
 	/// A credit is a prediction of what the dispatch will remove; a credit that does
 	/// not materialise (a hold release fails inside `recover_funds`) only means the
-	/// signer's own extrinsic is included and fails as it would have before.
+	/// signer's own extrinsic is included and meets the full agenda at dispatch.
 	pub fn agenda_fits(
 		who: &AccountId,
 		call: &RuntimeCall,

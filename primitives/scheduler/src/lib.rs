@@ -204,6 +204,13 @@ pub trait ScheduleNamed<BlockNumber, Moment, Call, Origin> {
 
 	/// Get the approximate dispatch block number for a task with a name.
 	fn next_dispatch_time(id: TaskName) -> Result<BlockNumber, DispatchError>;
+
+	/// The dispatch time that resolves to the agenda right after the one `when` resolves
+	/// to: the next block, or the next timestamp bucket. Lets a caller whose
+	/// `schedule_named` failed with `DispatchError::Exhausted` slide its task forward.
+	fn following_agenda(
+		when: DispatchTime<BlockNumber, Moment>,
+	) -> DispatchTime<BlockNumber, Moment>;
 }
 
 #[cfg(test)]

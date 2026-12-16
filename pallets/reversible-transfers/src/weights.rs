@@ -84,6 +84,17 @@ fn execute_transfer_weight(
 		.saturating_add(db.writes(EXECUTE_TRANSFER_BASE_WRITES.saturating_add(tree_writes)))
 }
 
+/// What `schedule_transfer` costs on top of its benchmark, which schedules into an empty
+/// agenda, when it slides past [`crate::MAX_SCHEDULE_RETRIES`] full ones: each is one more
+/// `Scheduler::Agenda` read (proof `added: 12493`) and a decode of its tasks, priced at
+/// the per-task slope of `pallet_scheduler`'s `schedule` benchmark for all
+/// `MaxScheduledPerBlock` (50) tasks.
+fn schedule_retries_weight(db: RuntimeDbWeight) -> Weight {
+	Weight::from_parts(16_000_000, 12493)
+		.saturating_add(db.reads(1))
+		.saturating_mul(crate::MAX_SCHEDULE_RETRIES.into())
+}
+
 /// Weights for `pallet_reversible_transfers` using the Substrate node and recommended hardware.
 ///
 /// `execute_transfer` records a wormhole proof (ZK-tree leaf append); that component
@@ -128,6 +139,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		Weight::from_parts(53_000_000, 13483)
 			.saturating_add(T::DbWeight::get().reads(7_u64))
 			.saturating_add(T::DbWeight::get().writes(6_u64))
+			.saturating_add(schedule_retries_weight(T::DbWeight::get()))
 	}
 	/// Storage: `ReversibleTransfers::PendingTransfers` (r:1 w:1)
 	/// Proof: `ReversibleTransfers::PendingTransfers` (`max_values`: None, `max_size`: Some(165), added: 2640, mode: `MaxEncodedLen`)
@@ -252,6 +264,7 @@ impl WeightInfo for () {
 		Weight::from_parts(53_000_000, 13483)
 			.saturating_add(RocksDbWeight::get().reads(7_u64))
 			.saturating_add(RocksDbWeight::get().writes(6_u64))
+			.saturating_add(schedule_retries_weight(RocksDbWeight::get()))
 	}
 	/// Storage: `ReversibleTransfers::PendingTransfers` (r:1 w:1)
 	/// Proof: `ReversibleTransfers::PendingTransfers` (`max_values`: None, `max_size`: Some(165), added: 2640, mode: `MaxEncodedLen`)

@@ -125,6 +125,10 @@ impl<T: Config> Pallet<T> {
 	}
 }
 
+/// How many agendas past the one it targets a scheduled transfer may slide while each
+/// agenda before has no `LOWEST_PRIORITY` slot left.
+pub const MAX_SCHEDULE_RETRIES: u32 = 16;
+
 /// Type alias for this config's `BlockNumberOrTimestamp`.
 pub type BlockNumberOrTimestampOf<T> =
 	BlockNumberOrTimestamp<BlockNumberFor<T>, <T as Config>::Moment>;
@@ -979,7 +983,7 @@ pub mod pallet {
 			log::debug!(target: "reversible-transfers", "Reversible transfer scheduled with delay: {delay:?}");
 			log::debug!(target: "reversible-transfers", "Reversible transfer tx_id: {tx_id:?}");
 
-			let dispatch_time = Self::dispatch_time_for(&delay);
+			let mut dispatch_time = Self::dispatch_time_for(&delay);
 			log::debug!(target: "reversible-transfers", "Now time: {:?}", T::TimeProvider::now());
 			log::debug!(target: "reversible-transfers", "dispatch_time: {dispatch_time:?}");
 
@@ -1009,14 +1013,26 @@ pub mod pallet {
 			// headroom above that priority, preventing user transfers from filling a
 			// block's agenda and censoring e.g. governance enactment scheduled at a
 			// deterministic block.
-			T::Scheduler::schedule_named(
-				schedule_id,
-				dispatch_time,
-				frame_support::traits::schedule::LOWEST_PRIORITY,
-				frame_support::dispatch::RawOrigin::Signed(Self::account_id()).into(),
-				bounded_call,
-			)
-			.map_err(|e| {
+			//
+			// Those `LOWEST_PRIORITY` slots can themselves be filled in advance, so a
+			// transfer whose agenda is full slides to the first of the following
+			// `MAX_SCHEDULE_RETRIES` agendas that has room. Sliding only lengthens the
+			// delay, leaving the guardian more time to cancel, never less.
+			let mut retries = 0..MAX_SCHEDULE_RETRIES;
+			let scheduled = loop {
+				match T::Scheduler::schedule_named(
+					schedule_id,
+					dispatch_time,
+					frame_support::traits::schedule::LOWEST_PRIORITY,
+					frame_support::dispatch::RawOrigin::Signed(Self::account_id()).into(),
+					bounded_call.clone(),
+				) {
+					Err(DispatchError::Exhausted) if retries.next().is_some() =>
+						dispatch_time = T::Scheduler::following_agenda(dispatch_time),
+					outcome => break outcome,
+				}
+			};
+			scheduled.map_err(|e| {
 				log::error!("Failed to schedule transaction: {e:?}");
 				Error::<T>::SchedulingFailed
 			})?;
