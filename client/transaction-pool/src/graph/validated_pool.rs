@@ -44,7 +44,7 @@ use super::{
 	pool::{
 		BlockHash, ChainApi, EventStream, ExtrinsicFor, ExtrinsicHash, Options, TransactionFor,
 	},
-	rotator::{BanReason, PoolRotator},
+	rotator::PoolRotator,
 	watcher::Watcher,
 };
 
@@ -171,31 +171,7 @@ pub struct ValidatedPool<B: ChainApi, L: EventHandler<B>> {
 	enforce_limits_stats: SyncDurationSlidingStats,
 }
 
-impl<B: ChainApi, L: EventHandler<B>> Clone for ValidatedPool<B, L> {
-	fn clone(&self) -> Self {
-		Self {
-			api: self.api.clone(),
-			is_validator: self.is_validator.clone(),
-			options: self.options.clone(),
-			event_dispatcher: Default::default(),
-			pool: RwLock::from(self.pool.read().clone()),
-			import_notification_sinks: Default::default(),
-			rotator: self.rotator.clone(),
-			enforce_limits_stats: self.enforce_limits_stats.clone(),
-		}
-	}
-}
-
 impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
-	pub fn deep_clone_with_event_handler(&self, event_handler: L) -> Self {
-		Self {
-			event_dispatcher: RwLock::new(EventDispatcher::new_with_event_handler(Some(
-				event_handler,
-			))),
-			..self.clone()
-		}
-	}
-
 	/// Create a new transaction pool with statically sized rotator.
 	pub fn new_with_staticly_sized_rotator(
 		options: Options,
@@ -265,17 +241,8 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 	}
 
 	/// Bans given set of hashes.
-	pub fn ban(
-		&self,
-		now: &Instant,
-		hashes: impl IntoIterator<Item = ExtrinsicHash<B>>,
-		reason: BanReason,
-	) {
-		self.rotator.ban(now, hashes, reason)
-	}
-
-	pub fn unban_if_validation(&self, hash: &ExtrinsicHash<B>) -> bool {
-		self.rotator.unban_if_validation(hash)
+	pub fn ban(&self, now: &Instant, hashes: impl IntoIterator<Item = ExtrinsicHash<B>>) {
+		self.rotator.ban(now, hashes)
 	}
 
 	/// Returns true if transaction with given hash is currently banned from the pool.
@@ -386,8 +353,7 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 					?error,
 					"ValidatedPool::submit_one invalid"
 				);
-				self.rotator
-					.ban(&Instant::now(), std::iter::once(tx_hash), BanReason::Validation);
+				self.rotator.ban(&Instant::now(), std::iter::once(tx_hash));
 				Err(error)
 			},
 			ValidatedTransaction::Unknown(tx_hash, error) => {
@@ -429,11 +395,7 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 					.map(|x| x.hash)
 					.collect::<HashSet<_>>();
 				// ban all removed transactions
-				self.rotator.ban(
-					&Instant::now(),
-					removed.iter().copied(),
-					BanReason::LimitsEnforced,
-				);
+				self.rotator.ban(&Instant::now(), removed.iter().copied());
 				removed
 			};
 			if !removed.is_empty() {
@@ -489,7 +451,7 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 				}
 			},
 			ValidatedTransaction::Invalid(hash, err) => {
-				self.rotator.ban(&Instant::now(), std::iter::once(hash), BanReason::Validation);
+				self.rotator.ban(&Instant::now(), std::iter::once(hash));
 				Err(err)
 			},
 			ValidatedTransaction::Unknown(_, err) => Err(err),
@@ -695,9 +657,7 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 
 		// Resubmit pruned transactions back to the pool. Tag-based pruning may over-prune
 		// (removing dependents in the subtree), so still-valid collateral txs need to be
-		// re-added. In the fork-aware pool this is likely redundant — `update_view_with_mempool`
-		// resubmits everything from the mempool right after pruning — and could be removed in
-		// the future.
+		// re-added.
 		let results = self.submit(pruned_xts);
 
 		let known_imported: HashSet<_> = known_imported_hashes.clone().into_iter().collect();
@@ -870,21 +830,6 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 		self.event_dispatcher.write().retracted(block_hash)
 	}
 
-	/// Resends ready and future events for all the ready and future transactions that are already
-	/// in the pool.
-	///
-	/// Intended to be called after cloning the instance of `ValidatedPool`.
-	pub fn retrigger_notifications(&self) {
-		let pool = self.pool.read();
-		let mut event_dispatcher = self.event_dispatcher.write();
-		pool.ready().for_each(|r| {
-			event_dispatcher.ready(&r.hash, None);
-		});
-		pool.futures().for_each(|f| {
-			event_dispatcher.future(&f.hash);
-		});
-	}
-
 	/// Removes a transaction subtree from the pool, starting from the given transaction hash.
 	///
 	/// This function traverses the dependency graph of transactions and removes the specified
@@ -910,7 +855,7 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 	{
 		// temporarily ban removed transactions if requested
 		if ban_transactions {
-			self.rotator.ban(&Instant::now(), hashes.iter().cloned(), BanReason::Validation);
+			self.rotator.ban(&Instant::now(), hashes.iter().cloned());
 		};
 		let removed = self.pool.write().remove_subtree(hashes);
 

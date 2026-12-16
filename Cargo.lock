@@ -9382,11 +9382,9 @@ dependencies = [
  "futures",
  "futures-timer",
  "indexmap",
- "itertools 0.11.0",
  "linked-hash-map",
  "parity-scale-codec",
  "parking_lot",
- "rstest",
  "sc-client-api",
  "sc-transaction-pool-api",
  "sc-utils",
@@ -9402,7 +9400,6 @@ dependencies = [
  "substrate-prometheus-endpoint",
  "thiserror 2.0.18",
  "tokio",
- "tokio-stream",
  "tracing",
 ]
 

@@ -174,10 +174,10 @@ impl ValidationBudget {
 	/// ended, the allowance of `caller` covers one, and `caller` has no other submission
 	/// admitted.
 	///
-	/// The pool validates a submission once per active view. Those validations take turns with
-	/// the ones of all other admitted submissions. The submission holds one validation of the
-	/// budget from its admission, and each of its validations beyond the first holds one more
-	/// from when it is scheduled, past the burst if need be.
+	/// The validations of the submission take turns with the ones of all other admitted
+	/// submissions. The submission holds one validation of the budget from its admission, and
+	/// each of its validations beyond the first holds one more from when it is scheduled, past
+	/// the burst if need be.
 	///
 	/// A submission that ends without a validation spends the one it holds, as does dropping
 	/// the returned future. A validation that has reached a worker keeps its turn until it

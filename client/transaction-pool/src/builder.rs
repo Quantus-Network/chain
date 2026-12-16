@@ -20,7 +20,6 @@
 
 use crate::{
 	common::api::FullChainApi,
-	fork_aware_txpool::ForkAwareTxPool as ForkAwareFullPool,
 	graph::{base_pool::Transaction, ChainApi, ExtrinsicFor, ExtrinsicHash, IsValidator, Options},
 	interceptor::SubmissionInterceptor,
 	single_state_txpool::BasicPool as SingleStateFullPool,
@@ -47,8 +46,6 @@ pub const DEFAULT_READY_POOL_KBYTES: usize = 262_144;
 pub enum TransactionPoolType {
 	/// Single-state transaction pool
 	SingleState,
-	/// Fork-aware transaction pool
-	ForkAware,
 }
 
 /// Transaction pool options.
@@ -273,14 +270,6 @@ where
 		let inner: Box<dyn FullClientTransactionPool<Block, Client>> =
 			match self.options.txpool_type {
 				TransactionPoolType::SingleState => Box::new(SingleStateFullPool::new_full(
-					self.options.options,
-					self.is_validator,
-					self.prometheus,
-					self.spawner,
-					self.rpc_spawner,
-					self.client,
-				)),
-				TransactionPoolType::ForkAware => Box::new(ForkAwareFullPool::new_full(
 					self.options.options,
 					self.is_validator,
 					self.prometheus,

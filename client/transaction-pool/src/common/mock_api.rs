@@ -42,7 +42,6 @@ use sp_runtime::{
 use std::{
 	collections::HashMap,
 	sync::atomic::{AtomicUsize, Ordering},
-	time::Duration,
 };
 
 /// Extrinsic type used with [`MockChainApi`].
@@ -78,22 +77,11 @@ pub(crate) struct MockChainApi {
 	budgeted_validation_count: AtomicUsize,
 	/// Number of performed `validate_transaction` calls that an RPC submission made.
 	rpc_validation_count: AtomicUsize,
-	/// Number of `validate_transaction` calls running now.
-	running_validations: AtomicUsize,
-	/// Highest number of `validate_transaction` calls that ran at the same time.
-	most_validations_at_once: AtomicUsize,
-	/// Optional artificial delay applied inside `validate_transaction`.
-	validation_delay: Option<Duration>,
 	/// Known blocks: hash to parent hash and body.
 	blocks: Mutex<HashMap<H256, (H256, Vec<Extrinsic>)>>,
 }
 
 impl MockChainApi {
-	/// Creates a mock that sleeps for `delay` on every `validate_transaction` call.
-	pub(crate) fn with_validation_delay(delay: Duration) -> Self {
-		Self { validation_delay: Some(delay), ..Default::default() }
-	}
-
 	/// Returns the number of performed `validate_transaction` calls.
 	pub(crate) fn validation_count(&self) -> usize {
 		self.validation_count.load(Ordering::Relaxed)
@@ -107,11 +95,6 @@ impl MockChainApi {
 	/// Returns the number of `validate_transaction` calls that an RPC submission made.
 	pub(crate) fn rpc_validation_count(&self) -> usize {
 		self.rpc_validation_count.load(Ordering::Relaxed)
-	}
-
-	/// Returns the highest number of `validate_transaction` calls that ran at the same time.
-	pub(crate) fn most_validations_at_once(&self) -> usize {
-		self.most_validations_at_once.load(Ordering::Relaxed)
 	}
 
 	/// Registers a block so `block_body` and `block_header` know it.
@@ -155,12 +138,6 @@ impl graph::ChainApi for MockChainApi {
 		self.budgeted_validation_count.fetch_add(turn.iter().count(), Ordering::Relaxed);
 		self.rpc_validation_count
 			.fetch_add(is_rpc_submission().into(), Ordering::Relaxed);
-		let running = self.running_validations.fetch_add(1, Ordering::Relaxed) + 1;
-		self.most_validations_at_once.fetch_max(running, Ordering::Relaxed);
-		if let Some(delay) = self.validation_delay {
-			tokio::time::sleep(delay).await;
-		}
-		self.running_validations.fetch_sub(1, Ordering::Relaxed);
 		self.validation_count.fetch_add(1, Ordering::Relaxed);
 		let value = uxt.function.0;
 		let tag_is_included = {
