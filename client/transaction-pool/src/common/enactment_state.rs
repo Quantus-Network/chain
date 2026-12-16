@@ -68,6 +68,9 @@ where
 pub enum EnactmentAction<Block: BlockT> {
 	/// Both phases of maintenance shall be skipped
 	Skip,
+	/// Both phases of maintenance shall be skipped, except that the transactions of the
+	/// retracted blocks shall be resubmitted
+	HandleRetraction(TreeRoute<Block>),
 	/// Both phases of maintenance shall be performed
 	HandleEnactment(TreeRoute<Block>),
 	/// Enactment phase of maintenance shall be skipped
@@ -132,15 +135,26 @@ where
 		// it instead of tree_route provided with event
 		let tree_route = tree_route(self.recent_best_block, new_hash)?;
 
+		// check if recently finalized block is on retracted path. this could be
+		// happening if we first received a finalization event and then a new
+		// best event for some old stale best head.
+		let retracts_finalized =
+			tree_route.retracted().iter().any(|x| x.hash == self.recent_finalized_block);
+
 		// The block-number check above cannot see deep same-height fork transitions
 		// (the height delta is zero while the route through the common ancestor may be
 		// arbitrarily long), so also bound the length of the actual route before the
-		// pools do per-block prune/resubmit work on it.
+		// pools do per-block prune work on it. A best block switch skipped here still
+		// has the transactions of its retracted blocks resubmitted.
 		let route_len = tree_route.enacted().len() + tree_route.retracted().len();
 		if route_len > SKIP_MAINTENANCE_THRESHOLD as usize {
 			debug!(target: LOG_TARGET, route_len, "skip maintain: tree_route too long");
 			self.force_update(event);
-			return Ok(EnactmentAction::Skip);
+			return Ok(if finalized || retracts_finalized {
+				EnactmentAction::Skip
+			} else {
+				EnactmentAction::HandleRetraction(tree_route)
+			});
 		}
 
 		trace!(
@@ -154,10 +168,7 @@ where
 			"resolve hash"
 		);
 
-		// check if recently finalized block is on retracted path. this could be
-		// happening if we first received a finalization event and then a new
-		// best event for some old stale best head.
-		if tree_route.retracted().iter().any(|x| x.hash == self.recent_finalized_block) {
+		if retracts_finalized {
 			trace!(
 				target: LOG_TARGET,
 				recent_finalized_block = ?self.recent_finalized_block,
@@ -776,8 +787,8 @@ mod long_route_tests {
 		assert_eq!(es.recent_finalized_block, expected_finalized_block.hash);
 	}
 
-	/// Switching between two same-height fork tips must be skipped when the actual
-	/// route exceeds the maintenance threshold, even though the block-number
+	/// Switching between two same-height fork tips must only handle the retraction when
+	/// the actual route exceeds the maintenance threshold, even though the block-number
 	/// distance between the tips is zero.
 	#[test]
 	fn test_enactment_skip_long_same_height_fork_route() {
@@ -800,8 +811,35 @@ mod long_route_tests {
 			.unwrap();
 
 		// 25 retracted + 25 enacted blocks: way above the threshold.
-		assert!(matches!(result, EnactmentAction::Skip));
+		assert!(matches!(result, EnactmentAction::HandleRetraction { .. }));
 		assert_es_eq(&es, f2_tip, ancestor());
+	}
+
+	/// A long fork switch that would retract the recently finalized block must not have
+	/// its retraction handled.
+	#[test]
+	fn test_enactment_skip_long_fork_route_retracting_finalized() {
+		sp_tracing::try_init_simple();
+		const LEN: u64 = 25;
+
+		let f1_tip = fork_block(1, LEN);
+		let f1_first = fork_block(1, 1);
+		let f2_tip = fork_block(2, LEN);
+		let mut es = EnactmentState::new(f1_tip.hash, f1_first.hash);
+
+		let tree_route_fn =
+			|_: Hash, _: Hash| -> Result<TreeRoute<Block>, String> { Ok(fork_switch_route(LEN)) };
+
+		let result = es
+			.update(
+				&ChainEvent::NewBestBlock { hash: f2_tip.hash, tree_route: None },
+				&tree_route_fn,
+				&hash_to_number(LEN),
+			)
+			.unwrap();
+
+		assert!(matches!(result, EnactmentAction::Skip));
+		assert_es_eq(&es, f2_tip, f1_first);
 	}
 
 	/// A new-best notification for a deep ancestor of the current best block must be

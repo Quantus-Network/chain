@@ -102,11 +102,11 @@ impl MockChainApi {
 		self.blocks.lock().insert(block, (parent, body));
 	}
 
-	/// Registers the fork `G - R1[txs[0]] - R2[txs[1]] - R3[txs[2]] - R4[txs[3]]` and the empty
-	/// competing fork `G - E1 - E2 - E3 - E4`. Returns the retracted transactions in execution
-	/// order together with the tips `R4` and `E4`.
-	pub(crate) fn interleaved_reorg(&self) -> ([Extrinsic; 4], H256, H256) {
-		let txs = [xt(1), xt(2), xt(3), xt(4)];
+	/// Registers the fork `G - R1[txs[0]] - .. - Rn[txs[n - 1]]` of `retracted` blocks and the
+	/// empty competing fork `G - E1 - .. - Em` of `enacted` blocks. Returns the retracted
+	/// transactions in execution order together with the tips `Rn` and `Em`.
+	pub(crate) fn reorg(&self, retracted: u64, enacted: u64) -> (Vec<Extrinsic>, H256, H256) {
+		let txs: Vec<_> = (1..=retracted).map(xt).collect();
 		let add_fork = |numbers: std::ops::RangeInclusive<u64>, bodies: Vec<Vec<Extrinsic>>| {
 			numbers.map(H256::from_low_u64_be).zip(bodies).fold(
 				H256::from_low_u64_be(0),
@@ -116,8 +116,8 @@ impl MockChainApi {
 				},
 			)
 		};
-		let old_tip = add_fork(1..=4, txs.iter().map(|tx| vec![tx.clone()]).collect());
-		let new_tip = add_fork(11..=14, vec![vec![]; 4]);
+		let old_tip = add_fork(1..=retracted, txs.iter().map(|tx| vec![tx.clone()]).collect());
+		let new_tip = add_fork(retracted + 1..=retracted + enacted, vec![vec![]; enacted as usize]);
 		(txs, old_tip, new_tip)
 	}
 }

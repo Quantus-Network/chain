@@ -153,12 +153,36 @@ pub(crate) async fn retracted_transactions_keep_execution_order<P: TestPool>(
 	pool: &P,
 	api: &MockChainApi,
 ) {
-	let (txs, old_tip, new_tip) = api.interleaved_reorg();
+	let (txs, old_tip, new_tip) = api.reorg(4, 4);
 
 	pool.maintain(new_best_block(old_tip)).await;
 	pool.maintain(new_best_block(new_tip)).await;
 
 	let ready: Vec<_> = pool.ready_at(new_tip).await.map(|tx| *tx.hash()).collect();
+	assert_eq!(ready, txs.iter().map(|tx| pool.hash_of(tx)).collect::<Vec<_>>());
+}
+
+/// A reorg whose route is too long to be enacted still reports the retracted blocks to watchers
+/// and resubmits their transactions in execution order.
+pub(crate) async fn skipped_reorg_resubmits_retracted_transactions<P: TestPool>(
+	pool: &P,
+	api: &MockChainApi,
+) {
+	let (txs, old_tip, new_tip) = api.reorg(10, 11);
+	let first_retracted = H256::from_low_u64_be(1);
+	let mut watcher = watch(pool, txs[0].clone()).await;
+
+	pool.maintain(new_best_block(old_tip)).await;
+	pool.maintain(new_best_block(new_tip)).await;
+
+	for status in [
+		TransactionStatus::InBlock((first_retracted, 0)),
+		TransactionStatus::Retracted(first_retracted),
+		TransactionStatus::Ready,
+	] {
+		assert_eq!(next_event(&mut watcher).await, Some(status));
+	}
+	let ready: Vec<_> = pool.ready().map(|tx| *tx.hash()).collect();
 	assert_eq!(ready, txs.iter().map(|tx| pool.hash_of(tx)).collect::<Vec<_>>());
 }
 

@@ -582,6 +582,10 @@ struct RevalidationAction {
 }
 
 impl<N: Clone + Copy + AtLeast32Bit> RevalidationStrategy<N> {
+	fn resubmits_retracted(&self) -> bool {
+		matches!(self, Self::Always)
+	}
+
 	pub fn clear(&mut self) {
 		if let Self::Light(status) = self {
 			status.clear()
@@ -746,57 +750,7 @@ where
 			.report(|metrics| metrics.block_transactions_pruned.inc_by(pruned_log.len() as u64));
 
 		if next_action.resubmit {
-			let mut resubmit_transactions = Vec::new();
-
-			for retracted in tree_route.retracted().iter().rev() {
-				let hash = retracted.hash;
-
-				let block_transactions = api
-					.block_body(hash)
-					.await
-					.unwrap_or_else(|error| {
-						warn!(target: LOG_TARGET, ?error, "Failed to fetch block body.");
-						None
-					})
-					.unwrap_or_default()
-					.into_iter();
-
-				let mut resubmitted_to_report = 0;
-
-				resubmit_transactions.extend(
-					//todo: arctx - we need to get ref from somewhere
-					block_transactions.into_iter().map(Arc::from).filter_map(|tx| {
-						let tx_hash = pool.hash_of(&tx);
-						let contains = pruned_log.contains(&tx_hash);
-
-						// need to count all transactions, not just filtered, here
-						resubmitted_to_report += 1;
-
-						if !contains {
-							trace!(target: LOG_TARGET, ?tx_hash, ?hash, "Resubmitting from retracted block.");
-							Some((
-								// These transactions are coming from retracted blocks, we should
-								// simply consider them external.
-								TimedTransactionSource::new_external(false),
-								tx,
-							))
-						} else {
-							None
-						}
-					}),
-				);
-
-				self.metrics.report(|metrics| {
-					metrics.block_transactions_resubmitted.inc_by(resubmitted_to_report)
-				});
-			}
-
-			pool.resubmit_at(
-				&hash_and_number,
-				resubmit_transactions,
-				ValidateTransactionPriority::Submitted,
-			)
-			.await;
+			self.resubmit_retracted(&tree_route, &pruned_log).await;
 		}
 
 		let extra_pool = pool.clone();
@@ -812,6 +766,78 @@ where
 
 			self.revalidation_strategy.lock().clear();
 		}
+	}
+
+	/// Handles a best block switch whose enactment is skipped: notifies watchers that the
+	/// retracted blocks were retracted and resubmits their transactions, which were pruned
+	/// when those blocks were enacted.
+	async fn handle_retraction(&self, tree_route: TreeRoute<Block>) {
+		for retracted in tree_route.retracted() {
+			self.pool.validated_pool().on_block_retracted(retracted.hash);
+		}
+
+		if self.revalidation_strategy.lock().resubmits_retracted() {
+			self.resubmit_retracted(&tree_route, &HashSet::new()).await;
+		}
+	}
+
+	/// Resubmits, at the last block of `tree_route`, the transactions of its retracted blocks
+	/// that are not in `pruned_log`.
+	async fn resubmit_retracted(
+		&self,
+		tree_route: &TreeRoute<Block>,
+		pruned_log: &HashSet<ExtrinsicHash<PoolApi>>,
+	) {
+		let Some(at) = tree_route.last() else { return };
+		let mut resubmit_transactions = Vec::new();
+
+		for retracted in tree_route.retracted().iter().rev() {
+			let hash = retracted.hash;
+
+			let block_transactions = self
+				.api
+				.block_body(hash)
+				.await
+				.unwrap_or_else(|error| {
+					warn!(target: LOG_TARGET, ?error, "Failed to fetch block body.");
+					None
+				})
+				.unwrap_or_default()
+				.into_iter();
+
+			let mut resubmitted_to_report = 0;
+
+			resubmit_transactions.extend(
+				//todo: arctx - we need to get ref from somewhere
+				block_transactions.into_iter().map(Arc::from).filter_map(|tx| {
+					let tx_hash = self.pool.hash_of(&tx);
+					let contains = pruned_log.contains(&tx_hash);
+
+					// need to count all transactions, not just filtered, here
+					resubmitted_to_report += 1;
+
+					if !contains {
+						trace!(target: LOG_TARGET, ?tx_hash, ?hash, "Resubmitting from retracted block.");
+						Some((
+							// These transactions are coming from retracted blocks, we should
+							// simply consider them external.
+							TimedTransactionSource::new_external(false),
+							tx,
+						))
+					} else {
+						None
+					}
+				}),
+			);
+
+			self.metrics.report(|metrics| {
+				metrics.block_transactions_resubmitted.inc_by(resubmitted_to_report)
+			});
+		}
+
+		self.pool
+			.resubmit_at(at, resubmit_transactions, ValidateTransactionPriority::Submitted)
+			.await;
 	}
 }
 
@@ -846,6 +872,8 @@ where
 				self.enactment_state.lock().force_update(&event);
 			},
 			Ok(EnactmentAction::Skip) => return,
+			Ok(EnactmentAction::HandleRetraction(tree_route)) =>
+				self.handle_retraction(tree_route).await,
 			Ok(EnactmentAction::HandleFinalization) => {},
 			Ok(EnactmentAction::HandleEnactment(tree_route)) => {
 				self.handle_enactment(tree_route).await;
@@ -972,6 +1000,12 @@ mod tests {
 	async fn retracted_transactions_keep_execution_order() {
 		let (pool, api) = test_pool(Default::default());
 		pool_scenarios::retracted_transactions_keep_execution_order(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn skipped_reorg_resubmits_retracted_transactions() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::skipped_reorg_resubmits_retracted_transactions(&pool, &api).await;
 	}
 
 	#[tokio::test]
