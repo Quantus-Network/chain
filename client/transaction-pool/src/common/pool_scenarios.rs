@@ -189,3 +189,28 @@ pub(crate) async fn block_transactions_report_body_positions<P: TestPool>(
 		);
 	}
 }
+
+/// Finality trails the best block by far more than the maintenance skip threshold, as on a
+/// proof-of-work chain: the watcher of a transaction in the finalized block still sees
+/// `Finalized`.
+pub(crate) async fn finality_far_behind_best_block_reaches_watchers<P: TestPool>(
+	pool: &P,
+	api: &MockChainApi,
+) {
+	const FINALITY_LAG: u64 = 100;
+	let block = H256::from_low_u64_be(1);
+	api.add_block(block, GENESIS, vec![xt(1)]);
+	let mut watcher = watch(pool, xt(1)).await;
+
+	pool.maintain(new_best_block(block)).await;
+	assert_eq!(next_event(&mut watcher).await, Some(TransactionStatus::InBlock((block, 0))));
+
+	for number in 2..=1 + FINALITY_LAG {
+		let descendant = H256::from_low_u64_be(number);
+		api.add_block(descendant, H256::from_low_u64_be(number - 1), vec![]);
+		pool.maintain(new_best_block(descendant)).await;
+	}
+
+	pool.maintain(finalized(block)).await;
+	assert_eq!(remaining_events(watcher).await, vec![TransactionStatus::Finalized((block, 0))]);
+}
