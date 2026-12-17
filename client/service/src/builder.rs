@@ -971,10 +971,16 @@ where
 	// `Extensions`. Drop it too; the node re-registers a gated,
 	// wire-compatible replacement.
 	rpc_api.remove_method("archive_v1_call");
+	// sc-rpc 50's `state_getKeys` and `state_subscribeStorage` hold an answer of
+	// unbounded size in memory. Drop them too; the node re-registers bounded
+	// replacements.
+	rpc_api.remove_method("state_getKeys");
+	rpc_api.remove_method("state_subscribeStorage");
+	rpc_api.remove_method("state_unsubscribeStorage");
 	// Additional [`RpcModule`]s defined in the node to fit the specific blockchain
 	let extra_rpcs = rpc_builder(task_executor.clone())?;
 	rpc_api.merge(extra_rpcs).map_err(|e| Error::Application(e.into()))?;
-	for method in ["state_call", "archive_v1_call"] {
+	for method in ["state_call", "archive_v1_call", "state_getKeys", "state_subscribeStorage"] {
 		if !rpc_api.method_names().any(|n| n == method) {
 			return Err(Error::Application(
 				format!(
