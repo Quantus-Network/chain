@@ -107,15 +107,28 @@ where
 		let new_hash = event.hash();
 		let finalized = event.is_finalized();
 
+		let numbers = match (hash_to_number(new_hash), hash_to_number(self.recent_best_block)) {
+			(Ok(Some(new)), Ok(Some(current))) => Some((new, current)),
+			_ => None,
+		};
+
+		// Finality is notified apart from best blocks and can come first. The best blocks up to
+		// the finalized one are then behind the pool, which must not go back to them.
+		let behind_finalized = !finalized &&
+			matches!(
+				(numbers, hash_to_number(self.recent_finalized_block)),
+				(Some((new, _)), Ok(Some(finalized))) if new <= finalized
+			);
+		if behind_finalized {
+			trace!(target: LOG_TARGET, ?new_hash, "skip maintain: best block behind finalized");
+			return Ok(EnactmentAction::Skip);
+		}
+
 		// do not proceed with txpool maintain if block distance is too high. The
 		// absolute height distance is a lower bound on the tree route length, so this
 		// cheaply rejects deep forward jumps (full sync) and deep backward reorgs
 		// without computing the route. A finalized block at or below the best height is
 		// exempt: it may be an ancestor of the best block, which only the route can tell.
-		let numbers = match (hash_to_number(new_hash), hash_to_number(self.recent_best_block)) {
-			(Ok(Some(new)), Ok(Some(current))) => Some((new, current)),
-			_ => None,
-		};
 		let skip_maintenance = numbers.map_or(true, |(new, current)| {
 			!(finalized && new <= current) &&
 				new.saturating_sub(current).max(current.saturating_sub(new)) >
@@ -125,13 +138,16 @@ where
 		if skip_maintenance {
 			debug!(target: LOG_TARGET, "skip maintain: tree_route would be too long");
 			self.force_update(event);
-			// The pool is still revalidated at the block: it holds the transactions that the
-			// blocks up to it have included.
+			// The pool is still revalidated at the block, which becomes its best block: it holds
+			// the transactions that the blocks up to it have included.
 			return Ok(match numbers {
-				Some((number, _)) => EnactmentAction::HandleRetraction(TreeRoute::new(
-					vec![HashAndNumber { hash: new_hash, number }],
-					0,
-				)?),
+				Some((number, _)) => {
+					self.recent_best_block = new_hash;
+					EnactmentAction::HandleRetraction(TreeRoute::new(
+						vec![HashAndNumber { hash: new_hash, number }],
+						0,
+					)?)
+				},
 				None => EnactmentAction::Skip,
 			});
 		}
@@ -897,6 +913,34 @@ mod long_route_tests {
 				if route.retracted().is_empty() && route.enacted().is_empty()
 		));
 		assert_es_eq(&es, f1_first, ancestor());
+	}
+
+	/// A new-best notification for a block that finality has passed must be skipped and must
+	/// leave the best block in place, so that the next best block is enacted on top of it.
+	#[test]
+	fn test_enactment_skip_best_block_behind_finalized() {
+		sp_tracing::try_init_simple();
+		const LEN: u64 = 26;
+
+		let (passed, finalized, next) = (fork_block(1, 2), fork_block(1, 25), fork_block(1, 26));
+		let mut es = EnactmentState::new(ancestor().hash, ancestor().hash);
+		let tree_route_fn = |_: Hash, _: Hash| -> Result<TreeRoute<Block>, String> {
+			TreeRoute::new(vec![finalized.clone(), next.clone()], 0)
+		};
+		let mut update = |event| es.update(&event, &tree_route_fn, &hash_to_number(LEN)).unwrap();
+
+		let result =
+			update(ChainEvent::Finalized { hash: finalized.hash, tree_route: Arc::from([]) });
+		assert!(
+			matches!(result, EnactmentAction::HandleRetraction(route) if route.last() == Some(&finalized))
+		);
+
+		let result = update(ChainEvent::NewBestBlock { hash: passed.hash, tree_route: None });
+		assert!(matches!(result, EnactmentAction::Skip));
+
+		let result = update(ChainEvent::NewBestBlock { hash: next.hash, tree_route: None });
+		assert!(matches!(result, EnactmentAction::HandleEnactment(_)));
+		assert_es_eq(&es, next, finalized);
 	}
 
 	/// A finalized notification for an ancestor of the best block must be handled however

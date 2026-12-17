@@ -1041,6 +1041,12 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn best_blocks_behind_finalized_are_ignored() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::best_blocks_behind_finalized_are_ignored(&pool, &api).await;
+	}
+
+	#[tokio::test]
 	async fn retracted_transaction_failing_resubmission_is_dropped() {
 		let (pool, api) = test_pool(Default::default());
 		pool_scenarios::retracted_transaction_failing_resubmission_is_dropped(&pool, &api).await;

@@ -336,6 +336,39 @@ pub(crate) async fn block_jump_drops_included_transaction<P: TestPool>(
 	assert_eq!(ready, vec![pool.hash_of(&pending)]);
 }
 
+/// Best block notifications that finality has passed, however far behind it they are, leave the
+/// pool at the finalized block, where block authoring still gets the ready transactions.
+pub(crate) async fn best_blocks_behind_finalized_are_ignored<P: TestPool>(
+	pool: &P,
+	api: &MockChainApi,
+) {
+	let pending = xt(1);
+	(1..=40).map(H256::from_low_u64_be).fold(GENESIS, |parent, block| {
+		api.add_block(block, parent, vec![]);
+		block
+	});
+	let _watcher = watch(pool, pending.clone()).await;
+	let block = H256::from_low_u64_be;
+
+	for event in [
+		new_best_block(block(1)),
+		finalized(block(20)),
+		new_best_block(block(2)),
+		finalized(block(40)),
+		new_best_block(block(3)),
+		new_best_block(block(4)),
+	] {
+		pool.maintain(event).await;
+	}
+
+	let ready: Vec<_> = pool
+		.ready_at_with_timeout(block(40), Duration::from_millis(100))
+		.await
+		.map(|tx| *tx.hash())
+		.collect();
+	assert_eq!(ready, vec![pool.hash_of(&pending)]);
+}
+
 /// A retracted transaction that the pool resubmits and the new fork has made invalid, here by
 /// including another transaction with its tag, ends its watch as dropped.
 pub(crate) async fn retracted_transaction_failing_resubmission_is_dropped<P: TestPool>(
