@@ -120,7 +120,8 @@ pub struct FullDeps<C, P> {
 ///   `TaggedTransactionQueue_validate_transaction` (wormhole admission runs the full ZK verify, and
 ///   this path does not enter the pool). `chainHead_v1_call` enforces that allowlist and also
 ///   serves the merkle proof, because it only runs at pinned recent blocks; TxWatch's fixed
-///   broadcast capacity).
+///   broadcast capacity; the `state_getKeys` and `state_subscribeStorage` replacements, which
+///   refuse an answer that a response cannot hold).
 pub fn create_full<C, P>(
 	deps: FullDeps<C, P>,
 ) -> Result<RpcModule<()>, Box<dyn std::error::Error + Send + Sync>>
@@ -128,6 +129,8 @@ where
 	C: ProvideRuntimeApi<Block>,
 	C: HeaderBackend<Block> + HeaderMetadata<Block, Error = BlockChainError> + 'static,
 	C: sc_client_api::ExecutorProvider<Block> + Send + Sync + 'static,
+	C: sc_client_api::StorageProvider<Block, sc_service::TFullBackend<Block>>,
+	C: sc_client_api::BlockchainEvents<Block>,
 	C::Api: substrate_frame_rpc_system::AccountNonceApi<Block, AccountId, Nonce>,
 	C::Api: pallet_transaction_payment_rpc::TransactionPaymentRuntimeApi<Block, Balance>,
 	C::Api: sp_consensus_qpow::QPoWApi<Block>,
@@ -136,6 +139,7 @@ where
 	P: TransactionPool<Block = Block> + 'static,
 {
 	use crate::{
+		state_rpc::{BoundedState, BoundedStateApiServer},
 		txwatch::{TxWatch, TxWatchApiServer},
 		zktree_rpc::{
 			ArchiveCallApiServer, GatedArchiveCall, GatedStateCall, StateCallApiServer, ZkTree,
@@ -154,6 +158,7 @@ where
 	module.merge(TxWatch::new(pool).into_rpc())?;
 	module.merge(GatedStateCall::new(client.clone()).into_rpc())?;
 	module.merge(GatedArchiveCall::new(client.clone()).into_rpc())?;
+	module.merge(BoundedState::new(client.clone()).into_rpc())?;
 	module.merge(ZkTree::new(client).into_rpc())?;
 
 	Ok(module)
