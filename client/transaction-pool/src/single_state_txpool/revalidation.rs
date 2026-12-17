@@ -20,11 +20,13 @@
 
 use crate::graph::{
 	BlockHash, ChainApi, ExtrinsicHash, ValidateTransactionPriority, ValidatedTransaction,
+	ValidatedTransactionFor,
 };
 use futures::prelude::*;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use sc_utils::mpsc::{tracing_unbounded, TracingUnboundedReceiver, TracingUnboundedSender};
+use sp_blockchain::HashAndNumber;
 use sp_runtime::{
 	generic::BlockId, traits::SaturatedConversion, transaction_validity::TransactionValidityError,
 };
@@ -67,6 +69,79 @@ struct RevalidationWorker<Api: ChainApi> {
 
 impl<Api: ChainApi> Unpin for RevalidationWorker<Api> {}
 
+/// Validates the ready transactions of `batch` at `at`. Returns the hashes of those that are
+/// not valid there, and the others as validated there.
+async fn validate_batch<Api: ChainApi>(
+	pool: &Pool<Api>,
+	api: &Api,
+	at: &HashAndNumber<Api::Block>,
+	batch: impl IntoIterator<Item = ExtrinsicHash<Api>>,
+) -> (Vec<ExtrinsicHash<Api>>, IndexMap<ExtrinsicHash<Api>, ValidatedTransactionFor<Api>>) {
+	let mut invalid_hashes = Vec::new();
+	let mut revalidated = IndexMap::new();
+
+	let validation_results = futures::future::join_all(batch.into_iter().filter_map(|ext_hash| {
+		pool.validated_pool().ready_by_hash(&ext_hash).map(|ext| {
+			api.validate_transaction(
+				at.hash,
+				ext.source.clone().into(),
+				ext.data.clone(),
+				ValidateTransactionPriority::Submitted,
+			)
+			.map(move |validation_result| (validation_result, ext_hash, ext))
+		})
+	}))
+	.await;
+
+	for (validation_result, tx_hash, ext) in validation_results {
+		match validation_result {
+			Ok(Err(TransactionValidityError::Invalid(error))) => {
+				trace!(
+					target: LOG_TARGET,
+					?tx_hash,
+					?error,
+					"Revalidation: invalid."
+				);
+				invalid_hashes.push(tx_hash);
+			},
+			Ok(Err(TransactionValidityError::Unknown(error))) => {
+				// skipping unknown, they might be pushed by valid or invalid transaction
+				// when latter resubmitted.
+				trace!(
+					target: LOG_TARGET,
+					?tx_hash,
+					?error,
+					"Unknown during revalidation."
+				);
+			},
+			Ok(Ok(validity)) => {
+				revalidated.insert(
+					tx_hash,
+					ValidatedTransaction::valid_at(
+						at.number.saturated_into::<u64>(),
+						tx_hash,
+						ext.source.clone(),
+						ext.data.clone(),
+						api.hash_and_length(&ext.data).1,
+						validity,
+					),
+				);
+			},
+			Err(error) => {
+				trace!(
+					target: LOG_TARGET,
+					?tx_hash,
+					?error,
+					"Removing due to error during revalidation."
+				);
+				invalid_hashes.push(tx_hash);
+			},
+		}
+	}
+
+	(invalid_hashes, revalidated)
+}
+
 /// Revalidate batch of transaction.
 ///
 /// Each transaction is validated against `best_block`, and invalid are
@@ -107,67 +182,8 @@ async fn batch_revalidate<Api: ChainApi>(
 		},
 	};
 
-	let mut invalid_hashes = Vec::new();
-	let mut revalidated = IndexMap::new();
-
-	let validation_results = futures::future::join_all(batch.into_iter().filter_map(|ext_hash| {
-		pool.validated_pool().ready_by_hash(&ext_hash).map(|ext| {
-			api.validate_transaction(
-				at,
-				ext.source.clone().into(),
-				ext.data.clone(),
-				ValidateTransactionPriority::Submitted,
-			)
-			.map(move |validation_result| (validation_result, ext_hash, ext))
-		})
-	}))
-	.await;
-
-	for (validation_result, tx_hash, ext) in validation_results {
-		match validation_result {
-			Ok(Err(TransactionValidityError::Invalid(error))) => {
-				trace!(
-					target: LOG_TARGET,
-					?tx_hash,
-					?error,
-					"Revalidation: invalid."
-				);
-				invalid_hashes.push(tx_hash);
-			},
-			Ok(Err(TransactionValidityError::Unknown(error))) => {
-				// skipping unknown, they might be pushed by valid or invalid transaction
-				// when latter resubmitted.
-				trace!(
-					target: LOG_TARGET,
-					?tx_hash,
-					?error,
-					"Unknown during revalidation."
-				);
-			},
-			Ok(Ok(validity)) => {
-				revalidated.insert(
-					tx_hash,
-					ValidatedTransaction::valid_at(
-						block_number.saturated_into::<u64>(),
-						tx_hash,
-						ext.source.clone(),
-						ext.data.clone(),
-						api.hash_and_length(&ext.data).1,
-						validity,
-					),
-				);
-			},
-			Err(error) => {
-				trace!(
-					target: LOG_TARGET,
-					?tx_hash,
-					?error,
-					"Removing due to error during revalidation."
-				);
-				invalid_hashes.push(tx_hash);
-			},
-		}
-	}
+	let (invalid_hashes, revalidated) =
+		validate_batch(&pool, &api, &HashAndNumber { hash: at, number: block_number }, batch).await;
 
 	// Holding the lock keeps the pool from maintaining a block while the results are applied.
 	let best_block = best_block.lock();
@@ -377,6 +393,21 @@ where
 	/// [`Self::revalidate_later`] resumes it. The pool calls this before it maintains a block.
 	pub fn suspend(&self) {
 		*self.best_block.lock() = None;
+	}
+
+	/// Revalidates the ready transactions at `at`, a block that the pool reached without pruning
+	/// the blocks before it. One of those blocks may include a transaction that is not valid at
+	/// `at`, so the pool drops such a transaction instead of reporting it as invalid.
+	pub async fn revalidate_unpruned(&self, at: &HashAndNumber<Api::Block>) {
+		let validated_pool = self.pool.validated_pool();
+		let ready = validated_pool.ready().map(|tx| tx.hash).collect::<Vec<_>>();
+		let (outdated, revalidated) = validate_batch(&self.pool, &self.api, at, ready).await;
+
+		// Resubmitted first, a transaction keeps no dependency on one that a block has included.
+		self.pool.resubmit(revalidated);
+		validated_pool.remove_subtree(&outdated, true, |event_dispatcher, tx_hash| {
+			event_dispatcher.dropped(&tx_hash)
+		});
 	}
 
 	/// Queue some transaction for later revalidation at `at`, the block that the pool has

@@ -662,17 +662,27 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 
 		let known_imported: HashSet<_> = known_imported_hashes.clone().into_iter().collect();
 
-		// Pruned transactions that failed revalidation and are absent from the block body have
-		// left the pool for good; `submit` only bans them, so notify their watchers here.
+		// Pruned transactions that did not return to the pool and are absent from the block body
+		// have left the pool for good; `submit` only bans them, so notify their watchers here.
+		let left_pool = {
+			let pool = self.pool.read();
+			results
+				.into_iter()
+				.zip(pruned_hashes)
+				.filter(|(_, hash)| !known_imported.contains(hash) && !pool.is_imported(hash))
+				.collect::<Vec<_>>()
+		};
 		{
 			let mut event_dispatcher = self.event_dispatcher.write();
-			for (result, hash) in results.into_iter().zip(pruned_hashes) {
+			for (result, hash) in left_pool {
 				let invalid = matches!(
 					result.map_err(error::IntoPoolError::into_pool_error),
 					Err(Ok(error::Error::InvalidTransaction(_)))
 				);
-				if invalid && !known_imported.contains(&hash) {
+				if invalid {
 					event_dispatcher.invalid(&hash);
+				} else {
+					event_dispatcher.dropped(&hash);
 				}
 			}
 		}
@@ -831,10 +841,14 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 		self.event_dispatcher.write().retracted(block_hash)
 	}
 
-	/// Notify the event_dispatcher of transactions dropped while they were not in the pool.
+	/// Notify the event_dispatcher that those of `hashes` that are not in the pool are dropped.
 	pub fn on_dropped(&self, hashes: impl IntoIterator<Item = ExtrinsicHash<B>>) {
+		let dropped = {
+			let pool = self.pool.read();
+			hashes.into_iter().filter(|hash| !pool.is_imported(hash)).collect::<Vec<_>>()
+		};
 		let mut event_dispatcher = self.event_dispatcher.write();
-		for hash in hashes {
+		for hash in dropped {
 			event_dispatcher.dropped(&hash);
 		}
 	}

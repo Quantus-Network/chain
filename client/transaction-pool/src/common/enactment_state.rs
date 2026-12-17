@@ -20,7 +20,7 @@
 
 use crate::LOG_TARGET;
 use sc_transaction_pool_api::ChainEvent;
-use sp_blockchain::TreeRoute;
+use sp_blockchain::{HashAndNumber, TreeRoute};
 use sp_runtime::traits::{Block as BlockT, NumberFor, Saturating};
 use tracing::{debug, trace};
 
@@ -69,7 +69,7 @@ pub enum EnactmentAction<Block: BlockT> {
 	/// Both phases of maintenance shall be skipped
 	Skip,
 	/// Both phases of maintenance shall be performed, but the enacted blocks shall not be
-	/// pruned
+	/// pruned. The route to a block that is too far to compute one holds only that block.
 	HandleRetraction(TreeRoute<Block>),
 	/// Both phases of maintenance shall be performed
 	HandleEnactment(TreeRoute<Block>),
@@ -112,19 +112,28 @@ where
 		// cheaply rejects deep forward jumps (full sync) and deep backward reorgs
 		// without computing the route. A finalized block at or below the best height is
 		// exempt: it may be an ancestor of the best block, which only the route can tell.
-		let skip_maintenance =
-			match (hash_to_number(new_hash), hash_to_number(self.recent_best_block)) {
-				(Ok(Some(new)), Ok(Some(current))) =>
-					!(finalized && new <= current) &&
-						new.saturating_sub(current).max(current.saturating_sub(new)) >
-							SKIP_MAINTENANCE_THRESHOLD.into(),
-				_ => true,
-			};
+		let numbers = match (hash_to_number(new_hash), hash_to_number(self.recent_best_block)) {
+			(Ok(Some(new)), Ok(Some(current))) => Some((new, current)),
+			_ => None,
+		};
+		let skip_maintenance = numbers.map_or(true, |(new, current)| {
+			!(finalized && new <= current) &&
+				new.saturating_sub(current).max(current.saturating_sub(new)) >
+					SKIP_MAINTENANCE_THRESHOLD.into()
+		});
 
 		if skip_maintenance {
 			debug!(target: LOG_TARGET, "skip maintain: tree_route would be too long");
 			self.force_update(event);
-			return Ok(EnactmentAction::Skip);
+			// The pool is still revalidated at the block: it holds the transactions that the
+			// blocks up to it have included.
+			return Ok(match numbers {
+				Some((number, _)) => EnactmentAction::HandleRetraction(TreeRoute::new(
+					vec![HashAndNumber { hash: new_hash, number }],
+					0,
+				)?),
+				None => EnactmentAction::Skip,
+			});
 		}
 
 		// block was already finalized
@@ -716,7 +725,11 @@ mod enactment_state_tests {
 
 		// A-B1-C1-..-X1
 		let result = trigger_new_best_block(&mut es, a(), x1());
-		assert!(matches!(result, EnactmentAction::Skip));
+		assert!(matches!(
+			result,
+			EnactmentAction::HandleRetraction(route)
+				if route.retracted().is_empty() && route.enacted().is_empty() && route.last() == Some(&x1())
+		));
 		assert_es_eq(&es, x1(), a());
 	}
 
@@ -854,9 +867,9 @@ mod long_route_tests {
 		assert_es_eq(&es, f2_tip, f1_first);
 	}
 
-	/// A new-best notification for a deep ancestor of the current best block must be
-	/// skipped: the forward block-number delta is zero but the route retracts many
-	/// blocks.
+	/// A new-best notification for a deep ancestor of the current best block must have
+	/// no route handled: the forward block-number delta is zero but the route retracts
+	/// many blocks.
 	#[test]
 	fn test_enactment_skip_long_backward_route() {
 		sp_tracing::try_init_simple();
@@ -878,7 +891,11 @@ mod long_route_tests {
 			)
 			.unwrap();
 
-		assert!(matches!(result, EnactmentAction::Skip));
+		assert!(matches!(
+			result,
+			EnactmentAction::HandleRetraction(route)
+				if route.retracted().is_empty() && route.enacted().is_empty()
+		));
 		assert_es_eq(&es, f1_first, ancestor());
 	}
 
