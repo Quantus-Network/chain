@@ -4586,3 +4586,177 @@ fn schedule_oversized_call_does_not_leak_preimage_request() {
 		assert!(Preimage::len(&hash).is_none());
 	});
 }
+
+/// Fills every `LOWEST_PRIORITY` slot of the agenda `when` resolves to.
+fn fill_lowest_priority_slots(when: DispatchTime<u64, u64>) {
+	use frame_support::traits::schedule::LOWEST_PRIORITY;
+
+	let filler = RuntimeCall::Logger(LoggerCall::log { i: 1, weight: Weight::from_parts(10, 0) });
+	for _ in 0..Scheduler::free_slots(when, LOWEST_PRIORITY) {
+		assert_ok!(Scheduler::do_schedule(
+			when,
+			LOWEST_PRIORITY,
+			root(),
+			Preimage::bound(filler.clone()).unwrap(),
+		));
+	}
+}
+
+/// A full agenda fails a schedule made through the traits, whose callers slide on their
+/// own, and moves one made through a dispatchable to the next agenda.
+#[test]
+fn schedule_dispatchables_slide_past_a_full_agenda() {
+	use frame_support::traits::schedule::LOWEST_PRIORITY;
+
+	new_test_ext().execute_with(|| {
+		let call =
+			RuntimeCall::Logger(LoggerCall::log { i: 42, weight: Weight::from_parts(10, 0) });
+		let after = BlockNumberOrTimestamp::BlockNumber(3);
+		let full = BlockNumberOrTimestamp::BlockNumber(4);
+		let next = BlockNumberOrTimestamp::BlockNumber(5);
+		fill_lowest_priority_slots(DispatchTime::At(4));
+		let capacity = Scheduler::occupied_slots(full);
+
+		assert_noop!(
+			Scheduler::do_schedule(
+				DispatchTime::At(4),
+				LOWEST_PRIORITY,
+				root(),
+				Preimage::bound(call.clone()).unwrap(),
+			),
+			DispatchError::Exhausted
+		);
+
+		assert_ok!(Scheduler::schedule(
+			RuntimeOrigin::root(),
+			4,
+			LOWEST_PRIORITY,
+			Box::new(call.clone())
+		));
+		assert_ok!(Scheduler::schedule_named(
+			RuntimeOrigin::root(),
+			[1u8; 32],
+			4,
+			LOWEST_PRIORITY,
+			Box::new(call.clone())
+		));
+		assert_ok!(Scheduler::schedule_after(
+			RuntimeOrigin::root(),
+			after,
+			LOWEST_PRIORITY,
+			Box::new(call.clone())
+		));
+		assert_ok!(Scheduler::schedule_named_after(
+			RuntimeOrigin::root(),
+			[2u8; 32],
+			after,
+			LOWEST_PRIORITY,
+			Box::new(call)
+		));
+
+		assert_eq!(Scheduler::occupied_slots(full), capacity);
+		assert_eq!(Scheduler::occupied_slots(next), 4);
+		assert_eq!(Lookup::<Test>::get([1u8; 32]), Some((next, 1)));
+		assert_eq!(Lookup::<Test>::get([2u8; 32]), Some((next, 3)));
+
+		run_to_block(5);
+		assert_eq!(logger::log().iter().filter(|(_, i)| *i == 42).count(), 4);
+	});
+}
+
+#[test]
+fn schedule_after_slides_to_the_next_timestamp_bucket() {
+	use frame_support::traits::schedule::LOWEST_PRIORITY;
+
+	new_test_ext().execute_with(|| {
+		let bucket = <Test as Config>::TimestampBucketSize::get();
+		let after = BlockNumberOrTimestamp::Timestamp(bucket / 2);
+		let full = BlockNumberOrTimestamp::Timestamp(2 * bucket);
+		fill_lowest_priority_slots(DispatchTime::After(after));
+		let capacity = Scheduler::occupied_slots(full);
+
+		assert_ok!(Scheduler::schedule_after(
+			RuntimeOrigin::root(),
+			after,
+			LOWEST_PRIORITY,
+			Box::new(RuntimeCall::Logger(LoggerCall::log {
+				i: 42,
+				weight: Weight::from_parts(10, 0)
+			}))
+		));
+
+		assert_eq!(Scheduler::occupied_slots(full), capacity);
+		assert_eq!(Scheduler::occupied_slots(BlockNumberOrTimestamp::Timestamp(3 * bucket)), 1);
+	});
+}
+
+/// A schedule slides at most `MAX_AGENDA_SLIDES` agendas, and fails without a trace once
+/// those are full as well.
+#[test]
+fn schedule_slide_is_bounded() {
+	use frame_support::traits::schedule::LOWEST_PRIORITY;
+
+	new_test_ext().execute_with(|| {
+		let call =
+			RuntimeCall::Logger(LoggerCall::log { i: 42, weight: Weight::from_parts(10, 0) });
+		let last = 4 + u64::from(MAX_AGENDA_SLIDES);
+		for block in 4..last {
+			fill_lowest_priority_slots(DispatchTime::At(block));
+		}
+
+		assert_ok!(Scheduler::schedule(
+			RuntimeOrigin::root(),
+			4,
+			LOWEST_PRIORITY,
+			Box::new(call.clone())
+		));
+		assert_eq!(Scheduler::occupied_slots(BlockNumberOrTimestamp::BlockNumber(last)), 1);
+
+		fill_lowest_priority_slots(DispatchTime::At(last));
+		assert_noop!(
+			Scheduler::schedule(RuntimeOrigin::root(), 4, LOWEST_PRIORITY, Box::new(call)),
+			DispatchError::Exhausted
+		);
+	});
+}
+
+/// A failed task whose retry agenda is full retries in the next agenda with room, and
+/// keeps its remaining retries.
+#[test]
+fn retry_slides_past_a_full_agenda() {
+	use frame_support::traits::schedule::LOWEST_PRIORITY;
+
+	new_test_ext().execute_with(|| {
+		// The call fails until block 8.
+		Threshold::<Test>::put((8, 100));
+		let call =
+			RuntimeCall::Logger(LoggerCall::timed_log { i: 20, weight: Weight::from_parts(10, 0) });
+		let period = BlockNumberOrTimestamp::BlockNumber(1);
+		assert_ok!(Scheduler::do_schedule(
+			DispatchTime::At(4),
+			LOWEST_PRIORITY,
+			root(),
+			Preimage::bound(call).unwrap(),
+		));
+		assert_ok!(Scheduler::set_retry(
+			root().into(),
+			(BlockNumberOrTimestamp::BlockNumber(4), 0),
+			10,
+			period
+		));
+		fill_lowest_priority_slots(DispatchTime::At(5));
+
+		run_to_block(4);
+		assert_eq!(
+			Retries::<Test>::iter().collect::<Vec<_>>(),
+			vec![(
+				(BlockNumberOrTimestamp::BlockNumber(6), 0),
+				RetryConfig { total_retries: 10, remaining: 9, period }
+			)]
+		);
+
+		run_to_block(8);
+		assert!(logger::log().contains(&(root(), 20)));
+		assert_eq!(Retries::<Test>::iter().count(), 0);
+	});
+}

@@ -97,6 +97,21 @@ use sp_runtime::{
 pub use pallet::*;
 pub use weights::WeightInfo;
 
+/// How many agendas past the one it targets a task may slide while each agenda before has
+/// no room for it. Applies to the `schedule*` dispatchables and to retries; tasks scheduled
+/// through the traits fail with `Exhausted` and leave sliding to their caller.
+pub const MAX_AGENDA_SLIDES: u32 = 16;
+
+/// What placing a task costs on top of its benchmark, which places it in the agenda it
+/// targets, when it slides past [`MAX_AGENDA_SLIDES`] full ones: each is one more `Agenda`
+/// read (proof `added: 12493`) and a decode of its tasks, priced at the per-task slope of
+/// the `schedule` benchmark for all `MaxScheduledPerBlock` (50) tasks.
+fn agenda_slides_weight<T: Config>() -> Weight {
+	Weight::from_parts(16_000_000, 12493)
+		.saturating_add(T::DbWeight::get().reads(1))
+		.saturating_mul(MAX_AGENDA_SLIDES.into())
+}
+
 /// Just a simple index for naming period tasks.
 pub type PeriodicIndex = u32;
 /// The location of a scheduled task that can be used to remove it.
@@ -471,7 +486,8 @@ pub mod pallet {
 	#[pallet::call]
 	impl<T: Config> Pallet<T> {
 		#[pallet::call_index(0)]
-		#[pallet::weight(<T as Config>::WeightInfo::schedule(T::MaxScheduledPerBlock::get()))]
+		#[pallet::weight(<T as Config>::WeightInfo::schedule(T::MaxScheduledPerBlock::get())
+			.saturating_add(agenda_slides_weight::<T>()))]
 		pub fn schedule(
 			origin: OriginFor<T>,
 			when: BlockNumberFor<T>,
@@ -488,6 +504,7 @@ pub mod pallet {
 				origin.caller().clone(),
 				T::Preimages::bound(*call)?,
 				already_requested,
+				MAX_AGENDA_SLIDES,
 			)?;
 			Ok(())
 		}
@@ -507,7 +524,8 @@ pub mod pallet {
 		}
 
 		#[pallet::call_index(2)]
-		#[pallet::weight(<T as Config>::WeightInfo::schedule_named(T::MaxScheduledPerBlock::get()))]
+		#[pallet::weight(<T as Config>::WeightInfo::schedule_named(T::MaxScheduledPerBlock::get())
+			.saturating_add(agenda_slides_weight::<T>()))]
 		pub fn schedule_named(
 			origin: OriginFor<T>,
 			id: TaskName,
@@ -526,6 +544,7 @@ pub mod pallet {
 				origin.caller().clone(),
 				T::Preimages::bound(*call)?,
 				already_requested,
+				MAX_AGENDA_SLIDES,
 			)?;
 			Ok(())
 		}
@@ -541,7 +560,8 @@ pub mod pallet {
 		}
 
 		#[pallet::call_index(4)]
-		#[pallet::weight(<T as Config>::WeightInfo::schedule(T::MaxScheduledPerBlock::get()))]
+		#[pallet::weight(<T as Config>::WeightInfo::schedule(T::MaxScheduledPerBlock::get())
+			.saturating_add(agenda_slides_weight::<T>()))]
 		pub fn schedule_after(
 			origin: OriginFor<T>,
 			after: BlockNumberOrTimestamp<BlockNumberFor<T>, T::Moment>,
@@ -558,12 +578,14 @@ pub mod pallet {
 				origin.caller().clone(),
 				T::Preimages::bound(*call)?,
 				already_requested,
+				MAX_AGENDA_SLIDES,
 			)?;
 			Ok(())
 		}
 
 		#[pallet::call_index(5)]
-		#[pallet::weight(<T as Config>::WeightInfo::schedule_named(T::MaxScheduledPerBlock::get()))]
+		#[pallet::weight(<T as Config>::WeightInfo::schedule_named(T::MaxScheduledPerBlock::get())
+			.saturating_add(agenda_slides_weight::<T>()))]
 		pub fn schedule_named_after(
 			origin: OriginFor<T>,
 			id: TaskName,
@@ -582,6 +604,7 @@ pub mod pallet {
 				origin.caller().clone(),
 				T::Preimages::bound(*call)?,
 				already_requested,
+				MAX_AGENDA_SLIDES,
 			)?;
 			Ok(())
 		}
@@ -591,7 +614,8 @@ pub mod pallet {
 		/// succeeds.
 		///
 		/// Tasks which need to be scheduled for a retry are still subject to weight metering and
-		/// agenda space, same as a regular task.
+		/// agenda space, same as a regular task. A retry whose agenda is full slides to the
+		/// first of the [`MAX_AGENDA_SLIDES`] agendas after it that has room.
 		///
 		/// Tasks scheduled as a result of a retry are unnamed
 		/// clones of the original task. Their retry configuration will be derived from the
@@ -633,7 +657,8 @@ pub mod pallet {
 		/// it succeeds.
 		///
 		/// Tasks which need to be scheduled for a retry are still subject to weight metering and
-		/// agenda space, same as a regular task.
+		/// agenda space, same as a regular task. A retry whose agenda is full slides to the
+		/// first of the [`MAX_AGENDA_SLIDES`] agendas after it that has room.
 		///
 		/// Tasks scheduled as a result of a retry are unnamed
 		/// clones of the original task. Their retry configuration will be derived from the
@@ -780,6 +805,36 @@ impl<T: Config> Pallet<T> {
 		Ok(address)
 	}
 
+	/// Places `what` in the agenda `when` or, when that one is full, in the first of the
+	/// `slides` agendas after it that has room. Sliding only delays the task.
+	fn place_task_sliding(
+		mut when: BlockNumberOrTimestampOf<T>,
+		mut what: ScheduledOf<T>,
+		slides: u32,
+	) -> Result<TaskAddressOf<T>, (DispatchError, ScheduledOf<T>)> {
+		for _ in 0..slides {
+			match Self::place_task(when, what) {
+				Err((DispatchError::Exhausted, task)) => {
+					what = task;
+					when = Self::agenda_after(when);
+				},
+				outcome => return outcome,
+			}
+		}
+		Self::place_task(when, what)
+	}
+
+	/// The agenda serviced right after `when`: the next block, or the next timestamp bucket.
+	fn agenda_after(when: BlockNumberOrTimestampOf<T>) -> BlockNumberOrTimestampOf<T> {
+		match when {
+			BlockNumberOrTimestamp::BlockNumber(block) =>
+				BlockNumberOrTimestamp::BlockNumber(block.saturating_add(One::one())),
+			BlockNumberOrTimestamp::Timestamp(moment) => BlockNumberOrTimestamp::Timestamp(
+				moment.saturating_add(T::TimestampBucketSize::get()),
+			),
+		}
+	}
+
 	/// How many tasks an agenda may hold before a task of `priority` is refused.
 	///
 	/// `LOWEST_PRIORITY` tasks (a best-effort, potentially permissionless surface such
@@ -894,7 +949,7 @@ impl<T: Config> Pallet<T> {
 		// shims, benchmarks and tests) cannot tell whether they own a preimage request for the
 		// lookup hash, so keep the historical behavior and unconditionally request one. The
 		// `schedule*` dispatchables use `do_schedule_inner` with a precise flag instead.
-		Self::do_schedule_inner(when, priority, origin, call, true)
+		Self::do_schedule_inner(when, priority, origin, call, true, 0)
 	}
 
 	/// V12 audit #162453: returns `true` if `call` is large enough that `StorePreimage::bound`
@@ -927,6 +982,7 @@ impl<T: Config> Pallet<T> {
 		origin: T::PalletsOrigin,
 		call: BoundedCallOf<T>,
 		request_preimage: bool,
+		slides: u32,
 	) -> Result<TaskAddressOf<T>, DispatchError> {
 		// `call` may carry a preimage noted by `StorePreimage::bound` (called by the scheduler
 		// entrypoints before this). If any later fallible step fails, drop that preimage — but
@@ -941,7 +997,7 @@ impl<T: Config> Pallet<T> {
 		};
 		let lookup_hash = call.lookup_hash();
 		let task = Scheduled { maybe_id: None, priority, call, origin, _phantom: PhantomData };
-		let res = match Self::place_task(when, task) {
+		let res = match Self::place_task_sliding(when, task, slides) {
 			Ok(res) => res,
 			Err((e, task)) => {
 				Self::drop_unscheduled_preimage(&task.call, request_preimage);
@@ -1035,7 +1091,7 @@ impl<T: Config> Pallet<T> {
 	) -> Result<TaskAddressOf<T>, DispatchError> {
 		// See `do_schedule`: keep unconditionally requesting the preimage for callers that hand
 		// over an already-`Bounded` call; the dispatchables use `do_schedule_named_inner`.
-		Self::do_schedule_named_inner(id, when, priority, origin, call, true)
+		Self::do_schedule_named_inner(id, when, priority, origin, call, true, 0)
 	}
 
 	fn do_schedule_named_inner(
@@ -1045,6 +1101,7 @@ impl<T: Config> Pallet<T> {
 		origin: T::PalletsOrigin,
 		call: BoundedCallOf<T>,
 		request_preimage: bool,
+		slides: u32,
 	) -> Result<TaskAddressOf<T>, DispatchError> {
 		// See `do_schedule_inner`: drop the preimage noted by `StorePreimage::bound` on every
 		// fallible path, but only when this task owns it.
@@ -1062,7 +1119,7 @@ impl<T: Config> Pallet<T> {
 		let lookup_hash = call.lookup_hash();
 		let task =
 			Scheduled { maybe_id: Some(id), priority, call, origin, _phantom: Default::default() };
-		let res = match Self::place_task(when, task) {
+		let res = match Self::place_task_sliding(when, task, slides) {
 			Ok(res) => res,
 			Err((e, task)) => {
 				Self::drop_unscheduled_preimage(&task.call, request_preimage);
@@ -1531,7 +1588,7 @@ impl<T: Config> Pallet<T> {
 	/// - there wasn't enough weight to run the task reschedule logic
 	/// - there was no retry configuration in place
 	/// - there were no more retry attempts left
-	/// - the agenda was full.
+	/// - the retry agenda and the [`MAX_AGENDA_SLIDES`] agendas after it were all full.
 	///
 	/// Returns `true` if a retry was successfully scheduled, `false` otherwise.
 	/// The caller should only drop the original task's preimage reference if this returns `false`,
@@ -1545,7 +1602,10 @@ impl<T: Config> Pallet<T> {
 		retry_config: RetryConfig<BlockNumberOrTimestampOf<T>>,
 	) -> bool {
 		if weight
-			.try_consume(T::WeightInfo::schedule_retry(T::MaxScheduledPerBlock::get()))
+			.try_consume(
+				T::WeightInfo::schedule_retry(T::MaxScheduledPerBlock::get())
+					.saturating_add(agenda_slides_weight::<T>()),
+			)
 			.is_err()
 		{
 			Self::deposit_event(Event::RetryFailed {
@@ -1561,7 +1621,7 @@ impl<T: Config> Pallet<T> {
 			None => return false,
 		};
 		match now.saturating_add(&period) {
-			Ok(wake) => match Self::place_task(wake, task.as_retry()) {
+			Ok(wake) => match Self::place_task_sliding(wake, task.as_retry(), MAX_AGENDA_SLIDES) {
 				Ok(address) => {
 					// Retry successfully placed. The retry clone now "owns" the preimage
 					// reference that was held by the original task. The caller should NOT
@@ -1570,8 +1630,8 @@ impl<T: Config> Pallet<T> {
 					true
 				},
 				Err((_, retry_task)) => {
-					// Retry placement failed (agenda full). The retry clone was never
-					// successfully placed, so it doesn't own a preimage reference.
+					// Retry placement failed (every agenda it may slide to is full). The
+					// retry clone was never placed, so it doesn't own a preimage reference.
 					// Do NOT drop the retry clone's preimage here - it never acquired one.
 					// The caller will drop the original task's preimage.
 					Self::deposit_event(Event::RetryFailed {
