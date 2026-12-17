@@ -1796,3 +1796,8 @@ pub mod pallet {
 		}
 	}
 }
+
+#[cfg(feature = "std")]
+pub mod fast_verifier;
+#[cfg(feature = "std")]
+pub mod poseidon1_x4;
