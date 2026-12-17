@@ -874,10 +874,18 @@ where
 		let block_id_to_number =
 			|hash| self.api.block_id_to_number(&BlockId::Hash(hash)).map_err(|e| format!("{}", e));
 
-		let result =
-			self.enactment_state
-				.lock()
-				.update(&event, &compute_tree_route, &block_id_to_number);
+		let best_chain_hash = |number| {
+			self.api
+				.block_id_to_hash(&BlockId::Number(number))
+				.map_err(|e| format!("{}", e))
+		};
+
+		let result = self.enactment_state.lock().update(
+			&event,
+			&compute_tree_route,
+			&block_id_to_number,
+			&best_chain_hash,
+		);
 
 		match result {
 			Err(error) => {
