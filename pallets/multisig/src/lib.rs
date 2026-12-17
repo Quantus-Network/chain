@@ -412,6 +412,9 @@ pub mod pallet {
 		},
 		/// A proposal has been executed
 		/// Contains all data needed for indexing by SubSquid
+		///
+		/// `result` is always `Ok`: a failed inner call fails `execute`, which then
+		/// emits nothing.
 		ProposalExecuted {
 			multisig_address: T::AccountId,
 			proposal_id: u32,
@@ -1153,6 +1156,10 @@ pub mod pallet {
 		/// - Proposal is removed from storage
 		/// - Deposit is returned to the proposer
 		///
+		/// A failed inner call fails `execute` with the same error and changes nothing:
+		/// the proposal stays approved, with its deposit reserved, and can be executed
+		/// again until it expires.
+		///
 		/// Parameters:
 		/// - `multisig_address`: The multisig account
 		/// - `proposal_id`: ID (nonce) of the proposal to execute
@@ -1282,16 +1289,6 @@ pub mod pallet {
 			let result =
 				call.dispatch(frame_system::RawOrigin::Signed(multisig_address.clone()).into());
 
-			// Emit event with execution details
-			Self::deposit_event(Event::ProposalExecuted {
-				multisig_address,
-				proposal_id,
-				proposer: proposal.proposer,
-				call: proposal.call.to_vec(),
-				approvers: proposal.approvals.to_vec(),
-				result: result.as_ref().map(|_| ()).map_err(|e| e.error),
-			});
-
 			// Calculate actual weight: bookkeeping + inner call's actual weight.
 			// Use current_call_weight (recomputed at execute time) as fallback when
 			// post-dispatch info is unavailable.
@@ -1299,13 +1296,26 @@ pub mod pallet {
 				Ok(info) | Err(DispatchErrorWithPostInfo { post_info: info, .. }) =>
 					info.actual_weight.unwrap_or(current_call_weight),
 			};
-			let total_weight = bookkeeping_weight.saturating_add(actual_call_weight);
+			let post_info = PostDispatchInfo {
+				actual_weight: Some(bookkeeping_weight.saturating_add(actual_call_weight)),
+				pays_fee: Pays::Yes,
+			};
 
-			// Always return Ok - the execute extrinsic itself succeeds even if the inner call
-			// fails. The proposal has been removed and deposit returned regardless of inner call
-			// outcome. Check the ProposalExecuted event's `result` field to determine inner call
-			// success.
-			Ok(PostDispatchInfo { actual_weight: Some(total_weight), pays_fee: Pays::Yes })
+			// Failing with the inner call's error makes this dispatchable's storage layer
+			// roll the removal above back, so the approved proposal is not lost to a call
+			// that did nothing.
+			result.map_err(|e| DispatchErrorWithPostInfo { post_info, error: e.error })?;
+
+			Self::deposit_event(Event::ProposalExecuted {
+				multisig_address,
+				proposal_id,
+				proposer: proposal.proposer,
+				call: proposal.call.to_vec(),
+				approvers: proposal.approvals.to_vec(),
+				result: Ok(()),
+			});
+
+			Ok(post_info)
 		}
 	}
 

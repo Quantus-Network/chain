@@ -9,7 +9,7 @@ use frame_support::{
 };
 use qp_high_security::HighSecurityInspector;
 use sp_core::crypto::AccountId32;
-use sp_runtime::{DispatchError, Weight};
+use sp_runtime::{traits::Dispatchable, DispatchError, Weight};
 use std::{cell::RefCell, collections::BTreeSet};
 
 // Thread-local storage for dynamically toggling high-security status in tests
@@ -1135,12 +1135,16 @@ fn proposal_depth_boundary_remains_executable() {
 			0,
 			accepted_bytes,
 		));
-		assert_ok!(Multisig::execute(
-			RuntimeOrigin::signed(bob()),
-			multisig_address.clone(),
-			0,
-			Box::new(accepted),
-		));
+		// The call is dispatched: `batch_all` refuses the `batch_all` nested in it.
+		assert_err_ignore_postinfo(
+			Multisig::execute(
+				RuntimeOrigin::signed(bob()),
+				multisig_address.clone(),
+				0,
+				Box::new(accepted),
+			),
+			frame_system::Error::<Test>::CallFiltered.into(),
+		);
 
 		let rejected = nested_batch_all_call(crate::MAX_MULTISIG_CALL_DEPTH as usize + 1);
 		let rejected_bytes: crate::BoundedCallOf<Test> = rejected.encode().try_into().unwrap();
@@ -2537,73 +2541,63 @@ fn cancel_works_on_approved_proposal() {
 	});
 }
 
-/// Test that execute succeeds (removes proposal) even when the inner call fails.
-/// This is critical because FRAME rolls back on Err, so we must return Ok regardless
-/// of inner call outcome to ensure proposal removal is persisted.
+/// A failed inner call fails `execute` with the same error, and the storage layer of
+/// the dispatched extrinsic rolls the proposal removal back: the approved proposal and
+/// its deposit stay as they were, and executing again once the call can succeed
+/// consumes it.
 #[test]
-fn execute_succeeds_even_when_inner_call_fails() {
+fn execute_keeps_the_proposal_when_the_inner_call_fails() {
 	new_test_ext().execute_with(|| {
 		System::set_block_number(1);
 		let signers = vec![alice(), bob()];
-		// Create a 1-of-2 multisig (threshold 1, so proposal is immediately approved)
+		// Threshold 1: the proposal is approved as soon as it is made.
 		assert_ok!(Multisig::create_multisig(
 			RuntimeOrigin::signed(alice()),
 			signers.clone(),
 			1,
-			0, // nonce
+			0,
 		));
 		let multisig_address = Multisig::derive_multisig_address(&signers, 1, 0);
-
-		// Fund the multisig with a small amount (not enough for the transfer)
 		let _ = Balances::mint_into(&multisig_address, 100);
 
-		// Create a transfer call that will fail (trying to transfer more than balance)
+		// More than the multisig holds.
 		let transfer_call = RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
 			dest: charlie(),
-			value: 1_000_000, // Way more than the multisig has
+			value: 1_000_000,
 		});
-
-		// Propose - should immediately be approved since threshold is 1
 		assert_ok!(Multisig::propose(
 			RuntimeOrigin::signed(alice()),
 			multisig_address.clone(),
 			transfer_call.encode().try_into().unwrap(),
 			100,
 		));
-
-		// Verify proposal is approved
 		let proposal = Proposals::<Test>::get(&multisig_address, 0).unwrap();
 		assert_eq!(proposal.status, ProposalStatus::Approved);
+		let proposer_balance = Balances::free_balance(alice());
+		let events = System::events().len();
 
-		let proposer_balance_before = Balances::free_balance(alice());
-		let deposit = proposal.deposit;
-
-		// Execute - the inner call will fail due to insufficient balance
-		// But execute itself should succeed (return Ok)
-		let result = Multisig::execute(
-			RuntimeOrigin::signed(alice()),
-			multisig_address.clone(),
-			0,
-			stored_runtime_call(&multisig_address, 0),
+		// Dispatched as an extrinsic is, so a failure rolls storage back.
+		let execute = || {
+			RuntimeCall::Multisig(crate::Call::execute {
+				multisig_address: multisig_address.clone(),
+				proposal_id: 0,
+				call: Box::new(transfer_call.clone()),
+			})
+			.dispatch(RuntimeOrigin::signed(alice()))
+		};
+		assert_err_ignore_postinfo(
+			execute(),
+			DispatchError::Token(sp_runtime::TokenError::FundsUnavailable),
 		);
+		assert_eq!(Proposals::<Test>::get(&multisig_address, 0), Some(proposal.clone()));
+		assert_eq!(Multisigs::<Test>::get(&multisig_address).unwrap().active_proposals(), 1);
+		assert_eq!(Balances::free_balance(alice()), proposer_balance, "deposit stays reserved");
+		assert_eq!(System::events().len(), events, "no ProposalExecuted for a failed call");
 
-		// The extrinsic itself should succeed
-		assert_ok!(result);
-
-		// Proposal should be removed from storage
-		assert!(
-			!Proposals::<Test>::contains_key(&multisig_address, 0),
-			"Proposal must be removed even when inner call fails"
-		);
-
-		// Deposit should be returned to proposer
-		assert_eq!(
-			Balances::free_balance(alice()),
-			proposer_balance_before + deposit,
-			"Deposit must be returned even when inner call fails"
-		);
-
-		// ProposalExecuted event should be emitted with the inner call's error
+		let _ = Balances::mint_into(&multisig_address, 2_000_000);
+		assert_ok!(execute());
+		assert!(!Proposals::<Test>::contains_key(&multisig_address, 0));
+		assert_eq!(Balances::free_balance(alice()), proposer_balance + proposal.deposit);
 		System::assert_has_event(
 			Event::ProposalExecuted {
 				multisig_address,
@@ -2611,7 +2605,7 @@ fn execute_succeeds_even_when_inner_call_fails() {
 				proposer: alice(),
 				call: transfer_call.encode(),
 				approvers: vec![alice()],
-				result: Err(DispatchError::Token(sp_runtime::TokenError::FundsUnavailable)),
+				result: Ok(()),
 			}
 			.into(),
 		);
