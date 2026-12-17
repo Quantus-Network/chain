@@ -263,14 +263,15 @@ impl<C: ChainApi, L: EventHandler<C>> EventDispatcher<ExtrinsicHash<C>, C, L> {
 		}
 	}
 
-	/// The block this transaction was included in has been retracted.
-	pub fn retracted(&mut self, block_hash: BlockHash<C>) {
-		if let Some(hashes) = self.finality_watchers.remove(&block_hash) {
-			for hash in hashes {
-				self.fire(&hash, |watcher| watcher.retracted(block_hash));
-				self.event_handler.as_ref().map(|l| l.retracted(hash, block_hash));
-			}
+	/// The block this transaction was included in has been retracted. Returns the transactions
+	/// of the block that awaited finality.
+	pub fn retracted(&mut self, block_hash: BlockHash<C>) -> Vec<ExtrinsicHash<C>> {
+		let hashes = self.finality_watchers.remove(&block_hash).unwrap_or_default();
+		for hash in &hashes {
+			self.fire(hash, |watcher| watcher.retracted(block_hash));
+			self.event_handler.as_ref().map(|l| l.retracted(*hash, block_hash));
 		}
+		hashes
 	}
 
 	/// Notify all watchers that transactions have been finalized

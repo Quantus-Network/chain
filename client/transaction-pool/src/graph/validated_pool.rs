@@ -825,9 +825,18 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 		Ok(())
 	}
 
-	/// Notify the event_dispatcher of retracted blocks
-	pub fn on_block_retracted(&self, block_hash: BlockHash<B>) {
+	/// Notify the event_dispatcher of retracted blocks. Returns the transactions of the block
+	/// that awaited finality.
+	pub fn on_block_retracted(&self, block_hash: BlockHash<B>) -> Vec<ExtrinsicHash<B>> {
 		self.event_dispatcher.write().retracted(block_hash)
+	}
+
+	/// Notify the event_dispatcher of transactions dropped while they were not in the pool.
+	pub fn on_dropped(&self, hashes: impl IntoIterator<Item = ExtrinsicHash<B>>) {
+		let mut event_dispatcher = self.event_dispatcher.write();
+		for hash in hashes {
+			event_dispatcher.dropped(&hash);
+		}
 	}
 
 	/// Removes a transaction subtree from the pool, starting from the given transaction hash.

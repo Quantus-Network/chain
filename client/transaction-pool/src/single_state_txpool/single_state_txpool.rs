@@ -242,6 +242,22 @@ where
 		&self.api
 	}
 
+	/// Returns a predicate that holds for each further transaction of a batch for as long as
+	/// the pool could hold the whole batch, by count and by cumulative bytes. Taking a batch
+	/// only while it holds bounds the validation work and the memory of the batch before the
+	/// pool storage limits, which are enforced only after validation, can engage.
+	fn admission(&self) -> impl FnMut(&RawExtrinsicFor<PoolApi>) -> bool + '_ {
+		let options = self.pool.validated_pool().options();
+		let max_count = options.total_count();
+		let max_bytes = options.ready.total_bytes.saturating_add(options.future.total_bytes);
+		let (mut count, mut bytes) = (0usize, 0usize);
+		move |xt| {
+			count += 1;
+			bytes = bytes.saturating_add(self.api.hash_and_length(xt).1);
+			count <= max_count && bytes <= max_bytes
+		}
+	}
+
 	async fn ready_at_with_timeout_internal(
 		&self,
 		at: Block::Hash,
@@ -275,26 +291,15 @@ where
 		let pool = self.pool.clone();
 
 		// Pre-validation admission control: accept only as many transactions as the pool
-		// could possibly hold (count and cumulative bytes) and reject the excess up front.
-		// This bounds the validation work and the memory retained by a single batch before
-		// the pool storage limits (which are enforced only after validation) can engage.
-		let options = pool.validated_pool().options();
-		let max_count = options.total_count();
-		let max_bytes = options.ready.total_bytes.saturating_add(options.future.total_bytes);
-
+		// could possibly hold and reject the excess up front.
 		let total_count = xts.len();
-		let mut cumulative_bytes = 0usize;
-		let mut accepted = Vec::with_capacity(total_count.min(max_count));
-		for xt in xts {
-			cumulative_bytes = cumulative_bytes.saturating_add(self.api.hash_and_length(&xt).1);
-			if accepted.len() >= max_count || cumulative_bytes > max_bytes {
-				break;
-			}
-			accepted.push((
-				TimedTransactionSource::from_transaction_source(source, false),
-				Arc::from(xt),
-			));
-		}
+		let accepted = xts
+			.into_iter()
+			.take_while(self.admission())
+			.map(|xt| {
+				(TimedTransactionSource::from_transaction_source(source, false), Arc::from(xt))
+			})
+			.collect::<Vec<_>>();
 		let rejected_count = total_count - accepted.len();
 		if rejected_count > 0 {
 			warn!(
@@ -696,8 +701,8 @@ where
 {
 	/// Handles enactment and retraction of blocks, prunes stale transactions
 	/// (that have already been enacted) and resubmits transactions that were
-	/// retracted.
-	async fn handle_enactment(&self, tree_route: TreeRoute<Block>) {
+	/// retracted. The enacted blocks are left unpruned unless `prune_enacted`.
+	async fn handle_enactment(&self, tree_route: TreeRoute<Block>, prune_enacted: bool) {
 		trace!(target: LOG_TARGET, ?tree_route, "handle_enactment tree_route.");
 		let pool = self.pool.clone();
 		let api = self.api.clone();
@@ -716,9 +721,15 @@ where
 			Some(20u32.into()),
 		);
 
+		// Revalidation must not see the pool partly maintained. Queuing the ready
+		// transactions for it below resumes it.
+		self.revalidation_queue.suspend();
+
 		// We keep track of everything we prune so that later we won't add
 		// transactions with those hashes from the retracted blocks.
 		let mut pruned_log = HashSet::<ExtrinsicHash<PoolApi>>::new();
+		// The transactions that are told of the retraction of their block.
+		let mut retracted_log = Vec::new();
 
 		// If there is a tree route, we use this to prune known tx based on the enacted
 		// blocks. Before pruning enacted transactions, we inform the listeners about
@@ -727,14 +738,12 @@ where
 		// send first the retract and then the prune event.
 		for retracted in tree_route.retracted() {
 			// notify txs awaiting finality that it has been retracted
-			pool.validated_pool().on_block_retracted(retracted.hash);
+			retracted_log.extend(pool.validated_pool().on_block_retracted(retracted.hash));
 		}
 
+		let enacted = if prune_enacted { tree_route.enacted() } else { &[] };
 		future::join_all(
-			tree_route
-				.enacted()
-				.iter()
-				.map(|h| prune_known_txs_for_block(h, &*api, &*pool, None, None)),
+			enacted.iter().map(|h| prune_known_txs_for_block(h, &*api, &*pool, None, None)),
 		)
 		.await
 		.into_iter()
@@ -746,9 +755,14 @@ where
 			.report(|metrics| metrics.block_transactions_pruned.inc_by(pruned_log.len() as u64));
 
 		if next_action.resubmit {
+			let mut admit = self.admission();
+			let mut admitted_all = true;
 			let mut resubmit_transactions = Vec::new();
 
 			for retracted in tree_route.retracted().iter().rev() {
+				if !admitted_all {
+					break;
+				}
 				let hash = retracted.hash;
 
 				let block_transactions = api
@@ -765,25 +779,32 @@ where
 
 				resubmit_transactions.extend(
 					//todo: arctx - we need to get ref from somewhere
-					block_transactions.into_iter().map(Arc::from).filter_map(|tx| {
-						let tx_hash = pool.hash_of(&tx);
-						let contains = pruned_log.contains(&tx_hash);
+					block_transactions
+						.into_iter()
+						.map(Arc::from)
+						.filter_map(|tx| {
+							let tx_hash = pool.hash_of(&tx);
+							let contains = pruned_log.contains(&tx_hash);
 
-						// need to count all transactions, not just filtered, here
-						resubmitted_to_report += 1;
+							// need to count all transactions, not just filtered, here
+							resubmitted_to_report += 1;
 
-						if !contains {
-							trace!(target: LOG_TARGET, ?tx_hash, ?hash, "Resubmitting from retracted block.");
-							Some((
-								// These transactions are coming from retracted blocks, we should
-								// simply consider them external.
-								TimedTransactionSource::new_external(false),
-								tx,
-							))
-						} else {
-							None
-						}
-					}),
+							if !contains {
+								trace!(target: LOG_TARGET, ?tx_hash, ?hash, "Resubmitting from retracted block.");
+								Some((
+									// These transactions are coming from retracted blocks, we
+									// should simply consider them external.
+									TimedTransactionSource::new_external(false),
+									tx,
+								))
+							} else {
+								None
+							}
+						})
+						.take_while(|(_, tx)| {
+							admitted_all = admit(tx);
+							admitted_all
+						}),
 				);
 
 				self.metrics.report(|metrics| {
@@ -791,6 +812,20 @@ where
 				});
 			}
 
+			if !admitted_all {
+				warn!(
+					target: LOG_TARGET,
+					"Not resubmitting retracted transactions exceeding pool capacity."
+				);
+				// Retraction is not a final status, and nothing else would give them one.
+				let resubmitted = resubmit_transactions
+					.iter()
+					.map(|(_, tx)| pool.hash_of(tx))
+					.collect::<HashSet<_>>();
+				pool.validated_pool().on_dropped(retracted_log.into_iter().filter(|tx_hash| {
+					!pruned_log.contains(tx_hash) && !resubmitted.contains(tx_hash)
+				}));
+			}
 			pool.resubmit_at(
 				&hash_and_number,
 				resubmit_transactions,
@@ -848,7 +883,10 @@ where
 			Ok(EnactmentAction::Skip) => return,
 			Ok(EnactmentAction::HandleFinalization) => {},
 			Ok(EnactmentAction::HandleEnactment(tree_route)) => {
-				self.handle_enactment(tree_route).await;
+				self.handle_enactment(tree_route, true).await;
+			},
+			Ok(EnactmentAction::HandleRetraction(tree_route)) => {
+				self.handle_enactment(tree_route, false).await;
 			},
 		};
 
@@ -972,6 +1010,77 @@ mod tests {
 	async fn retracted_transactions_keep_execution_order() {
 		let (pool, api) = test_pool(Default::default());
 		pool_scenarios::retracted_transactions_keep_execution_order(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn skipped_reorg_resubmits_retracted_transactions() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::skipped_reorg_resubmits_retracted_transactions(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn skipped_reorg_moves_pending_revalidation_to_new_best() {
+		let api = Arc::new(MockChainApi::default());
+		let genesis = H256::from_low_u64_be(0);
+		let (pool, revalidation) =
+			BasicPool::new_test(api.clone(), genesis, genesis, Default::default());
+		pool_scenarios::skipped_reorg_moves_pending_revalidation_to_new_best(
+			&pool,
+			&api,
+			revalidation,
+		)
+		.await;
+	}
+
+	/// Options of a pool that holds `capacity` transactions, all of them ready.
+	fn capacity(capacity: usize) -> graph::Options {
+		graph::Options {
+			ready: graph::base_pool::Limit { count: capacity, total_bytes: 1024 * 1024 },
+			future: graph::base_pool::Limit { count: 0, total_bytes: 0 },
+			..Default::default()
+		}
+	}
+
+	#[tokio::test]
+	async fn reorg_resubmits_within_pool_capacity() {
+		let api = Arc::new(MockChainApi::default());
+		let genesis = H256::from_low_u64_be(0);
+		// Background revalidation is left unstarted, so that only the reorg validates.
+		let (pool, _revalidation) = BasicPool::new_test(api.clone(), genesis, genesis, capacity(4));
+		pool_scenarios::reorg_resubmits_within_pool_capacity(&pool, &api, 4).await;
+	}
+
+	#[tokio::test]
+	async fn reorg_beyond_pool_capacity_keeps_reincluded_transaction() {
+		let (pool, api) = test_pool(capacity(2));
+		pool_scenarios::reorg_beyond_pool_capacity_keeps_reincluded_transaction(&pool, &api, 2)
+			.await;
+	}
+
+	#[tokio::test]
+	async fn revalidation_during_pruning_leaves_block_transactions() {
+		let api = Arc::new(MockChainApi::default());
+		let genesis = H256::from_low_u64_be(0);
+		let (pool, revalidation) =
+			BasicPool::new_test(api.clone(), genesis, genesis, Default::default());
+		pool_scenarios::revalidation_during_pruning_leaves_block_transactions(
+			&pool,
+			&api,
+			revalidation,
+		)
+		.await;
+	}
+
+	#[tokio::test]
+	async fn skipped_reorg_outlives_revalidation_at_old_tip() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::skipped_reorg_outlives_revalidation_at_old_tip(&pool, &api, false).await;
+	}
+
+	#[tokio::test]
+	async fn skipped_reorg_outlives_revalidation_ending_during_it() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::skipped_reorg_outlives_revalidation_at_old_tip(&pool, &api, true).await;
 	}
 
 	#[tokio::test]
