@@ -420,6 +420,35 @@ pub(crate) async fn banned_transaction_pruned_by_another_is_dropped<P: TestPool>
 	assert_eq!(remaining_events(watcher).await, vec![TransactionStatus::Dropped]);
 }
 
+/// A watched transaction whose validity the pool cannot tell when it resubmits it, whether a
+/// block has pruned it without including it or the block that included it is retracted, ends
+/// its watch as dropped: nothing has shown it to be invalid.
+pub(crate) async fn resubmitted_transactions_of_unknown_validity_are_dropped<P: TestPool>(
+	pool: &P,
+	api: &MockChainApi,
+) {
+	let (old_tip, new_tip) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+	let (retracted, pruned) = (xt(1), signed_xt(2, 1));
+	api.add_block(old_tip, GENESIS, vec![retracted.clone()]);
+	api.add_block(new_tip, GENESIS, vec![signed_xt(2, 2)]);
+	api.make_validity_unknown_at(new_tip);
+	let retracted_watcher = watch(pool, retracted).await;
+	let pruned_watcher = watch(pool, pruned).await;
+
+	pool.maintain(new_best_block(old_tip)).await;
+	pool.maintain(new_best_block(new_tip)).await;
+
+	assert_eq!(
+		remaining_events(retracted_watcher).await,
+		vec![
+			TransactionStatus::InBlock((old_tip, 0)),
+			TransactionStatus::Retracted(old_tip),
+			TransactionStatus::Dropped,
+		]
+	);
+	assert_eq!(remaining_events(pruned_watcher).await, vec![TransactionStatus::Dropped]);
+}
+
 /// Until the pool has finished maintaining a new best block, here one that is not above the last
 /// one, as when a heavier fork takes over, block authoring on top of it gets no transactions,
 /// since the block may include them, and has its report of invalid ones ignored.

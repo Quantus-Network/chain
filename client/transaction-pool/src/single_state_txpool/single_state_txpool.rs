@@ -1061,6 +1061,12 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn resubmitted_transactions_of_unknown_validity_are_dropped() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::resubmitted_transactions_of_unknown_validity_are_dropped(&pool, &api).await;
+	}
+
+	#[tokio::test]
 	async fn block_authoring_waits_for_maintenance() {
 		let (pool, api) = test_pool(Default::default());
 		pool_scenarios::block_authoring_waits_for_maintenance(&pool, &api).await;

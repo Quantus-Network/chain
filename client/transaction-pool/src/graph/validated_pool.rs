@@ -306,6 +306,9 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 	}
 
 	/// Submit single pre-validated transaction to the pool.
+	///
+	/// A transaction that is not imported gets no event here. Only the caller knows whether it
+	/// was in the pool before, with a watcher that awaits a final status.
 	fn submit_one(
 		&self,
 		tx: ValidatedTransactionFor<B>,
@@ -363,7 +366,6 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 					?error,
 					"ValidatedPool::submit_one unknown"
 				);
-				self.event_dispatcher.write().invalid(&tx_hash);
 				Err(error)
 			},
 		}

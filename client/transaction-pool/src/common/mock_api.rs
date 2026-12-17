@@ -36,7 +36,8 @@ use sp_runtime::{
 	testing::MockCallU64,
 	traits::{BlakeTwo256, Block as BlockT, Hash as _, Header as _},
 	transaction_validity::{
-		InvalidTransaction, TransactionSource, TransactionValidity, ValidTransaction,
+		InvalidTransaction, TransactionSource, TransactionValidity, UnknownTransaction,
+		ValidTransaction,
 	},
 };
 use std::{
@@ -85,6 +86,8 @@ pub(crate) struct MockChainApi {
 	blocks: Mutex<HashMap<H256, (H256, Vec<Extrinsic>)>>,
 	/// Block at which `validate_transaction` calls wait instead of returning.
 	held_validations: watch::Sender<Option<H256>>,
+	/// Block at which `validate_transaction` calls cannot tell whether a transaction is valid.
+	unknown_validity_block: Mutex<Option<H256>>,
 }
 
 impl MockChainApi {
@@ -112,6 +115,11 @@ impl MockChainApi {
 	/// block or `None`.
 	pub(crate) fn hold_validations_at(&self, block: Option<H256>) {
 		self.held_validations.send_replace(block);
+	}
+
+	/// Makes `validate_transaction` calls at `block` report the validity as unknown.
+	pub(crate) fn make_validity_unknown_at(&self, block: H256) {
+		*self.unknown_validity_block.lock() = Some(block);
 	}
 
 	/// Registers a block so `block_body` and `block_header` know it.
@@ -167,7 +175,9 @@ impl graph::ChainApi for MockChainApi {
 				.flat_map(|(_, body)| body)
 				.any(|included| included.function == uxt.function)
 		};
-		let validity = if tag_is_included {
+		let validity = if *self.unknown_validity_block.lock() == Some(at) {
+			Err(UnknownTransaction::CannotLookup.into())
+		} else if tag_is_included {
 			Err(InvalidTransaction::Stale.into())
 		} else if value >= INVALID_CALL_THRESHOLD {
 			Err(InvalidTransaction::Custom(0).into())
