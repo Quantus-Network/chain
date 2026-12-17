@@ -423,7 +423,7 @@ fn schedule_transfer_with_timestamp_works() {
 		MockTimestamp::<Test>::set_timestamp(
 			expected_timestamp.as_timestamp().unwrap() - timestamp_bucket_size + 1,
 		);
-		run_to_block(2);
+		run_to_block(System::block_number() + MinDelayPeriodBlocks::get());
 		let eps: Balance = 10; // tolerate tiny fee differences
 		assert!(approx_eq_balance(Balances::free_balance(&user), user_balance - amount, eps));
 		assert_eq!(Balances::free_balance(&dest_user), dest_user_balance + amount);
@@ -1190,7 +1190,10 @@ fn full_flow_execute_with_timestamp_delay_works() {
 		MockTimestamp::<Test>::set_timestamp(
 			expected_execution_time.as_timestamp().unwrap() - TimestampBucketSize::get(),
 		);
-		run_to_block(2);
+		let executable_from = System::block_number() + MinDelayPeriodBlocks::get();
+		run_to_block(executable_from - 1);
+		assert!(ReversibleTransfers::pending_dispatches(tx_id).is_some());
+		run_to_block(executable_from);
 
 		let expected_event = Event::TransactionExecuted { tx_id, result: Ok(().into()) };
 		assert!(

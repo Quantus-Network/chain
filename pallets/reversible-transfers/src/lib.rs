@@ -26,8 +26,12 @@ pub use weights::WeightInfo;
 
 use alloc::vec::Vec;
 use frame_support::{
+	migrations::MultiStepMigrator,
 	pallet_prelude::*,
-	traits::tokens::{Fortitude, Restriction},
+	traits::{
+		tokens::{Fortitude, Restriction},
+		Contains, IsSubType,
+	},
 };
 use frame_system::pallet_prelude::*;
 use qp_scheduler::{BlockNumberOrTimestamp, DispatchTime, ScheduleNamed};
@@ -128,6 +132,24 @@ impl<T: Config> Pallet<T> {
 /// How many agendas past the one it targets a scheduled transfer may slide while each
 /// agenda before has no `LOWEST_PRIORITY` slot left.
 pub const MAX_SCHEDULE_RETRIES: u32 = 16;
+
+/// Matches an `execute_transfer` that has to wait: a multi-block migration is keeping every
+/// `cancel` out of the block, or the transfer has not yet been through the blocks recorded in
+/// [`ExecutableFrom`]. Used as the scheduler's `Postponed` filter.
+pub struct ExecutionTooEarly<T>(PhantomData<T>);
+
+impl<T: Config> Contains<RuntimeCallOf<T>> for ExecutionTooEarly<T>
+where
+	RuntimeCallOf<T>: IsSubType<Call<T>>,
+{
+	fn contains(call: &RuntimeCallOf<T>) -> bool {
+		let Some(Call::execute_transfer { tx_id }) = call.is_sub_type() else { return false };
+		T::MultiBlockMigrator::ongoing() ||
+			ExecutableFrom::<T>::get(tx_id).is_some_and(|executable_from| {
+				Pallet::<T>::cancellable_blocks() < executable_from
+			})
+	}
+}
 
 /// Type alias for this config's `BlockNumberOrTimestamp`.
 pub type BlockNumberOrTimestampOf<T> =
@@ -345,6 +367,18 @@ pub mod pallet {
 	// `HighSecuritySet` events let an offchain indexer (Subsquid) answer
 	// "which accounts do I guard?". A bounded on-chain index would let a
 	// stranger fill a popular guardian's slots with unwanted enrollments.
+
+	/// Blocks in which a multi-block migration kept every extrinsic, and so every `cancel`, out.
+	#[pallet::storage]
+	pub type WithheldBlocks<T: Config> = StorageValue<_, BlockNumberFor<T>, ValueQuery>;
+
+	/// The [`Pallet::cancellable_blocks`] count a pending transfer waits for before it executes:
+	/// the count when it was scheduled plus its delay in blocks, or plus
+	/// [`Config::MinDelayPeriodBlocks`] for a timestamp delay. A transfer scheduled before this
+	/// map existed has no entry and waits for its scheduler agenda alone.
+	#[pallet::storage]
+	pub type ExecutableFrom<T: Config> =
+		StorageMap<_, Blake2_128Concat, T::Hash, BlockNumberFor<T>, OptionQuery>;
 
 	/// Monotonically increasing counter used to generate unique transaction IDs.
 	/// Each scheduled transfer increments this value to ensure no two transfers
@@ -687,6 +721,7 @@ pub mod pallet {
 
 				// Release succeeded - now remove metadata and cancel scheduler
 				PendingTransfers::<T>::remove(tx_id);
+				ExecutableFrom::<T>::remove(tx_id);
 
 				if let Ok(id) = Self::make_schedule_id(tx_id) {
 					if let Err(e) = T::Scheduler::cancel_named(id) {
@@ -745,6 +780,15 @@ pub mod pallet {
 
 	#[pallet::hooks]
 	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+		fn on_initialize(_: BlockNumberFor<T>) -> Weight {
+			if T::MultiBlockMigrator::ongoing() {
+				WithheldBlocks::<T>::mutate(|blocks| blocks.saturating_inc());
+				T::DbWeight::get().reads_writes(2, 1)
+			} else {
+				T::DbWeight::get().reads(1)
+			}
+		}
+
 		fn integrity_test() {
 			assert!(
 				!T::MinDelayPeriodBlocks::get().is_zero() &&
@@ -819,6 +863,11 @@ pub mod pallet {
 				indexed_count == pending_count,
 				Other("sender index and pending transfers differ in size")
 			);
+			ensure!(
+				ExecutableFrom::<T>::iter_keys()
+					.all(|tx_id| PendingTransfers::<T>::contains_key(tx_id)),
+				Other("execution threshold of a transfer that is not pending")
+			);
 
 			let reason = HoldReason::ScheduledTransfer.into();
 			for who in frame_system::Account::<T>::iter_keys() {
@@ -886,6 +935,7 @@ pub mod pallet {
 
 			// Remove transfer from storage
 			PendingTransfers::<T>::remove(tx_id);
+			ExecutableFrom::<T>::remove(tx_id);
 
 			// Remove from sender's pending list
 			PendingTransfersBySender::<T>::mutate(&pending.from, |list| {
@@ -934,6 +984,12 @@ pub mod pallet {
 				tx_id.clone().as_ref().try_into().map_err(|_| Error::<T>::InvalidCall)?;
 
 			Ok(task_name)
+		}
+
+		/// The number of blocks so far that could include a `cancel`.
+		pub fn cancellable_blocks() -> BlockNumberFor<T> {
+			T::BlockNumberProvider::current_block_number()
+				.saturating_sub(WithheldBlocks::<T>::get())
 		}
 
 		/// When a transfer scheduled now with `delay` is handed to the scheduler.
@@ -1010,6 +1066,14 @@ pub mod pallet {
 
 			// Store the pending transfer
 			PendingTransfers::<T>::insert(tx_id, new_pending);
+			let delay_blocks = match delay {
+				BlockNumberOrTimestamp::BlockNumber(blocks) => blocks,
+				BlockNumberOrTimestamp::Timestamp(_) => T::MinDelayPeriodBlocks::get(),
+			};
+			ExecutableFrom::<T>::insert(
+				tx_id,
+				Self::cancellable_blocks().saturating_add(delay_blocks),
+			);
 
 			// Add to sender's pending list
 			PendingTransfersBySender::<T>::try_mutate(&from, |list| {
@@ -1111,6 +1175,7 @@ pub mod pallet {
 
 			// Remove from storage
 			PendingTransfers::<T>::remove(tx_id);
+			ExecutableFrom::<T>::remove(tx_id);
 			PendingTransfersBySender::<T>::mutate(&pending.from, |list| {
 				list.retain(|id| *id != tx_id);
 			});

@@ -17,8 +17,9 @@ use sp_runtime::{
 	DispatchResult, Weight,
 };
 
-/// `InvalidTransaction::Custom` code for a high-security signer attaching a tip.
-/// Distinct from the whitelist rejection (`Custom(1)`).
+/// `InvalidTransaction::Custom` code for a high-security signer attaching a tip
+/// that [`HighSecurityFungibleAdapter`] does not allow. Distinct from the
+/// whitelist rejection (`Custom(1)`).
 pub const HIGH_SECURITY_TIP_FORBIDDEN: u8 = 2;
 
 /// `InvalidTransaction::Custom` code when a high-security signer has already
@@ -276,7 +277,7 @@ type InnerFeeAdapter = pallet_transaction_payment::FungibleAdapter<
 	pallet_mining_rewards::TransactionFeesCollector<Runtime>,
 >;
 
-/// `OnChargeTransaction` adapter that forbids tips from high-security signers.
+/// `OnChargeTransaction` adapter that restricts tips from high-security signers.
 ///
 /// The call whitelist cannot see the tip: it lives on the payment extension,
 /// not on `RuntimeCall`. Enforcing it in a wrapper extension proved fragile —
@@ -289,8 +290,12 @@ type InnerFeeAdapter = pallet_transaction_payment::FungibleAdapter<
 /// extension tuple.
 ///
 /// High-security accounts are delayed by design and do not need priority
-/// bidding; a non-zero tip is rejected with `Custom(HIGH_SECURITY_TIP_FORBIDDEN)`
-/// before anything is withdrawn.
+/// bidding, except as a guardian: a `cancel` or `recover_funds` that loses the
+/// bidding for block space until the delay runs out protects nothing. Those two
+/// calls may carry a tip while the fee including it stays within
+/// `MAX_HIGH_SECURITY_INCLUSION_FEE`, which leaves the worst-case drain from a
+/// stolen key unchanged. Any other non-zero tip is rejected with
+/// `Custom(HIGH_SECURITY_TIP_FORBIDDEN)` before anything is withdrawn.
 ///
 /// Weight note: the `HighSecurityAccounts` read happens only on the
 /// tip-carrying path (`can_withdraw_fee` during validation, `withdraw_fee` at
@@ -328,15 +333,27 @@ impl pallet_transaction_payment::WeightInfo for PaymentWeightsWithTipPolicy {
 impl HighSecurityFungibleAdapter {
 	fn reject_high_security_tip(
 		who: &AccountId,
+		call: &RuntimeCall,
+		fee_with_tip: Balance,
 		tip: Balance,
 	) -> Result<(), TransactionValidityError> {
 		// Tip compared first so the storage read is skipped on the zero-tip path.
-		if !tip.is_zero() && crate::configs::HighSecurityConfig::is_high_security(who) {
-			return Err(TransactionValidityError::Invalid(InvalidTransaction::Custom(
-				HIGH_SECURITY_TIP_FORBIDDEN,
-			)));
+		if tip.is_zero() || !crate::configs::HighSecurityConfig::is_high_security(who) {
+			return Ok(());
 		}
-		Ok(())
+		let is_guardian_action = matches!(
+			call,
+			RuntimeCall::ReversibleTransfers(
+				pallet_reversible_transfers::Call::cancel { .. } |
+					pallet_reversible_transfers::Call::recover_funds { .. }
+			)
+		);
+		if is_guardian_action && fee_with_tip <= crate::configs::MAX_HIGH_SECURITY_INCLUSION_FEE {
+			return Ok(());
+		}
+		Err(TransactionValidityError::Invalid(InvalidTransaction::Custom(
+			HIGH_SECURITY_TIP_FORBIDDEN,
+		)))
 	}
 }
 
@@ -357,7 +374,7 @@ impl pallet_transaction_payment::OnChargeTransaction<Runtime> for HighSecurityFu
 		fee_with_tip: Self::Balance,
 		tip: Self::Balance,
 	) -> Result<Self::LiquidityInfo, TransactionValidityError> {
-		Self::reject_high_security_tip(who, tip)?;
+		Self::reject_high_security_tip(who, call, fee_with_tip, tip)?;
 		<InnerFeeAdapter as pallet_transaction_payment::OnChargeTransaction<Runtime>>::withdraw_fee(
 			who,
 			call,
@@ -374,7 +391,7 @@ impl pallet_transaction_payment::OnChargeTransaction<Runtime> for HighSecurityFu
 		fee_with_tip: Self::Balance,
 		tip: Self::Balance,
 	) -> Result<(), TransactionValidityError> {
-		Self::reject_high_security_tip(who, tip)?;
+		Self::reject_high_security_tip(who, call, fee_with_tip, tip)?;
 		<InnerFeeAdapter as pallet_transaction_payment::OnChargeTransaction<Runtime>>::can_withdraw_fee(
 			who,
 			call,
@@ -392,8 +409,7 @@ impl pallet_transaction_payment::OnChargeTransaction<Runtime> for HighSecurityFu
 		tip: Self::Balance,
 		liquidity_info: Self::LiquidityInfo,
 	) -> Result<(), TransactionValidityError> {
-		// No tip re-check: a high-security tip never gets past
-		// `can_withdraw_fee` / `withdraw_fee`, so `tip` is zero here.
+		// No tip re-check: `can_withdraw_fee` / `withdraw_fee` already vetted `tip`.
 		<InnerFeeAdapter as pallet_transaction_payment::OnChargeTransaction<Runtime>>::correct_and_deposit_fee(
 			who,
 			dispatch_info,
@@ -1771,7 +1787,7 @@ mod tests {
 		});
 	}
 
-	// The zero-tip policy lives in the fee adapter, so it fires on every fee
+	// The tip policy lives in the fee adapter, so it fires on every fee
 	// path (mempool and consensus validation, and inclusion-time withdrawal)
 	// regardless of how the extension tuple is composed.
 	#[test]
@@ -1784,8 +1800,9 @@ mod tests {
 				HIGH_SECURITY_TIP_FORBIDDEN,
 			));
 
-			// Charlie is high-security from genesis: any non-zero tip is refused
-			// before funds move, on both the check and the withdrawal paths.
+			// Charlie is high-security from genesis: a tip on anything but a guardian
+			// action is refused before funds move, on both the check and the
+			// withdrawal paths.
 			assert_eq!(
 				<HighSecurityFungibleAdapter as OnChargeTransaction<Runtime>>::can_withdraw_fee(
 					&charlie(),
@@ -1803,6 +1820,32 @@ mod tests {
 					&call,
 					&info,
 					10,
+					10
+				)
+				.unwrap_err(),
+				forbidden
+			);
+
+			// A guardian action may carry a tip up to the fee ceiling.
+			let cancel =
+				RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
+					tx_id: Default::default(),
+				});
+			assert_ok!(
+				<HighSecurityFungibleAdapter as OnChargeTransaction<Runtime>>::can_withdraw_fee(
+					&charlie(),
+					&cancel,
+					&info,
+					10,
+					10
+				)
+			);
+			assert_eq!(
+				<HighSecurityFungibleAdapter as OnChargeTransaction<Runtime>>::can_withdraw_fee(
+					&charlie(),
+					&cancel,
+					&info,
+					crate::configs::MAX_HIGH_SECURITY_INCLUSION_FEE + 1,
 					10
 				)
 				.unwrap_err(),

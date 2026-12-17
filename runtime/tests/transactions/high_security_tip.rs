@@ -2,8 +2,9 @@
 //!
 //! Tips are set the same way a wallet does:
 //! `ChargeTransactionPayment::from(tip)` in the signed `TxExtension` extra,
-//! then `Executive::apply_extrinsic`. The zero-tip policy is enforced by
-//! `HighSecurityFungibleAdapter` inside `OnChargeTransaction`.
+//! then `Executive::apply_extrinsic`. The tip policy is enforced by
+//! `HighSecurityFungibleAdapter` inside `OnChargeTransaction`. The one tip it
+//! lets through is covered in `cancel_window`.
 
 use crate::common::TestCommons;
 use codec::Encode;
