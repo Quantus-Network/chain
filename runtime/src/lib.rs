@@ -184,7 +184,7 @@ pub type TxExtension = (
 	// turn — the wormhole recorder's refund of statically over-charged per-transfer
 	// weight only reaches the payer's fee if it lands first.
 	transaction_extensions::WormholeProofRecorderExtension<Runtime>,
-	// The high-security tip policy is NOT enforced here: it lives in
+	// The high-security zero-tip policy is NOT enforced here: it lives in
 	// `transaction_extensions::HighSecurityFungibleAdapter` (the configured
 	// `OnChargeTransaction`), which every fee path of this extension goes
 	// through, so no refactor of this tuple can silently reopen the tip channel.

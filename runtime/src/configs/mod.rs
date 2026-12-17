@@ -534,10 +534,9 @@ parameter_types! {
 impl pallet_transaction_payment::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
 	// Wraps `FungibleAdapter<Balances, TransactionFeesCollector>` and rejects
-	// a tip from a high-security signer, except one on a `cancel` or
-	// `recover_funds` that keeps the fee within `MAX_HIGH_SECURITY_INCLUSION_FEE`.
-	// Enforced here rather than in the extension tuple so no `TxExtension`
-	// refactor can silently reopen the tip channel.
+	// any non-zero tip from a high-security signer. Enforced here rather than
+	// in the extension tuple so no `TxExtension` refactor can silently reopen
+	// the tip channel.
 	type OnChargeTransaction = crate::transaction_extensions::HighSecurityFungibleAdapter;
 	/// Converts compute weight (ref_time) to fee. Identity (1:1) mapping scaled
 	/// by `FEE_SCALE`, so 1 second of compute costs approximately `FEE_SCALE` UNIT.
@@ -588,8 +587,7 @@ parameter_types! {
 pub const MAX_HIGH_SECURITY_EXTRINSIC_LEN: u32 = 32 * 1024;
 
 /// Max zero-tip inclusion fee of a high-security signer's extrinsic; costlier
-/// ones are rejected before any fee is withdrawn. A tipped `cancel` or
-/// `recover_funds` is held to the same maximum with its tip included.
+/// ones are rejected before any fee is withdrawn.
 ///
 /// Unlike the per-call shape rules (Id-only dest, flat batch, arity, the
 /// length cap above), this bounds the fee itself, so a future whitelisted
@@ -758,8 +756,7 @@ parameter_types! {
 /// it, and leaving it on the list was only another no-op fee path.
 ///
 /// The tip is not part of `RuntimeCall`. High-security signers are forced to a
-/// zero tip, except on a `cancel` or `recover_funds` within the fee ceiling, by
-/// `transaction_extensions::HighSecurityFungibleAdapter` inside
+/// zero tip by `transaction_extensions::HighSecurityFungibleAdapter` inside
 /// `OnChargeTransaction`, which every fee path goes through.
 /// Signed extrinsics from a high-security account are also capped at 16 per
 /// rolling day by `ReversibleTransactionExtension` (see `HighSecurityTxQuota`),
