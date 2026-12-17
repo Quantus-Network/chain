@@ -48,9 +48,7 @@ use sp_blockchain::{HashAndNumber, TreeRoute};
 use sp_core::traits::SpawnEssentialNamed;
 use sp_runtime::{
 	generic::BlockId,
-	traits::{
-		AtLeast32Bit, Block as BlockT, Header as HeaderT, NumberFor, SaturatedConversion, Zero,
-	},
+	traits::{AtLeast32Bit, Block as BlockT, Header as HeaderT, NumberFor, SaturatedConversion},
 	transaction_validity::{TransactionTag as Tag, TransactionValidityError},
 };
 use std::{
@@ -78,48 +76,43 @@ where
 }
 
 struct ReadyPoll<T, Block: BlockT> {
-	updated_at: NumberFor<Block>,
-	pollers: Vec<(NumberFor<Block>, oneshot::Sender<T>)>,
-}
-
-impl<T, Block: BlockT> Default for ReadyPoll<T, Block> {
-	fn default() -> Self {
-		Self { updated_at: NumberFor::<Block>::zero(), pollers: Default::default() }
-	}
+	/// The block that the pool has finished maintaining, or `None` while it maintains another.
+	maintained: Option<Block::Hash>,
+	pollers: Vec<(Block::Hash, oneshot::Sender<T>)>,
 }
 
 impl<T, Block: BlockT> ReadyPoll<T, Block> {
-	fn new(best_block_number: NumberFor<Block>) -> Self {
-		Self { updated_at: best_block_number, pollers: Default::default() }
+	fn new(best_block: Block::Hash) -> Self {
+		Self { maintained: Some(best_block), pollers: Default::default() }
 	}
 
-	fn trigger(&mut self, number: NumberFor<Block>, iterator_factory: impl Fn() -> T) {
-		self.updated_at = number;
+	/// Marks `block` as maintained and answers the pollers that wait for it.
+	fn trigger(&mut self, block: Block::Hash, iterator_factory: impl Fn() -> T) {
+		self.maintained = Some(block);
 
 		let mut idx = 0;
 		while idx < self.pollers.len() {
-			if self.pollers[idx].0 <= number {
+			if self.pollers[idx].0 == block {
 				let poller_sender = self.pollers.swap_remove(idx);
 				trace!(
 					target: LOG_TARGET,
-					?number,
+					?block,
 					"Sending ready signal."
 				);
 				let _ = poller_sender.1.send(iterator_factory());
+			} else if self.pollers[idx].1.is_canceled() {
+				// Nobody waits for it, and the pool may never maintain its block.
+				self.pollers.swap_remove(idx);
 			} else {
 				idx += 1;
 			}
 		}
 	}
 
-	fn add(&mut self, number: NumberFor<Block>) -> oneshot::Receiver<T> {
+	fn add(&mut self, block: Block::Hash) -> oneshot::Receiver<T> {
 		let (sender, receiver) = oneshot::channel();
-		self.pollers.push((number, sender));
+		self.pollers.push((block, sender));
 		receiver
-	}
-
-	fn updated_at(&self) -> NumberFor<Block> {
-		self.updated_at
 	}
 }
 
@@ -168,7 +161,7 @@ where
 				pool,
 				revalidation_queue: Arc::new(revalidation_queue),
 				revalidation_strategy: Arc::new(Mutex::new(RevalidationStrategy::Always)),
-				ready_poll: Default::default(),
+				ready_poll: Arc::new(Mutex::new(ReadyPoll::new(best_block_hash))),
 				metrics: Default::default(),
 				enactment_state: Arc::new(Mutex::new(EnactmentState::new(
 					best_block_hash,
@@ -188,7 +181,6 @@ where
 		prometheus: Option<&PrometheusRegistry>,
 		revalidation_type: RevalidationType,
 		spawner: impl SpawnEssentialNamed,
-		best_block_number: NumberFor<Block>,
 		best_block_hash: Block::Hash,
 		finalized_hash: Block::Hash,
 	) -> Self {
@@ -223,7 +215,7 @@ where
 					RevalidationStrategy::Light(RevalidationStatus::NotScheduled),
 				RevalidationType::Full => RevalidationStrategy::Always,
 			})),
-			ready_poll: Arc::new(Mutex::new(ReadyPoll::new(best_block_number))),
+			ready_poll: Arc::new(Mutex::new(ReadyPoll::new(best_block_hash))),
 			metrics: PrometheusMetrics::new(prometheus),
 			enactment_state: Arc::new(Mutex::new(EnactmentState::new(
 				best_block_hash,
@@ -265,7 +257,8 @@ where
 	) -> ReadyIteratorFor<PoolApi> {
 		select! {
 			ready = self.ready_at(at)=> ready,
-			_ = futures_timer::Delay::new(timeout)=> self.ready()
+			// What is ready before `at` is maintained may be in `at` or one of its ancestors.
+			_ = futures_timer::Delay::new(timeout)=> Box::new(std::iter::empty())
 		}
 	}
 }
@@ -388,9 +381,15 @@ where
 
 	async fn report_invalid(
 		&self,
-		_at: Option<<Self::Block as BlockT>::Hash>,
+		at: Option<<Self::Block as BlockT>::Hash>,
 		invalid_tx_errors: TxInvalidityReportMap<TxHash<Self>>,
 	) -> Vec<Arc<Self::InPoolTransaction>> {
+		// A report made on top of a block says nothing about the pool once it maintains another
+		// block, which the lock keeps it from doing while the report is applied.
+		let ready_poll = self.ready_poll.lock();
+		if at.is_some_and(|at| ready_poll.maintained != Some(at)) {
+			return Vec::new();
+		}
 		let hashes = invalid_tx_errors.keys().map(|h| *h).collect::<Vec<_>>();
 		let removed = self.pool.validated_pool().remove_invalid(&hashes);
 		self.metrics
@@ -419,9 +418,9 @@ where
 	}
 
 	async fn ready_at(&self, at: <Self::Block as BlockT>::Hash) -> ReadyIteratorFor<PoolApi> {
-		let Ok(at) = self.api.resolve_block_number(at) else {
+		if self.api.resolve_block_number(at).is_err() {
 			return Box::new(std::iter::empty()) as Box<_>;
-		};
+		}
 
 		let status = self.status();
 		// If there are no transactions in the pool, it is fine to return early.
@@ -432,24 +431,29 @@ where
 			return Box::new(std::iter::empty()) as Box<_>;
 		}
 
-		if self.ready_poll.lock().updated_at() >= at {
-			trace!(
-				target: LOG_TARGET,
-				?at,
-				"Transaction pool already processed block."
-			);
-			let iterator: ReadyIteratorFor<PoolApi> = Box::new(self.pool.validated_pool().ready());
-			return iterator;
-		}
+		let result = {
+			let mut ready_poll = self.ready_poll.lock();
+			if ready_poll.maintained == Some(at) {
+				trace!(
+					target: LOG_TARGET,
+					?at,
+					"Transaction pool already processed block."
+				);
+				let iterator: ReadyIteratorFor<PoolApi> =
+					Box::new(self.pool.validated_pool().ready());
+				return iterator;
+			}
+			ready_poll.add(at)
+		};
 
-		let result = self.ready_poll.lock().add(at).map(|received| {
-			received.unwrap_or_else(|error| {
-				warn!(target: LOG_TARGET,  ?error, "Error receiving pending set.");
-				Box::new(std::iter::empty())
+		result
+			.map(|received| {
+				received.unwrap_or_else(|error| {
+					warn!(target: LOG_TARGET,  ?error, "Error receiving pending set.");
+					Box::new(std::iter::empty())
+				})
 			})
-		});
-
-		result.await
+			.await
 	}
 
 	fn ready(&self) -> ReadyIteratorFor<PoolApi> {
@@ -503,7 +507,6 @@ where
 			prometheus,
 			RevalidationType::Full,
 			spawner,
-			client.usage_info().chain.best_number,
 			client.usage_info().chain.best_hash,
 			client.usage_info().chain.finalized_hash,
 		);
@@ -721,9 +724,10 @@ where
 			Some(20u32.into()),
 		);
 
-		// Revalidation must not see the pool partly maintained. Queuing the ready
-		// transactions for it below resumes it.
+		// Neither revalidation nor block authoring must see the pool partly maintained. Queuing
+		// the ready transactions for revalidation below resumes it.
 		self.revalidation_queue.suspend();
+		self.ready_poll.lock().maintained = None;
 
 		// We keep track of everything we prune so that later we won't add
 		// transactions with those hashes from the retracted blocks.
@@ -750,6 +754,9 @@ where
 		.for_each(|enacted_log| {
 			pruned_log.extend(enacted_log);
 		});
+		if !prune_enacted {
+			self.revalidation_queue.revalidate_unpruned(hash_and_number).await;
+		}
 
 		self.metrics
 			.report(|metrics| metrics.block_transactions_pruned.inc_by(pruned_log.len() as u64));
@@ -817,14 +824,6 @@ where
 					target: LOG_TARGET,
 					"Not resubmitting retracted transactions exceeding pool capacity."
 				);
-				// Retraction is not a final status, and nothing else would give them one.
-				let resubmitted = resubmit_transactions
-					.iter()
-					.map(|(_, tx)| pool.hash_of(tx))
-					.collect::<HashSet<_>>();
-				pool.validated_pool().on_dropped(retracted_log.into_iter().filter(|tx_hash| {
-					!pruned_log.contains(tx_hash) && !resubmitted.contains(tx_hash)
-				}));
 			}
 			pool.resubmit_at(
 				&hash_and_number,
@@ -832,6 +831,11 @@ where
 				ValidateTransactionPriority::Submitted,
 			)
 			.await;
+			// Retraction is not a final status, and nothing else would give one to a
+			// transaction that no pruned block includes and that did not return to the pool.
+			pool.validated_pool().on_dropped(
+				retracted_log.into_iter().filter(|tx_hash| !pruned_log.contains(tx_hash)),
+			);
 		}
 
 		let extra_pool = pool.clone();
@@ -839,7 +843,7 @@ where
 		// handler of "all blocks notification".
 		self.ready_poll
 			.lock()
-			.trigger(hash_and_number.number, move || Box::new(extra_pool.validated_pool().ready()));
+			.trigger(hash_and_number.hash, move || Box::new(extra_pool.validated_pool().ready()));
 
 		if next_action.revalidate {
 			let hashes = pool.validated_pool().ready().map(|tx| tx.hash).collect();
@@ -870,10 +874,18 @@ where
 		let block_id_to_number =
 			|hash| self.api.block_id_to_number(&BlockId::Hash(hash)).map_err(|e| format!("{}", e));
 
-		let result =
-			self.enactment_state
-				.lock()
-				.update(&event, &compute_tree_route, &block_id_to_number);
+		let best_chain_hash = |number| {
+			self.api
+				.block_id_to_hash(&BlockId::Number(number))
+				.map_err(|e| format!("{}", e))
+		};
+
+		let result = self.enactment_state.lock().update(
+			&event,
+			&compute_tree_route,
+			&block_id_to_number,
+			&best_chain_hash,
+		);
 
 		match result {
 			Err(error) => {
@@ -1016,6 +1028,48 @@ mod tests {
 	async fn skipped_reorg_resubmits_retracted_transactions() {
 		let (pool, api) = test_pool(Default::default());
 		pool_scenarios::skipped_reorg_resubmits_retracted_transactions(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn skipped_reorg_drops_transactions_of_new_fork() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::skipped_reorg_drops_transactions_of_new_fork(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn best_block_jump_drops_included_transaction() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::best_block_jump_drops_included_transaction(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn best_blocks_behind_finalized_are_ignored() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::best_blocks_behind_finalized_are_ignored(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn retracted_transaction_failing_resubmission_is_dropped() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::retracted_transaction_failing_resubmission_is_dropped(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn banned_transaction_pruned_by_another_is_dropped() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::banned_transaction_pruned_by_another_is_dropped(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn resubmitted_transactions_of_unknown_validity_are_dropped() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::resubmitted_transactions_of_unknown_validity_are_dropped(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn block_authoring_waits_for_maintenance() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::block_authoring_waits_for_maintenance(&pool, &api).await;
 	}
 
 	#[tokio::test]

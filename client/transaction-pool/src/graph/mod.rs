@@ -44,6 +44,7 @@ pub use self::pool::{
 pub use validated_pool::{IsValidator, ValidatedPoolSubmitOutcome, ValidatedTransaction};
 
 pub(crate) use listener::EventHandler;
+pub(crate) use pool::ValidatedTransactionFor;
 
 #[cfg(doc)]
 pub(crate) use validated_pool::ValidatedPool;

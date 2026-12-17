@@ -36,7 +36,8 @@ use sp_runtime::{
 	testing::MockCallU64,
 	traits::{BlakeTwo256, Block as BlockT, Hash as _, Header as _},
 	transaction_validity::{
-		InvalidTransaction, TransactionSource, TransactionValidity, ValidTransaction,
+		InvalidTransaction, TransactionSource, TransactionValidity, UnknownTransaction,
+		ValidTransaction,
 	},
 };
 use std::{
@@ -67,9 +68,10 @@ pub(crate) fn signed_xt(value: u64, signer: u64) -> Extrinsic {
 	Extrinsic::new_signed(MockCallU64(value), signer, (), ())
 }
 
-/// Minimal `ChainApi` mock: treats every block id as existing and validates transactions
-/// based on their call value. A transaction is `Stale` at a block that includes one with its
-/// call value, which provides the same tag, and at the descendants of that block.
+/// Minimal `ChainApi` mock: treats every block hash as existing, the registered blocks as the
+/// best chain, and validates transactions based on their call value. A transaction is `Stale`
+/// at a block that includes one with its call value, which provides the same tag, and at the
+/// descendants of that block.
 #[derive(Default)]
 pub(crate) struct MockChainApi {
 	/// Number of performed `validate_transaction` calls.
@@ -78,10 +80,14 @@ pub(crate) struct MockChainApi {
 	budgeted_validation_count: AtomicUsize,
 	/// Number of performed `validate_transaction` calls that an RPC submission made.
 	rpc_validation_count: AtomicUsize,
+	/// Number of performed `validate_transaction` calls that pool maintenance made.
+	maintained_validation_count: AtomicUsize,
 	/// Known blocks: hash to parent hash and body.
 	blocks: Mutex<HashMap<H256, (H256, Vec<Extrinsic>)>>,
 	/// Block at which `validate_transaction` calls wait instead of returning.
 	held_validations: watch::Sender<Option<H256>>,
+	/// Block at which `validate_transaction` calls cannot tell whether a transaction is valid.
+	unknown_validity_block: Mutex<Option<H256>>,
 }
 
 impl MockChainApi {
@@ -100,10 +106,20 @@ impl MockChainApi {
 		self.rpc_validation_count.load(Ordering::Relaxed)
 	}
 
+	/// Returns the number of `validate_transaction` calls that pool maintenance made.
+	pub(crate) fn maintained_validation_count(&self) -> usize {
+		self.maintained_validation_count.load(Ordering::Relaxed)
+	}
+
 	/// Makes `validate_transaction` calls at `block` wait until this is called with another
 	/// block or `None`.
 	pub(crate) fn hold_validations_at(&self, block: Option<H256>) {
 		self.held_validations.send_replace(block);
+	}
+
+	/// Makes `validate_transaction` calls at `block` report the validity as unknown.
+	pub(crate) fn make_validity_unknown_at(&self, block: H256) {
+		*self.unknown_validity_block.lock() = Some(block);
 	}
 
 	/// Registers a block so `block_body` and `block_header` know it.
@@ -141,8 +157,11 @@ impl graph::ChainApi for MockChainApi {
 		at: <Self::Block as BlockT>::Hash,
 		_source: TransactionSource,
 		uxt: ExtrinsicFor<Self>,
-		_priority: ValidateTransactionPriority,
+		priority: ValidateTransactionPriority,
 	) -> Result<TransactionValidity, Self::Error> {
+		let is_maintained = priority == ValidateTransactionPriority::Maintained;
+		self.maintained_validation_count
+			.fetch_add(is_maintained.into(), Ordering::Relaxed);
 		let mut turn = validation_budget::ValidationBudget::turn().await;
 		self.budgeted_validation_count.fetch_add(turn.iter().count(), Ordering::Relaxed);
 		self.rpc_validation_count
@@ -156,7 +175,9 @@ impl graph::ChainApi for MockChainApi {
 				.flat_map(|(_, body)| body)
 				.any(|included| included.function == uxt.function)
 		};
-		let validity = if tag_is_included {
+		let validity = if *self.unknown_validity_block.lock() == Some(at) {
+			Err(UnknownTransaction::CannotLookup.into())
+		} else if tag_is_included {
 			Err(InvalidTransaction::Stale.into())
 		} else if value >= INVALID_CALL_THRESHOLD {
 			Err(InvalidTransaction::Custom(0).into())
@@ -199,7 +220,8 @@ impl graph::ChainApi for MockChainApi {
 		at: &BlockId<Self::Block>,
 	) -> Result<Option<<Self::Block as BlockT>::Hash>, Self::Error> {
 		Ok(match at {
-			BlockId::Number(num) => Some(H256::from_low_u64_be(*num)),
+			BlockId::Number(num) => Some(H256::from_low_u64_be(*num))
+				.filter(|hash| *num == 0 || self.blocks.lock().contains_key(hash)),
 			BlockId::Hash(hash) => Some(*hash),
 		})
 	}
