@@ -2,17 +2,14 @@
 //! that can include a `cancel`.
 
 use crate::common::TestCommons;
-use frame_support::{
-	assert_ok,
-	traits::{OnRuntimeUpgrade, StorageVersion},
-};
+use frame_support::{assert_ok, traits::StorageVersion};
 use pallet_migrations::{Cursor, MigrationCursor};
 use qp_scheduler::BlockNumberOrTimestamp;
 use qp_wormhole::POW_ENGINE_ID;
 use quantus_runtime::{
 	configs::{MinDelayPeriodBlocks, MinDelayPeriodMoment},
-	Balances, Executive, Header, Migrations, ReversibleTransfers, Runtime, RuntimeCall,
-	RuntimeOrigin, System, UncheckedExtrinsic, UNIT,
+	Balances, Executive, Header, ReversibleTransfers, Runtime, RuntimeCall, RuntimeOrigin, System,
+	UncheckedExtrinsic, UNIT,
 };
 use sp_core::H256;
 use sp_runtime::{
@@ -76,12 +73,14 @@ fn enroll_and_schedule(delay: BlockNumberOrTimestamp<u32, u64>) {
 	));
 }
 
-/// Leaves the pending transfer as the runtime before `ExecutableFrom` scheduled it, then runs
-/// the migrations of the upgrade.
-fn upgrade_with_the_transfer_pending() {
+/// Leaves the pending transfer as the runtime before `ExecutableFrom` scheduled it and makes
+/// the next block enact a runtime upgrade. Returns the number of blocks the upgrade's
+/// multi-block migration withholds.
+fn upgrade_with_the_transfer_pending() -> u32 {
 	let _ = pallet_reversible_transfers::ExecutableFrom::<Runtime>::clear(u32::MAX, None);
 	StorageVersion::new(0).put::<ReversibleTransfers>();
-	Migrations::on_runtime_upgrade();
+	frame_system::LastRuntimeUpgrade::<Runtime>::kill();
+	1
 }
 
 fn multi_block_migration_gives_its_blocks_back(pending_at_the_upgrade: bool) {
@@ -90,15 +89,14 @@ fn multi_block_migration_gives_its_blocks_back(pending_at_the_upgrade: bool) {
 		begin_block(now);
 		enroll_and_schedule(BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get()));
 		end_block();
-		if pending_at_the_upgrade {
-			upgrade_with_the_transfer_pending();
-		}
+		let upgrading =
+			if pending_at_the_upgrade { upgrade_with_the_transfer_pending() } else { 0 };
 		let recipient_before = Balances::free_balance(recipient());
 
 		// The migration covers the block the transfer was scheduled for.
 		let scheduled_for = 1 + MinDelayPeriodBlocks::get();
 		let migrating = (scheduled_for - 4)..=(scheduled_for + 5);
-		let executed_at = scheduled_for + migrating.clone().count() as u32;
+		let executed_at = scheduled_for + migrating.clone().count() as u32 + upgrading;
 
 		for number in 2..=executed_at {
 			if number == *migrating.start() {
@@ -111,7 +109,7 @@ fn multi_block_migration_gives_its_blocks_back(pending_at_the_upgrade: bool) {
 			let mode = begin_block(now);
 			assert_eq!(
 				mode == ExtrinsicInclusionMode::OnlyInherents,
-				migrating.contains(&number),
+				migrating.contains(&number) || number <= 1 + upgrading,
 				"block {number}"
 			);
 			assert_eq!(pending_transfers(), usize::from(number < executed_at), "block {number}");
@@ -126,14 +124,13 @@ fn timestamp_delay_spans_the_minimum_delay_in_blocks(pending_at_the_upgrade: boo
 		begin_block(FIRST_BLOCK_TIME);
 		enroll_and_schedule(BlockNumberOrTimestamp::Timestamp(MinDelayPeriodMoment::get()));
 		end_block();
-		if pending_at_the_upgrade {
-			upgrade_with_the_transfer_pending();
-		}
+		let upgrading =
+			if pending_at_the_upgrade { upgrade_with_the_transfer_pending() } else { 0 };
 		let recipient_before = Balances::free_balance(recipient());
 
 		// The whole delay passes between the first block and the second.
 		let mut now = FIRST_BLOCK_TIME + 2 * MinDelayPeriodMoment::get();
-		let executed_at = 1 + MinDelayPeriodBlocks::get();
+		let executed_at = 1 + MinDelayPeriodBlocks::get() + upgrading;
 		for number in 2..=executed_at {
 			begin_block(now);
 			assert_eq!(pending_transfers(), usize::from(number < executed_at), "block {number}");

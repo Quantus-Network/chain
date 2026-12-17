@@ -158,8 +158,11 @@ impl pallet_migrations::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
 	/// Multi-block migrations to run on upgrade. Append in release PRs; remove once the
 	/// `Cursor` is `None` again on-chain (`Historic` keeps completed ones from re-running).
+	///
+	/// `pallet-reversible-transfers` v0 -> v1: record when the transfers already pending become
+	/// executable.
 	#[cfg(not(feature = "runtime-benchmarks"))]
-	type Migrations = ();
+	type Migrations = pallet_reversible_transfers::migrations::v1::RecordExecutableFrom<Runtime>;
 	// Benchmarks need mocked migrations to guarantee that they succeed.
 	#[cfg(feature = "runtime-benchmarks")]
 	type Migrations = pallet_migrations::mock_helpers::MockedMigrations;

@@ -2057,8 +2057,13 @@ fn transfer_slides_past_full_agendas() {
 }
 
 #[test]
-fn migration_gives_pending_transfers_the_wait_of_new_ones() {
-	use frame_support::traits::{OnRuntimeUpgrade, StorageVersion};
+fn backfill_records_pending_transfers_over_several_steps() {
+	use frame_support::{
+		migrations::{SteppedMigration, SteppedMigrationError},
+		traits::{GetStorageVersion, StorageVersion},
+		weights::WeightMeter,
+	};
+	use migrations::v1::RecordExecutableFrom;
 
 	new_test_ext().execute_with(|| {
 		System::set_block_number(1);
@@ -2073,22 +2078,39 @@ fn migration_gives_pending_transfers_the_wait_of_new_ones() {
 			tx_id
 		};
 		let by_block = schedule(BlockNumberOrTimestamp::BlockNumber(50));
-		let by_timestamp =
-			schedule(BlockNumberOrTimestamp::Timestamp(10 * TimestampBucketSize::get()));
+		let by_timestamp = [10, 20]
+			.map(|buckets| BlockNumberOrTimestamp::Timestamp(buckets * TimestampBucketSize::get()))
+			.map(schedule);
 		let recorded_at_scheduling = ExecutableFrom::<Test>::get(by_block);
 		assert!(recorded_at_scheduling.is_some());
 
 		// As the runtime before `ExecutableFrom` left them.
 		let _ = ExecutableFrom::<Test>::clear(u32::MAX, None);
 		StorageVersion::new(0).put::<ReversibleTransfers>();
+
+		let transfer_weight = <Test as frame_system::Config>::DbWeight::get().reads_writes(3, 1);
+		let step = |cursor, transfers: u64| {
+			let mut meter = WeightMeter::with_limit(transfer_weight * (1 + transfers));
+			RecordExecutableFrom::<Test>::step(cursor, &mut meter)
+		};
+		assert!(matches!(step(None, 0), Err(SteppedMigrationError::InsufficientWeight { .. })));
+
 		System::set_block_number(20);
-		migrations::MigrateV0ToV1::<Test>::on_runtime_upgrade();
+		let mut cursor = None;
+		for recorded in 1..=3 {
+			cursor = step(cursor, 1).unwrap();
+			assert!(cursor.is_some());
+			assert_eq!(ExecutableFrom::<Test>::iter().count(), recorded);
+			assert_eq!(ReversibleTransfers::on_chain_storage_version(), 0);
+			System::set_block_number(System::block_number() + 1);
+		}
+		assert!(step(cursor, 1).unwrap().is_none());
+		assert_eq!(ReversibleTransfers::on_chain_storage_version(), 1);
 
 		assert_eq!(ExecutableFrom::<Test>::get(by_block), recorded_at_scheduling);
-		assert_eq!(
-			ExecutableFrom::<Test>::get(by_timestamp),
-			Some(20 + MinDelayPeriodBlocks::get())
-		);
+		for tx_id in by_timestamp {
+			assert_eq!(ExecutableFrom::<Test>::get(tx_id), Some(20 + MinDelayPeriodBlocks::get()));
+		}
 		assert_ok!(ReversibleTransfers::do_try_state());
 	});
 }

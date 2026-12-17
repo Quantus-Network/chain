@@ -824,6 +824,8 @@ pub mod pallet {
 		///
 		/// - every pending transfer is listed exactly once in its sender's index, and the index
 		///   lists nothing else;
+		/// - every pending transfer has an execution threshold once no migration is ongoing, and
+		///   nothing else has one;
 		/// - each sender's `ScheduledTransfer` hold equals the sum of its pending amounts, and no
 		///   other account carries that hold.
 		pub fn do_try_state() -> Result<(), sp_runtime::TryRuntimeError> {
@@ -840,7 +842,7 @@ pub mod pallet {
 					Other("pending transfer missing from its sender index")
 				);
 				ensure!(
-					ExecutableFrom::<T>::contains_key(tx_id),
+					T::MultiBlockMigrator::ongoing() || ExecutableFrom::<T>::contains_key(tx_id),
 					Other("pending transfer without an execution threshold")
 				);
 				let total = owed.entry(pending.from).or_default();
@@ -868,8 +870,9 @@ pub mod pallet {
 				Other("sender index and pending transfers differ in size")
 			);
 			ensure!(
-				ExecutableFrom::<T>::iter_keys().count() as u64 == pending_count,
-				Other("execution thresholds and pending transfers differ in size")
+				ExecutableFrom::<T>::iter_keys()
+					.all(|tx_id| PendingTransfers::<T>::contains_key(tx_id)),
+				Other("execution threshold of a transfer that is not pending")
 			);
 
 			let reason = HoldReason::ScheduledTransfer.into();
