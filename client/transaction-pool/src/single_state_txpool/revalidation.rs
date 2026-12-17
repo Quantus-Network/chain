@@ -76,19 +76,15 @@ async fn validate_batch<Api: ChainApi>(
 	api: &Api,
 	at: &HashAndNumber<Api::Block>,
 	batch: impl IntoIterator<Item = ExtrinsicHash<Api>>,
+	priority: ValidateTransactionPriority,
 ) -> (Vec<ExtrinsicHash<Api>>, IndexMap<ExtrinsicHash<Api>, ValidatedTransactionFor<Api>>) {
 	let mut invalid_hashes = Vec::new();
 	let mut revalidated = IndexMap::new();
 
 	let validation_results = futures::future::join_all(batch.into_iter().filter_map(|ext_hash| {
 		pool.validated_pool().ready_by_hash(&ext_hash).map(|ext| {
-			api.validate_transaction(
-				at.hash,
-				ext.source.clone().into(),
-				ext.data.clone(),
-				ValidateTransactionPriority::Submitted,
-			)
-			.map(move |validation_result| (validation_result, ext_hash, ext))
+			api.validate_transaction(at.hash, ext.source.clone().into(), ext.data.clone(), priority)
+				.map(move |validation_result| (validation_result, ext_hash, ext))
 		})
 	}))
 	.await;
@@ -182,8 +178,14 @@ async fn batch_revalidate<Api: ChainApi>(
 		},
 	};
 
-	let (invalid_hashes, revalidated) =
-		validate_batch(&pool, &api, &HashAndNumber { hash: at, number: block_number }, batch).await;
+	let (invalid_hashes, revalidated) = validate_batch(
+		&pool,
+		&api,
+		&HashAndNumber { hash: at, number: block_number },
+		batch,
+		ValidateTransactionPriority::Submitted,
+	)
+	.await;
 
 	// Holding the lock keeps the pool from maintaining a block while the results are applied.
 	let best_block = best_block.lock();
@@ -397,15 +399,19 @@ where
 
 	/// Revalidates the ready transactions at `at`, a block that the pool reached without pruning
 	/// the blocks before it. One of those blocks may include a transaction that is not valid at
-	/// `at`, so the pool drops such a transaction instead of reporting it as invalid.
+	/// `at`, so the pool drops such a transaction instead of reporting it as invalid, and does
+	/// not ban it.
 	pub async fn revalidate_unpruned(&self, at: &HashAndNumber<Api::Block>) {
 		let validated_pool = self.pool.validated_pool();
 		let ready = validated_pool.ready().map(|tx| tx.hash).collect::<Vec<_>>();
-		let (outdated, revalidated) = validate_batch(&self.pool, &self.api, at, ready).await;
+		// The pool is not ready for block authoring before this ends.
+		let priority = ValidateTransactionPriority::Maintained;
+		let (outdated, revalidated) =
+			validate_batch(&self.pool, &self.api, at, ready, priority).await;
 
 		// Resubmitted first, a transaction keeps no dependency on one that a block has included.
 		self.pool.resubmit(revalidated);
-		validated_pool.remove_subtree(&outdated, true, |event_dispatcher, tx_hash| {
+		validated_pool.remove_subtree(&outdated, false, |event_dispatcher, tx_hash| {
 			event_dispatcher.dropped(&tx_hash)
 		});
 	}

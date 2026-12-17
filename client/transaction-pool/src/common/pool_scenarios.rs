@@ -307,17 +307,18 @@ pub(crate) async fn skipped_reorg_drops_transactions_of_new_fork<P: TestPool>(
 	assert_eq!(remaining_events(pooled_watcher).await, vec![TransactionStatus::Dropped]);
 }
 
-/// A block more than the maintenance skip threshold above the last best one, whether the pool
-/// learns of it as the best block or, if `is_finalized`, as a finalized one, is not pruned, so
+/// A best block more than the maintenance skip threshold above the last one is not pruned, so
 /// the pool cannot tell that one of the blocks up to it includes a transaction: it drops the
-/// transaction instead of reporting it as invalid, and keeps the ones that are still valid.
-pub(crate) async fn block_jump_drops_included_transaction<P: TestPool>(
+/// transaction, without banning it, instead of reporting it as invalid, and keeps the ones
+/// that are still valid. It validates them ahead of submissions, and only at the tip of the
+/// best chain.
+pub(crate) async fn best_block_jump_drops_included_transaction<P: TestPool>(
 	pool: &P,
 	api: &MockChainApi,
-	is_finalized: bool,
 ) {
 	let (included, pending) = (xt(1), xt(2));
-	let tip = (1..=21).map(H256::from_low_u64_be).fold(GENESIS, |parent, block| {
+	let (followed, tip) = (H256::from_low_u64_be(21), H256::from_low_u64_be(22));
+	(1..=22).map(H256::from_low_u64_be).fold(GENESIS, |parent, block| {
 		api.add_block(
 			block,
 			parent,
@@ -325,15 +326,22 @@ pub(crate) async fn block_jump_drops_included_transaction<P: TestPool>(
 		);
 		block
 	});
-	let included_watcher = watch(pool, included).await;
+	let included_watcher = watch(pool, included.clone()).await;
 	let _pending_watcher = watch(pool, pending.clone()).await;
 
-	pool.maintain(if is_finalized { finalized(tip) } else { new_best_block(tip) })
-		.await;
+	let validations = api.validation_count();
+	pool.maintain(new_best_block(followed)).await;
+	assert_eq!(api.validation_count(), validations);
 
+	pool.maintain(new_best_block(tip)).await;
+
+	assert_eq!(api.maintained_validation_count(), 2);
 	assert_eq!(remaining_events(included_watcher).await, vec![TransactionStatus::Dropped]);
 	let ready: Vec<_> = pool.ready_at(tip).await.map(|tx| *tx.hash()).collect();
 	assert_eq!(ready, vec![pool.hash_of(&pending)]);
+	pool.submit_one(GENESIS, TransactionSource::External, included)
+		.await
+		.expect("the dropped transaction is not banned");
 }
 
 /// Best block notifications that finality has passed, however far behind it they are, leave the

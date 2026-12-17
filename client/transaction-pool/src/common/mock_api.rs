@@ -67,9 +67,10 @@ pub(crate) fn signed_xt(value: u64, signer: u64) -> Extrinsic {
 	Extrinsic::new_signed(MockCallU64(value), signer, (), ())
 }
 
-/// Minimal `ChainApi` mock: treats every block id as existing and validates transactions
-/// based on their call value. A transaction is `Stale` at a block that includes one with its
-/// call value, which provides the same tag, and at the descendants of that block.
+/// Minimal `ChainApi` mock: treats every block hash as existing, the registered blocks as the
+/// best chain, and validates transactions based on their call value. A transaction is `Stale`
+/// at a block that includes one with its call value, which provides the same tag, and at the
+/// descendants of that block.
 #[derive(Default)]
 pub(crate) struct MockChainApi {
 	/// Number of performed `validate_transaction` calls.
@@ -78,6 +79,8 @@ pub(crate) struct MockChainApi {
 	budgeted_validation_count: AtomicUsize,
 	/// Number of performed `validate_transaction` calls that an RPC submission made.
 	rpc_validation_count: AtomicUsize,
+	/// Number of performed `validate_transaction` calls that pool maintenance made.
+	maintained_validation_count: AtomicUsize,
 	/// Known blocks: hash to parent hash and body.
 	blocks: Mutex<HashMap<H256, (H256, Vec<Extrinsic>)>>,
 	/// Block at which `validate_transaction` calls wait instead of returning.
@@ -98,6 +101,11 @@ impl MockChainApi {
 	/// Returns the number of `validate_transaction` calls that an RPC submission made.
 	pub(crate) fn rpc_validation_count(&self) -> usize {
 		self.rpc_validation_count.load(Ordering::Relaxed)
+	}
+
+	/// Returns the number of `validate_transaction` calls that pool maintenance made.
+	pub(crate) fn maintained_validation_count(&self) -> usize {
+		self.maintained_validation_count.load(Ordering::Relaxed)
 	}
 
 	/// Makes `validate_transaction` calls at `block` wait until this is called with another
@@ -141,8 +149,11 @@ impl graph::ChainApi for MockChainApi {
 		at: <Self::Block as BlockT>::Hash,
 		_source: TransactionSource,
 		uxt: ExtrinsicFor<Self>,
-		_priority: ValidateTransactionPriority,
+		priority: ValidateTransactionPriority,
 	) -> Result<TransactionValidity, Self::Error> {
+		let is_maintained = priority == ValidateTransactionPriority::Maintained;
+		self.maintained_validation_count
+			.fetch_add(is_maintained.into(), Ordering::Relaxed);
 		let mut turn = validation_budget::ValidationBudget::turn().await;
 		self.budgeted_validation_count.fetch_add(turn.iter().count(), Ordering::Relaxed);
 		self.rpc_validation_count
@@ -199,7 +210,8 @@ impl graph::ChainApi for MockChainApi {
 		at: &BlockId<Self::Block>,
 	) -> Result<Option<<Self::Block as BlockT>::Hash>, Self::Error> {
 		Ok(match at {
-			BlockId::Number(num) => Some(H256::from_low_u64_be(*num)),
+			BlockId::Number(num) => Some(H256::from_low_u64_be(*num))
+				.filter(|hash| *num == 0 || self.blocks.lock().contains_key(hash)),
 			BlockId::Hash(hash) => Some(*hash),
 		})
 	}

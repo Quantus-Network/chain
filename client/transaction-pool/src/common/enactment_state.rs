@@ -21,7 +21,7 @@
 use crate::LOG_TARGET;
 use sc_transaction_pool_api::ChainEvent;
 use sp_blockchain::{HashAndNumber, TreeRoute};
-use sp_runtime::traits::{Block as BlockT, NumberFor, Saturating};
+use sp_runtime::traits::{Block as BlockT, NumberFor, One, Saturating};
 use tracing::{debug, trace};
 
 /// The threshold since the last update where we will skip any maintenance for blocks.
@@ -116,8 +116,8 @@ where
 			_ => None,
 		};
 
-		// Finality is notified apart from best blocks and can come first. The best blocks up to
-		// the finalized one are then behind the pool, which must not go back to them.
+		// Finality is notified apart from best blocks and can come first. The pool must not
+		// then go to the best blocks up to the finalized one.
 		let behind_finalized = !finalized &&
 			matches!(
 				(numbers, hash_to_number(self.recent_finalized_block)),
@@ -141,27 +141,16 @@ where
 
 		if skip_maintenance {
 			debug!(target: LOG_TARGET, "skip maintain: tree_route would be too long");
-			// The route that would show the block on a fork that finality has left behind since
-			// the notification is not computed, but such a block has left the best chain, which
-			// holds the finalized block.
-			let left_best_chain = !finalized &&
-				numbers.is_some_and(|(new, _)| number_to_hash(new) != Ok(Some(new_hash)));
-			if left_best_chain {
-				return Ok(EnactmentAction::Skip);
-			}
-
-			self.force_update(event);
-			// The pool is still revalidated at the block, which becomes its best block: it holds
-			// the transactions that the blocks up to it have included.
 			return Ok(match numbers {
-				Some((number, _)) => {
-					self.recent_best_block = new_hash;
-					EnactmentAction::HandleRetraction(TreeRoute::new(
-						vec![HashAndNumber { hash: new_hash, number }],
-						0,
-					)?)
+				Some((number, _)) if !finalized => self.handle_retraction(
+					event,
+					TreeRoute::new(vec![HashAndNumber { hash: new_hash, number }], 0)?,
+					number_to_hash,
+				),
+				_ => {
+					self.force_update(event);
+					EnactmentAction::Skip
 				},
-				None => EnactmentAction::Skip,
 			});
 		}
 
@@ -184,19 +173,19 @@ where
 		// The block-number check above cannot see deep same-height fork transitions
 		// (the height delta is zero while the route through the common ancestor may be
 		// arbitrarily long), so also bound the length of the actual route before the
-		// pools do per-block prune work on it. A best block switch skipped here still
-		// has its retraction handled.
+		// pools do per-block prune work on it. A switch to the tip of the best chain that
+		// is skipped here still has its retraction handled.
 		let route_len = tree_route.enacted().len() + tree_route.retracted().len();
 		// A finalized ancestor of the best block needs no such work, and its watchers are
 		// only told about finality here, so it is handled however long the route is.
 		let finalizes_ancestor_of_best = finalized && tree_route.enacted().is_empty();
 		if route_len > SKIP_MAINTENANCE_THRESHOLD as usize && !finalizes_ancestor_of_best {
 			debug!(target: LOG_TARGET, route_len, "skip maintain: tree_route too long");
-			self.force_update(event);
 			return Ok(if finalized || retracts_finalized {
+				self.force_update(event);
 				EnactmentAction::Skip
 			} else {
-				EnactmentAction::HandleRetraction(tree_route)
+				self.handle_retraction(event, tree_route, number_to_hash)
 			});
 		}
 
@@ -239,6 +228,34 @@ where
 		self.recent_best_block = new_hash;
 
 		Ok(EnactmentAction::HandleEnactment(tree_route))
+	}
+
+	/// Moves the best block to the last block of `tree_route`, whose blocks are not pruned, if
+	/// that block is the tip of the best chain. Skips the best block `event` otherwise.
+	///
+	/// The pool revalidates what it holds at a block that it reaches without pruning. At a
+	/// block that another has followed on the best chain, it would drop the transactions that
+	/// are only valid since. A block that has left the best chain may be on a fork that
+	/// finality has left behind.
+	fn handle_retraction<BlockHashF>(
+		&mut self,
+		event: &ChainEvent<Block>,
+		tree_route: TreeRoute<Block>,
+		number_to_hash: &BlockHashF,
+	) -> EnactmentAction<Block>
+	where
+		BlockHashF: Fn(NumberFor<Block>) -> Result<Option<Block::Hash>, String>,
+	{
+		let is_best_chain_tip = tree_route.last().is_some_and(|block| {
+			number_to_hash(block.number) == Ok(Some(block.hash)) &&
+				number_to_hash(block.number + One::one()) == Ok(None)
+		});
+		if !is_best_chain_tip {
+			return EnactmentAction::Skip;
+		}
+
+		self.force_update(event);
+		EnactmentAction::HandleRetraction(tree_route)
 	}
 
 	/// Forces update of the state according to the given `ChainEvent`. Intended to be used as a
@@ -839,9 +856,15 @@ mod long_route_tests {
 		}
 	}
 
-	/// The best chain is fork 1.
-	fn number_to_hash(number: NumberFor<Block>) -> Result<Option<Hash>, String> {
-		Ok(Some(if number == 1 { ancestor() } else { fork_block(1, number - 1) }.hash))
+	/// The best chain is the first `len` blocks of fork `fork_id`.
+	fn best_chain(
+		fork_id: u8,
+		len: u64,
+	) -> impl Fn(NumberFor<Block>) -> Result<Option<Hash>, String> {
+		move |number| {
+			let mut chain = std::iter::once(ancestor()).chain(fork(fork_id, len));
+			Ok(chain.find(|x| x.number == number).map(|x| x.hash))
+		}
 	}
 
 	fn assert_es_eq(
@@ -868,13 +891,17 @@ mod long_route_tests {
 		let tree_route_fn =
 			|_: Hash, _: Hash| -> Result<TreeRoute<Block>, String> { Ok(fork_switch_route(LEN)) };
 
+		let event = ChainEvent::NewBestBlock { hash: f2_tip.hash, tree_route: None };
+
+		// Another block has followed the tip of fork 2 on the best chain.
 		let result = es
-			.update(
-				&ChainEvent::NewBestBlock { hash: f2_tip.hash, tree_route: None },
-				&tree_route_fn,
-				&hash_to_number(LEN),
-				&number_to_hash,
-			)
+			.update(&event, &tree_route_fn, &hash_to_number(LEN), &best_chain(2, LEN + 1))
+			.unwrap();
+		assert!(matches!(result, EnactmentAction::Skip));
+		assert_es_eq(&es, f1_tip.clone(), ancestor());
+
+		let result = es
+			.update(&event, &tree_route_fn, &hash_to_number(LEN), &best_chain(2, LEN))
 			.unwrap();
 
 		// 25 retracted + 25 enacted blocks: way above the threshold.
@@ -902,7 +929,7 @@ mod long_route_tests {
 				&ChainEvent::NewBestBlock { hash: f2_tip.hash, tree_route: None },
 				&tree_route_fn,
 				&hash_to_number(LEN),
-				&number_to_hash,
+				&best_chain(2, LEN),
 			)
 			.unwrap();
 
@@ -931,7 +958,7 @@ mod long_route_tests {
 				&ChainEvent::NewBestBlock { hash: f1_first.hash, tree_route: None },
 				&tree_route_fn,
 				&hash_to_number(LEN),
-				&number_to_hash,
+				&best_chain(1, 1),
 			)
 			.unwrap();
 
@@ -943,62 +970,34 @@ mod long_route_tests {
 		assert_es_eq(&es, f1_first, ancestor());
 	}
 
-	/// A new-best notification for a block that finality has passed must be skipped and must
-	/// leave the best block in place, so that the next best block is enacted on top of it.
+	/// A far finalized block is skipped and leaves the best block in place. So do the best
+	/// blocks that finality has passed, that have left the best chain or that another block has
+	/// followed on it, until the tip of the best chain.
 	#[test]
-	fn test_enactment_skip_best_block_behind_finalized() {
-		sp_tracing::try_init_simple();
-		const LEN: u64 = 26;
-
-		let (passed, finalized, next) = (fork_block(1, 2), fork_block(1, 25), fork_block(1, 26));
-		let mut es = EnactmentState::new(ancestor().hash, ancestor().hash);
-		let tree_route_fn = |_: Hash, _: Hash| -> Result<TreeRoute<Block>, String> {
-			TreeRoute::new(vec![finalized.clone(), next.clone()], 0)
-		};
-		let mut update = |event| {
-			es.update(&event, &tree_route_fn, &hash_to_number(LEN), &number_to_hash)
-				.unwrap()
-		};
-
-		let result =
-			update(ChainEvent::Finalized { hash: finalized.hash, tree_route: Arc::from([]) });
-		assert!(
-			matches!(result, EnactmentAction::HandleRetraction(route) if route.last() == Some(&finalized))
-		);
-
-		let result = update(ChainEvent::NewBestBlock { hash: passed.hash, tree_route: None });
-		assert!(matches!(result, EnactmentAction::Skip));
-
-		let result = update(ChainEvent::NewBestBlock { hash: next.hash, tree_route: None });
-		assert!(matches!(result, EnactmentAction::HandleEnactment(_)));
-		assert_es_eq(&es, next, finalized);
-	}
-
-	/// A new-best notification for a block of a fork that finality has left behind must be
-	/// skipped however high the block is, and must leave the best block in place.
-	#[test]
-	fn test_enactment_skip_best_block_of_fork_behind_finalized() {
+	fn test_enactment_skip_best_block_that_is_not_best_chain_tip() {
 		sp_tracing::try_init_simple();
 		const LEN: u64 = 55;
 
-		let (finalized, obsolete, best) =
-			(fork_block(1, 25), fork_block(2, LEN), fork_block(1, LEN));
-		let mut es = EnactmentState::new(finalized.hash, finalized.hash);
+		let (finalized, best) = (fork_block(1, 25), fork_block(1, LEN));
+		let (passed, obsolete, followed) =
+			(fork_block(1, 2), fork_block(2, LEN), fork_block(1, LEN - 1));
+		let mut es = EnactmentState::new(ancestor().hash, ancestor().hash);
 		let tree_route_fn =
 			|_: Hash, _: Hash| -> Result<TreeRoute<Block>, String> { Err("too long".into()) };
-		let mut update = |hash| {
-			es.update(
-				&ChainEvent::NewBestBlock { hash, tree_route: None },
-				&tree_route_fn,
-				&hash_to_number(LEN),
-				&number_to_hash,
-			)
-			.unwrap()
+		let mut update = |event| {
+			es.update(&event, &tree_route_fn, &hash_to_number(LEN), &best_chain(1, LEN))
+				.unwrap()
 		};
+		let new_best = |hash| ChainEvent::NewBestBlock { hash, tree_route: None };
 
-		assert!(matches!(update(obsolete.hash), EnactmentAction::Skip));
+		let result =
+			update(ChainEvent::Finalized { hash: finalized.hash, tree_route: Arc::from([]) });
+		assert!(matches!(result, EnactmentAction::Skip));
+		for skipped in [passed, obsolete, followed] {
+			assert!(matches!(update(new_best(skipped.hash)), EnactmentAction::Skip));
+		}
 		assert!(matches!(
-			update(best.hash),
+			update(new_best(best.hash)),
 			EnactmentAction::HandleRetraction(route) if route.last() == Some(&best)
 		));
 		assert_es_eq(&es, best, finalized);
@@ -1023,7 +1022,7 @@ mod long_route_tests {
 				&ChainEvent::Finalized { hash: f1_first.hash, tree_route: Arc::from([]) },
 				&tree_route_fn,
 				&hash_to_number(LEN),
-				&number_to_hash,
+				&best_chain(1, LEN),
 			)
 			.unwrap();
 
@@ -1050,7 +1049,7 @@ mod long_route_tests {
 				&ChainEvent::Finalized { hash: f2_tip.hash, tree_route: Arc::from([]) },
 				&tree_route_fn,
 				&hash_to_number(LEN),
-				&number_to_hash,
+				&best_chain(1, LEN),
 			)
 			.unwrap();
 
@@ -1077,7 +1076,7 @@ mod long_route_tests {
 				&ChainEvent::NewBestBlock { hash: f2_tip.hash, tree_route: None },
 				&tree_route_fn,
 				&hash_to_number(LEN),
-				&number_to_hash,
+				&best_chain(1, LEN),
 			)
 			.unwrap();
 

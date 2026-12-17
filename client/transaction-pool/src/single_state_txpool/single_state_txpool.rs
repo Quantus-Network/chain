@@ -1039,13 +1039,7 @@ mod tests {
 	#[tokio::test]
 	async fn best_block_jump_drops_included_transaction() {
 		let (pool, api) = test_pool(Default::default());
-		pool_scenarios::block_jump_drops_included_transaction(&pool, &api, false).await;
-	}
-
-	#[tokio::test]
-	async fn finalized_block_jump_drops_included_transaction() {
-		let (pool, api) = test_pool(Default::default());
-		pool_scenarios::block_jump_drops_included_transaction(&pool, &api, true).await;
+		pool_scenarios::best_block_jump_drops_included_transaction(&pool, &api).await;
 	}
 
 	#[tokio::test]
