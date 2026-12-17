@@ -2,14 +2,21 @@
 //! that can include a `cancel`.
 
 use crate::common::TestCommons;
-use frame_support::{assert_ok, traits::StorageVersion};
+use frame_support::{
+	assert_ok,
+	dispatch::DispatchClass,
+	traits::{GetStorageVersion, StorageVersion},
+};
 use pallet_migrations::{Cursor, MigrationCursor};
 use qp_scheduler::BlockNumberOrTimestamp;
 use qp_wormhole::POW_ENGINE_ID;
 use quantus_runtime::{
-	configs::{MinDelayPeriodBlocks, MinDelayPeriodMoment},
-	Balances, Executive, Header, ReversibleTransfers, Runtime, RuntimeCall, RuntimeOrigin, System,
-	UncheckedExtrinsic, UNIT,
+	configs::{
+		MbmReservedWeight, MbmServiceWeight, MinDelayPeriodBlocks, MinDelayPeriodMoment,
+		RuntimeBlockWeights,
+	},
+	Balances, Executive, Header, ReversibleTransfers, Runtime, RuntimeCall, RuntimeOrigin,
+	Scheduler, System, UncheckedExtrinsic, UNIT,
 };
 use sp_core::H256;
 use sp_runtime::{
@@ -159,4 +166,78 @@ fn timestamp_delay_spans_the_minimum_delay() {
 #[test]
 fn timestamp_delay_of_a_transfer_pending_at_the_upgrade_spans_the_minimum_delay() {
 	timestamp_delay_spans_the_minimum_delay_in_blocks(true);
+}
+
+/// Schedules two root calls for `block` that do nothing and together declare about three
+/// quarters of the block's weight.
+fn schedule_three_quarters_of_a_block(block: u32) {
+	let call = RuntimeCall::System(frame_system::Call::kill_prefix {
+		prefix: b"absent".to_vec(),
+		subkeys: 18_000,
+	});
+	for _ in 0..2 {
+		assert_ok!(Scheduler::schedule(RuntimeOrigin::root(), block, 0, Box::new(call.clone())));
+	}
+}
+
+#[test]
+fn backfill_and_scheduler_share_the_block_weight() {
+	TestCommons::new_test_ext().execute_with(|| {
+		begin_block(FIRST_BLOCK_TIME);
+		enroll_and_schedule(BlockNumberOrTimestamp::Timestamp(MinDelayPeriodMoment::get()));
+		// More transfers than one block's weight records next to the scheduler's work.
+		let transfers = 25_000;
+		for number in 1..transfers {
+			pallet_reversible_transfers::PendingTransfers::<Runtime>::insert(
+				H256::from_low_u64_be(number),
+				pallet_reversible_transfers::PendingTransfer {
+					from: owner(),
+					to: recipient(),
+					guardian: owner(),
+					asset_id: None,
+					amount: AMOUNT,
+				},
+			);
+		}
+		schedule_three_quarters_of_a_block(2);
+		schedule_three_quarters_of_a_block(3);
+		end_block();
+		upgrade_with_the_transfer_pending();
+
+		let max_block = RuntimeBlockWeights::get().max_block;
+		// The transfer's timestamp agenda is due, and polled, from the second block on.
+		let mut now = FIRST_BLOCK_TIME + 2 * MinDelayPeriodMoment::get();
+		for number in 2..=3 {
+			begin_block(now);
+			assert!(
+				System::block_weight().total().any_gt(max_block / 2),
+				"the scheduler ran its tasks of block {number}"
+			);
+			assert_eq!(pending_transfers(), 1);
+			end_block();
+			assert!(
+				System::block_weight().total().all_lte(max_block),
+				"block {number} weighs {}",
+				System::block_weight().total()
+			);
+			assert_eq!(Cursor::<Runtime>::exists(), number == 2, "the backfill takes both blocks");
+			now += BLOCK_TIME;
+		}
+		assert_eq!(ReversibleTransfers::on_chain_storage_version(), 1);
+		assert_eq!(
+			pallet_reversible_transfers::ExecutableFrom::<Runtime>::iter().count() as u64,
+			transfers
+		);
+	});
+}
+
+#[test]
+fn migration_step_keeps_its_reserved_weight_in_a_full_block() {
+	TestCommons::new_test_ext().execute_with(|| {
+		System::register_extra_weight_unchecked(
+			RuntimeBlockWeights::get().max_block,
+			DispatchClass::Mandatory,
+		);
+		assert_eq!(MbmServiceWeight::get(), MbmReservedWeight::get());
+	});
 }

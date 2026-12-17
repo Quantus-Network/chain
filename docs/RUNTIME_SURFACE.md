@@ -196,7 +196,7 @@ All `Config` impls live in `runtime/src/configs/mod.rs` unless noted.
 
 ### Index 24 — `MultiBlockMigrations` (`pallet-migrations`)
 - Wired as `frame_system::Config::MultiBlockMigrator`. `Executive` steps it from `on_initialize`/`on_poll`, blocks carry only inherents while a migration is ongoing (`ExtrinsicInclusionMode::OnlyInherents`), and `system.set_code` is refused until it finishes.
-- `Migrations = pallet_reversible_transfers::migrations::v1::RecordExecutableFrom` (mocked migrations under `runtime-benchmarks`), `CursorMaxLen = 65_536`, `IdentifierMaxLen = 256`, `MaxServiceWeight = 80% max block`, `FailedMigrationHandler = FreezeChainOnFailedMigration`.
+- `Migrations = pallet_reversible_transfers::migrations::v1::RecordExecutableFrom` (mocked migrations under `runtime-benchmarks`), `CursorMaxLen = 65_536`, `IdentifierMaxLen = 256`, `MaxServiceWeight` = what the hooks and inherents before the step left of the block, at most 80% and at least 10% of it (`MbmReservedWeight`), so a step and the scheduler's `on_initialize` in the same block stay within the block weight while the other hooks and inherents use no more than 10%, `FailedMigrationHandler = FreezeChainOnFailedMigration`.
 - **Storage:** `Cursor` (active migration + inner cursor; `None` when idle), `Historic` (identifiers of completed migrations, so a migration still in the tuple is not re-run).
 - **Calls (all Root):** `force_set_cursor`(0), `force_set_active_cursor`(1), `force_onboard_mbms`(2), `clear_historic`(3). Emergency levers only; the normal path is `on_runtime_upgrade` onboarding.
 
