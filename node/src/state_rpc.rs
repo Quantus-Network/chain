@@ -15,7 +15,7 @@ use jsonrpsee::{
 	Extensions, PendingSubscriptionSink,
 };
 use quantus_runtime::opaque::Block;
-use sc_client_api::{BlockchainEvents, StorageProvider};
+use sc_client_api::{BlockchainEvents, StorageEventStream, StorageNotification, StorageProvider};
 use sc_rpc::utils::{BoundedVecDeque, PendingSubscription};
 use sc_rpc_api::{check_if_safe, state::Error};
 use sc_rpc_server::MaxResponseSize;
@@ -39,7 +39,8 @@ pub trait BoundedStateApi {
 
 	/// Subscribes to the values of `keys` and their changes, unless a response cannot hold the
 	/// notification of the values. Without `keys`, subscribes a trusted caller to the changes of
-	/// every key.
+	/// every key. The subscription ends at the changes of a block whose notification a response
+	/// cannot hold.
 	#[subscription(
 		name = "state_subscribeStorage" => "state_storage",
 		unsubscribe = "state_unsubscribeStorage",
@@ -80,6 +81,26 @@ fn hex_json_size(bytes: &[u8]) -> usize {
 	"\"0x\"".len() + 2 * bytes.len()
 }
 
+/// `changes`, or `None` if they add more than `max_changes_size` bytes to the JSON of a change
+/// set.
+fn bounded_changes(
+	changes: impl Iterator<Item = (StorageKey, Option<StorageData>)>,
+	max_changes_size: usize,
+) -> Option<Vec<(StorageKey, Option<StorageData>)>> {
+	let mut remaining = max_changes_size;
+	changes
+		.enumerate()
+		.map(|(position, (key, value))| {
+			let value_size = value.as_ref().map_or("null".len(), |value| hex_json_size(&value.0));
+			// A change is `["0x..","0x.."]`, after a comma unless it is the first.
+			let change_size =
+				"[,]".len() + hex_json_size(&key.0) + value_size + usize::from(position > 0);
+			remaining = remaining.checked_sub(change_size)?;
+			Some((key, value))
+		})
+		.collect()
+}
+
 /// Each of `keys` once with its value in `storage`, or `None` if they add more than
 /// `max_changes_size` bytes to the JSON of a change set.
 fn initial_changes(
@@ -87,21 +108,80 @@ fn initial_changes(
 	max_changes_size: usize,
 	storage: impl Fn(&StorageKey) -> Option<StorageData>,
 ) -> Option<Vec<(StorageKey, Option<StorageData>)>> {
-	let mut remaining = max_changes_size;
 	let mut seen = HashSet::new();
-	keys.iter()
+	let changes = keys
+		.iter()
 		.filter(|key| seen.insert(*key))
-		.enumerate()
-		.map(|(position, key)| {
-			let value = storage(key);
-			let value_size = value.as_ref().map_or("null".len(), |value| hex_json_size(&value.0));
-			// A change is `["0x..","0x.."]`, after a comma unless it is the first.
-			let change_size =
-				"[,]".len() + hex_json_size(&key.0) + value_size + usize::from(position > 0);
-			remaining = remaining.checked_sub(change_size)?;
-			Some((key.clone(), value))
+		.map(|key| (key.clone(), storage(key)));
+	bounded_changes(changes, max_changes_size)
+}
+
+/// The top-level changes of each of `notifications`, up to the first whose changes add more than
+/// `max_changes_size` bytes to the JSON of a change set.
+fn later_change_sets(
+	notifications: StorageEventStream<H256>,
+	max_changes_size: usize,
+) -> impl Stream<Item = StorageChangeSet<H256>> {
+	notifications.scan((), move |_, StorageNotification { block, changes }| {
+		let top_level_changes = changes
+			.iter()
+			.filter(|(child_key, ..)| child_key.is_none())
+			.map(|(_, key, value)| (key.clone(), value.cloned()));
+		let changes = bounded_changes(top_level_changes, max_changes_size);
+		if changes.is_none() {
+			log::debug!(
+				target: "rpc",
+				"The changes of block {block:?} exceed the response size; dropping the storage subscription",
+			);
+		}
+		future::ready(changes.map(|changes| StorageChangeSet { block, changes }))
+	})
+}
+
+/// The values of `keys` at the best block of `client`, then their changes in each later block.
+/// Refused if a response of the endpoint cannot hold the notification of the values to `pending`,
+/// and ended at the changes of a block whose notification it cannot hold. A request without
+/// [`MaxResponseSize`] is one from inside the node, whose response has no limit. Without `keys`,
+/// the changes of every key, for a trusted caller.
+fn storage_changes<C>(
+	client: &C,
+	pending: &PendingSubscriptionSink,
+	ext: &Extensions,
+	keys: Option<Vec<StorageKey>>,
+) -> Result<impl Stream<Item = StorageChangeSet<H256>> + Unpin + Send + 'static, ErrorObjectOwned>
+where
+	C: StorageProvider<Block, TFullBackend<Block>> + BlockchainEvents<Block> + HeaderBackend<Block>,
+{
+	if keys.is_none() {
+		check_if_safe(ext)?;
+	}
+	let notifications = client
+		.storage_changes_notification_stream(keys.as_deref(), None)
+		.map_err(client_error)?;
+
+	let block = client.info().best_hash;
+	let max_response_size = ext.get::<MaxResponseSize>().map_or(usize::MAX, |max| max.0 as usize);
+	let without_changes = StorageChangeSet { block, changes: Vec::new() };
+	let max_changes_size = max_response_size.saturating_sub(notification_size(
+		pending.method_name(),
+		pending.subscription_id(),
+		&without_changes,
+	));
+
+	let initial = keys
+		.map(|keys| {
+			let storage = |key: &StorageKey| client.storage(block, key).ok().flatten();
+			initial_changes(&keys, max_changes_size, storage)
+				.map(|changes| StorageChangeSet { block, changes })
+				.ok_or_else(|| {
+					response_too_big(format!("Exceeded max limit of {max_response_size}"))
+				})
 		})
-		.collect()
+		.transpose()?;
+
+	Ok(stream::iter(initial)
+		.chain(later_change_sets(notifications, max_changes_size))
+		.filter(|change_set| future::ready(!change_set.changes.is_empty())))
 }
 
 /// Handler of the bounded `state_getKeys` and `state_subscribeStorage`.
@@ -113,65 +193,6 @@ impl<C> BoundedState<C> {
 	/// Create a new handler that reads the state of `client`.
 	pub fn new(client: Arc<C>) -> Self {
 		Self { client }
-	}
-}
-
-impl<C> BoundedState<C>
-where
-	C: StorageProvider<Block, TFullBackend<Block>> + BlockchainEvents<Block> + HeaderBackend<Block>,
-{
-	/// The values of `keys` at the best block, then their changes in each later block, unless a
-	/// response of the endpoint cannot hold the notification of the values to `pending`. A
-	/// request without [`MaxResponseSize`] is one from inside the node, whose response has no
-	/// limit. Without `keys`, the changes of every key, for a trusted caller.
-	fn storage_changes(
-		&self,
-		pending: &PendingSubscriptionSink,
-		ext: &Extensions,
-		keys: Option<Vec<StorageKey>>,
-	) -> Result<impl Stream<Item = StorageChangeSet<H256>> + Unpin + Send + 'static, ErrorObjectOwned>
-	{
-		if keys.is_none() {
-			check_if_safe(ext)?;
-		}
-		let notifications = self
-			.client
-			.storage_changes_notification_stream(keys.as_deref(), None)
-			.map_err(client_error)?;
-
-		let initial = keys
-			.map(|keys| {
-				let block = self.client.info().best_hash;
-				let max_response_size =
-					ext.get::<MaxResponseSize>().map_or(usize::MAX, |max| max.0 as usize);
-				let without_changes = StorageChangeSet { block, changes: Vec::new() };
-				let max_changes_size = max_response_size.saturating_sub(notification_size(
-					pending.method_name(),
-					pending.subscription_id(),
-					&without_changes,
-				));
-				let storage = |key: &StorageKey| self.client.storage(block, key).ok().flatten();
-				initial_changes(&keys, max_changes_size, storage)
-					.map(|changes| StorageChangeSet { block, changes })
-					.ok_or_else(|| {
-						response_too_big(format!("Exceeded max limit of {max_response_size}"))
-					})
-			})
-			.transpose()?;
-
-		let changes = notifications.map(|notification| StorageChangeSet {
-			block: notification.block,
-			changes: notification
-				.changes
-				.iter()
-				.filter(|(child_key, ..)| child_key.is_none())
-				.map(|(_, key, value)| (key.clone(), value.cloned()))
-				.collect(),
-		});
-
-		Ok(stream::iter(initial)
-			.chain(changes)
-			.filter(|change_set| future::ready(!change_set.changes.is_empty())))
 	}
 }
 
@@ -201,7 +222,15 @@ where
 		ext: &Extensions,
 		keys: Option<Vec<StorageKey>>,
 	) -> SubscriptionResult {
-		match self.storage_changes(&pending, ext, keys) {
+		let (client, ext) = (self.client.clone(), ext.clone());
+		// Reading the values of the keys blocks, so it is kept off the threads that serve the
+		// calls of every connection.
+		let (pending, changes) = tokio::task::spawn_blocking(move || {
+			let changes = storage_changes(&*client, &pending, &ext, keys);
+			(pending, changes)
+		})
+		.await?;
+		match changes {
 			// The server holds the parameters of the request until this call returns, so the
 			// subscription is served by a task of its own.
 			Ok(changes) => drop(tokio::spawn(
@@ -217,7 +246,8 @@ where
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::cell::Cell;
+	use sc_client_api::StorageNotifications;
+	use std::{cell::Cell, iter};
 
 	fn key(index: u32) -> StorageKey {
 		StorageKey(index.to_be_bytes().to_vec())
@@ -283,5 +313,34 @@ mod tests {
 		assert_eq!(reads.replace(0), 3);
 
 		assert_eq!(initial_changes(&keys[..3], max_changes_size, storage), Some(three_changes));
+	}
+
+	/// A notification holds the change of the first block and not the larger one of the second,
+	/// where the change sets end without that of the third.
+	#[test]
+	fn later_change_sets_end_at_one_beyond_the_notification_size() {
+		let notifications = StorageNotifications::<Block>::new(None);
+		let stream = notifications.listen(None, None);
+		let (small, large) = (vec![7; 8], vec![7; 96]);
+		for (block, value) in [(1, &small), (2, &large), (3, &small)] {
+			let change = (key(block).0, Some(value.clone()));
+			let child_changes = iter::empty::<(_, iter::Empty<_>)>();
+			notifications.trigger(
+				&H256::repeat_byte(block as u8),
+				iter::once(change),
+				child_changes,
+			);
+		}
+		drop(notifications);
+		let max_changes_size = "[,]".len() + hex_json_size(&key(1).0) + hex_json_size(&small);
+
+		let change_sets: Vec<_> =
+			futures::executor::block_on(later_change_sets(stream, max_changes_size).collect());
+
+		let first_block = StorageChangeSet {
+			block: H256::repeat_byte(1),
+			changes: vec![(key(1), Some(StorageData(small)))],
+		};
+		assert_eq!(change_sets, [first_block]);
 	}
 }
