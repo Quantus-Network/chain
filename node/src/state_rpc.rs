@@ -7,9 +7,10 @@ use futures::{future, stream, Stream, StreamExt};
 use jsonrpsee::{
 	core::{async_trait, RpcResult, SubscriptionResult},
 	proc_macros::rpc,
+	tokio,
 	types::{
 		error::{OVERSIZED_RESPONSE_CODE, OVERSIZED_RESPONSE_MSG},
-		ErrorObject, ErrorObjectOwned,
+		ErrorObject, ErrorObjectOwned, SubscriptionId, SubscriptionPayload, SubscriptionResponse,
 	},
 	Extensions, PendingSubscriptionSink,
 };
@@ -37,7 +38,8 @@ pub trait BoundedStateApi {
 	fn storage_keys(&self, prefix: StorageKey, hash: Option<H256>) -> RpcResult<Vec<StorageKey>>;
 
 	/// Subscribes to the values of `keys` and their changes, unless a response cannot hold the
-	/// values. Without `keys`, subscribes a trusted caller to the changes of every key.
+	/// notification of the values. Without `keys`, subscribes a trusted caller to the changes of
+	/// every key.
 	#[subscription(
 		name = "state_subscribeStorage" => "state_storage",
 		unsubscribe = "state_unsubscribeStorage",
@@ -62,21 +64,41 @@ fn at_most_max_storage_keys(keys: impl Iterator<Item = StorageKey>) -> Option<Ve
 	(keys.len() <= MAX_STORAGE_KEYS).then_some(keys)
 }
 
-/// Each of `keys` once with its value in `storage`, or `None` if a response of
-/// `max_response_size` bytes cannot hold them. A response holds two hex digits for each byte.
+/// The size in bytes of the notification of `change_set` to the subscription `id` of `method`.
+fn notification_size(
+	method: &str,
+	id: SubscriptionId,
+	change_set: &StorageChangeSet<H256>,
+) -> usize {
+	let payload = SubscriptionPayload { subscription: id, result: change_set };
+	serde_json::to_string(&SubscriptionResponse::new(method.into(), payload))
+		.map_or(usize::MAX, |notification| notification.len())
+}
+
+/// The size in bytes of the JSON of `bytes`, a string of `0x` and two hex digits for each byte.
+fn hex_json_size(bytes: &[u8]) -> usize {
+	"\"0x\"".len() + 2 * bytes.len()
+}
+
+/// Each of `keys` once with its value in `storage`, or `None` if they add more than
+/// `max_changes_size` bytes to the JSON of a change set.
 fn initial_changes(
 	keys: &[StorageKey],
-	max_response_size: usize,
+	max_changes_size: usize,
 	storage: impl Fn(&StorageKey) -> Option<StorageData>,
 ) -> Option<Vec<(StorageKey, Option<StorageData>)>> {
-	let mut remaining = max_response_size / 2;
+	let mut remaining = max_changes_size;
 	let mut seen = HashSet::new();
 	keys.iter()
 		.filter(|key| seen.insert(*key))
-		.map(|key| {
+		.enumerate()
+		.map(|(position, key)| {
 			let value = storage(key);
-			let value_size = value.as_ref().map_or(0, |value| value.0.len());
-			remaining = remaining.checked_sub(key.0.len() + value_size)?;
+			let value_size = value.as_ref().map_or("null".len(), |value| hex_json_size(&value.0));
+			// A change is `["0x..","0x.."]`, after a comma unless it is the first.
+			let change_size =
+				"[,]".len() + hex_json_size(&key.0) + value_size + usize::from(position > 0);
+			remaining = remaining.checked_sub(change_size)?;
 			Some((key.clone(), value))
 		})
 		.collect()
@@ -99,11 +121,12 @@ where
 	C: StorageProvider<Block, TFullBackend<Block>> + BlockchainEvents<Block> + HeaderBackend<Block>,
 {
 	/// The values of `keys` at the best block, then their changes in each later block, unless a
-	/// response of the endpoint cannot hold the values. A request without [`MaxResponseSize`] is
-	/// one from inside the node, whose response has no limit. Without `keys`, the changes of
-	/// every key, for a trusted caller.
+	/// response of the endpoint cannot hold the notification of the values to `pending`. A
+	/// request without [`MaxResponseSize`] is one from inside the node, whose response has no
+	/// limit. Without `keys`, the changes of every key, for a trusted caller.
 	fn storage_changes(
 		&self,
+		pending: &PendingSubscriptionSink,
 		ext: &Extensions,
 		keys: Option<Vec<StorageKey>>,
 	) -> Result<impl Stream<Item = StorageChangeSet<H256>> + Unpin + Send + 'static, ErrorObjectOwned>
@@ -121,8 +144,14 @@ where
 				let block = self.client.info().best_hash;
 				let max_response_size =
 					ext.get::<MaxResponseSize>().map_or(usize::MAX, |max| max.0 as usize);
+				let without_changes = StorageChangeSet { block, changes: Vec::new() };
+				let max_changes_size = max_response_size.saturating_sub(notification_size(
+					pending.method_name(),
+					pending.subscription_id(),
+					&without_changes,
+				));
 				let storage = |key: &StorageKey| self.client.storage(block, key).ok().flatten();
-				initial_changes(&keys, max_response_size, storage)
+				initial_changes(&keys, max_changes_size, storage)
 					.map(|changes| StorageChangeSet { block, changes })
 					.ok_or_else(|| {
 						response_too_big(format!("Exceeded max limit of {max_response_size}"))
@@ -135,9 +164,8 @@ where
 			changes: notification
 				.changes
 				.iter()
-				.filter_map(|(child_key, key, value)| {
-					child_key.is_none().then(|| (key.clone(), value.cloned()))
-				})
+				.filter(|(child_key, ..)| child_key.is_none())
+				.map(|(_, key, value)| (key.clone(), value.cloned()))
 				.collect(),
 		});
 
@@ -173,11 +201,13 @@ where
 		ext: &Extensions,
 		keys: Option<Vec<StorageKey>>,
 	) -> SubscriptionResult {
-		match self.storage_changes(ext, keys) {
-			Ok(changes) =>
+		match self.storage_changes(&pending, ext, keys) {
+			// The server holds the parameters of the request until this call returns, so the
+			// subscription is served by a task of its own.
+			Ok(changes) => drop(tokio::spawn(
 				PendingSubscription::from(pending)
-					.pipe_from_stream(changes, BoundedVecDeque::default())
-					.await,
+					.pipe_from_stream(changes, BoundedVecDeque::default()),
+			)),
 			Err(error) => pending.reject(error).await,
 		}
 		Ok(())
@@ -218,23 +248,40 @@ mod tests {
 		assert_eq!(reads.get(), 2);
 	}
 
-	/// A response holds the hex digits of three keys and their values. With one byte less,
-	/// reading stops at the third of ten keys.
+	/// A notification holds three changes: of a value, of no value and of an empty value. It
+	/// fits in a response of its size, where reading stops at a fourth key, and not in one a
+	/// byte smaller.
 	#[test]
-	fn initial_changes_fit_in_a_response_or_stop_being_read() {
+	fn initial_changes_fit_in_a_notification_or_stop_being_read() {
 		let keys: Vec<_> = (0..10).map(key).collect();
+		let value = StorageData(vec![7; 96]);
 		let reads = Cell::new(0);
-		let storage = |_: &StorageKey| {
+		let storage = |key: &StorageKey| {
 			reads.set(reads.get() + 1);
-			Some(StorageData(vec![7; 96]))
+			match keys.iter().position(|other| other == key) {
+				Some(1) => None,
+				Some(2) => Some(StorageData(Vec::new())),
+				_ => Some(value.clone()),
+			}
 		};
-		let three_changes = 2 * 3 * (4 + 96);
+		let three_changes = vec![
+			(key(0), Some(value.clone())),
+			(key(1), None),
+			(key(2), Some(StorageData(Vec::new()))),
+		];
+		let notification_size = |changes| {
+			let change_set = StorageChangeSet { block: H256::zero(), changes };
+			notification_size("state_storage", SubscriptionId::Num(1), &change_set)
+		};
+		let max_changes_size =
+			notification_size(three_changes.clone()) - notification_size(Vec::new());
 
-		let changes = initial_changes(&keys[..3], three_changes, storage);
-		assert_eq!(changes.map(|changes| changes.len()), Some(3));
+		assert_eq!(initial_changes(&keys, max_changes_size, storage), None);
+		assert_eq!(reads.replace(0), 4);
+
+		assert_eq!(initial_changes(&keys[..3], max_changes_size - 1, storage), None);
 		assert_eq!(reads.replace(0), 3);
 
-		assert_eq!(initial_changes(&keys, three_changes - 1, storage), None);
-		assert_eq!(reads.get(), 3);
+		assert_eq!(initial_changes(&keys[..3], max_changes_size, storage), Some(three_changes));
 	}
 }
