@@ -2,14 +2,17 @@
 //! that can include a `cancel`.
 
 use crate::common::TestCommons;
-use frame_support::assert_ok;
+use frame_support::{
+	assert_ok,
+	traits::{OnRuntimeUpgrade, StorageVersion},
+};
 use pallet_migrations::{Cursor, MigrationCursor};
 use qp_scheduler::BlockNumberOrTimestamp;
 use qp_wormhole::POW_ENGINE_ID;
 use quantus_runtime::{
 	configs::{MinDelayPeriodBlocks, MinDelayPeriodMoment},
-	Balances, Executive, Header, ReversibleTransfers, Runtime, RuntimeCall, RuntimeOrigin, System,
-	UncheckedExtrinsic, UNIT,
+	Balances, Executive, Header, Migrations, ReversibleTransfers, Runtime, RuntimeCall,
+	RuntimeOrigin, System, UncheckedExtrinsic, UNIT,
 };
 use sp_core::H256;
 use sp_runtime::{
@@ -73,13 +76,23 @@ fn enroll_and_schedule(delay: BlockNumberOrTimestamp<u32, u64>) {
 	));
 }
 
-#[test]
-fn multi_block_migration_gives_its_blocks_back_to_the_delay() {
+/// Leaves the pending transfer as the runtime before `ExecutableFrom` scheduled it, then runs
+/// the migrations of the upgrade.
+fn upgrade_with_the_transfer_pending() {
+	let _ = pallet_reversible_transfers::ExecutableFrom::<Runtime>::clear(u32::MAX, None);
+	StorageVersion::new(0).put::<ReversibleTransfers>();
+	Migrations::on_runtime_upgrade();
+}
+
+fn multi_block_migration_gives_its_blocks_back(pending_at_the_upgrade: bool) {
 	TestCommons::new_test_ext().execute_with(|| {
 		let mut now = FIRST_BLOCK_TIME;
 		begin_block(now);
 		enroll_and_schedule(BlockNumberOrTimestamp::BlockNumber(MinDelayPeriodBlocks::get()));
 		end_block();
+		if pending_at_the_upgrade {
+			upgrade_with_the_transfer_pending();
+		}
 		let recipient_before = Balances::free_balance(recipient());
 
 		// The migration covers the block the transfer was scheduled for.
@@ -108,12 +121,14 @@ fn multi_block_migration_gives_its_blocks_back_to_the_delay() {
 	});
 }
 
-#[test]
-fn timestamp_delay_spans_the_minimum_delay_in_blocks() {
+fn timestamp_delay_spans_the_minimum_delay_in_blocks(pending_at_the_upgrade: bool) {
 	TestCommons::new_test_ext().execute_with(|| {
 		begin_block(FIRST_BLOCK_TIME);
 		enroll_and_schedule(BlockNumberOrTimestamp::Timestamp(MinDelayPeriodMoment::get()));
 		end_block();
+		if pending_at_the_upgrade {
+			upgrade_with_the_transfer_pending();
+		}
 		let recipient_before = Balances::free_balance(recipient());
 
 		// The whole delay passes between the first block and the second.
@@ -127,4 +142,24 @@ fn timestamp_delay_spans_the_minimum_delay_in_blocks() {
 		}
 		assert_eq!(Balances::free_balance(recipient()), recipient_before + AMOUNT);
 	});
+}
+
+#[test]
+fn multi_block_migration_gives_its_blocks_back_to_the_delay() {
+	multi_block_migration_gives_its_blocks_back(false);
+}
+
+#[test]
+fn multi_block_migration_gives_its_blocks_back_to_a_transfer_pending_at_the_upgrade() {
+	multi_block_migration_gives_its_blocks_back(true);
+}
+
+#[test]
+fn timestamp_delay_spans_the_minimum_delay() {
+	timestamp_delay_spans_the_minimum_delay_in_blocks(false);
+}
+
+#[test]
+fn timestamp_delay_of_a_transfer_pending_at_the_upgrade_spans_the_minimum_delay() {
+	timestamp_delay_spans_the_minimum_delay_in_blocks(true);
 }

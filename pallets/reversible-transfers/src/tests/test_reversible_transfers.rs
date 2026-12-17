@@ -2055,3 +2055,40 @@ fn transfer_slides_past_full_agendas() {
 		});
 	}
 }
+
+#[test]
+fn migration_gives_pending_transfers_the_wait_of_new_ones() {
+	use frame_support::traits::{OnRuntimeUpgrade, StorageVersion};
+
+	new_test_ext().execute_with(|| {
+		System::set_block_number(1);
+		let schedule = |delay| {
+			let tx_id = calculate_tx_id::<Test>(charlie(), &transfer_call(dave(), 10_000));
+			assert_ok!(ReversibleTransfers::schedule_transfer_with_delay(
+				RuntimeOrigin::signed(charlie()),
+				dave(),
+				10_000,
+				delay,
+			));
+			tx_id
+		};
+		let by_block = schedule(BlockNumberOrTimestamp::BlockNumber(50));
+		let by_timestamp =
+			schedule(BlockNumberOrTimestamp::Timestamp(10 * TimestampBucketSize::get()));
+		let recorded_at_scheduling = ExecutableFrom::<Test>::get(by_block);
+		assert!(recorded_at_scheduling.is_some());
+
+		// As the runtime before `ExecutableFrom` left them.
+		let _ = ExecutableFrom::<Test>::clear(u32::MAX, None);
+		StorageVersion::new(0).put::<ReversibleTransfers>();
+		System::set_block_number(20);
+		migrations::MigrateV0ToV1::<Test>::on_runtime_upgrade();
+
+		assert_eq!(ExecutableFrom::<Test>::get(by_block), recorded_at_scheduling);
+		assert_eq!(
+			ExecutableFrom::<Test>::get(by_timestamp),
+			Some(20 + MinDelayPeriodBlocks::get())
+		);
+		assert_ok!(ReversibleTransfers::do_try_state());
+	});
+}

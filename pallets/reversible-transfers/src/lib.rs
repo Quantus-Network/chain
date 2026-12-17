@@ -21,6 +21,7 @@ mod tests;
 
 #[cfg(feature = "runtime-benchmarks")]
 pub mod benchmarking;
+pub mod migrations;
 pub mod weights;
 pub use weights::WeightInfo;
 
@@ -219,7 +220,7 @@ pub mod pallet {
 	///
 	/// This establishes an explicit baseline for future storage migrations.
 	/// Increment this and add a migration hook when storage layout changes.
-	const STORAGE_VERSION: StorageVersion = StorageVersion::new(0);
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
 	#[pallet::pallet]
 	#[pallet::storage_version(STORAGE_VERSION)]
@@ -374,8 +375,7 @@ pub mod pallet {
 
 	/// The [`Pallet::cancellable_blocks`] count a pending transfer waits for before it executes:
 	/// the count when it was scheduled plus its delay in blocks, or plus
-	/// [`Config::MinDelayPeriodBlocks`] for a timestamp delay. A transfer scheduled before this
-	/// map existed has no entry and waits for its scheduler agenda alone.
+	/// [`Config::MinDelayPeriodBlocks`] for a timestamp delay.
 	#[pallet::storage]
 	pub type ExecutableFrom<T: Config> =
 		StorageMap<_, Blake2_128Concat, T::Hash, BlockNumberFor<T>, OptionQuery>;
@@ -839,6 +839,10 @@ pub mod pallet {
 					PendingTransfersBySender::<T>::get(&pending.from).contains(&tx_id),
 					Other("pending transfer missing from its sender index")
 				);
+				ensure!(
+					ExecutableFrom::<T>::contains_key(tx_id),
+					Other("pending transfer without an execution threshold")
+				);
 				let total = owed.entry(pending.from).or_default();
 				*total = total
 					.checked_add(&pending.amount)
@@ -864,9 +868,8 @@ pub mod pallet {
 				Other("sender index and pending transfers differ in size")
 			);
 			ensure!(
-				ExecutableFrom::<T>::iter_keys()
-					.all(|tx_id| PendingTransfers::<T>::contains_key(tx_id)),
-				Other("execution threshold of a transfer that is not pending")
+				ExecutableFrom::<T>::iter_keys().count() as u64 == pending_count,
+				Other("execution thresholds and pending transfers differ in size")
 			);
 
 			let reason = HoldReason::ScheduledTransfer.into();

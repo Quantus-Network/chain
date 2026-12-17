@@ -214,6 +214,8 @@ pub type Migrations = (
 	pallet_treasury::migrations::MigrateV0ToV1<Runtime>,
 	// v1 -> v2: kill leftover TreasuryPortion; treasury is not paid from emission.
 	pallet_treasury::migrations::MigrateV1ToV2<Runtime>,
+	// v0 -> v1: record when the transfers already pending become executable.
+	pallet_reversible_transfers::migrations::MigrateV0ToV1<Runtime>,
 );
 
 /// Executive: handles dispatch to the various modules.

@@ -1240,6 +1240,14 @@ enum ServiceTaskError {
 use ServiceTaskError::*;
 
 impl<T: Config> Pallet<T> {
+	/// The consumed weight past which the agendas left incomplete by earlier blocks give way to
+	/// the one that is due now: half of what is left of `weight`. A task held back by
+	/// [`Config::Postponed`] is serviced again every block, so without this limit enough of them
+	/// could use up the weight before the due agenda is reached.
+	fn backlog_limit(weight: &WeightMeter) -> Weight {
+		weight.consumed().saturating_add(weight.remaining() / 2)
+	}
+
 	/// Service up to `max` block-based agendas starting from earliest incompletely executed agenda.
 	fn service_block_agendas(
 		weight: &mut WeightMeter,
@@ -1255,11 +1263,16 @@ impl<T: Config> Pallet<T> {
 		let max_items = T::MaxScheduledPerBlock::get();
 		let mut count_down = max;
 		let service_agenda_base_weight = T::WeightInfo::service_agenda_base(max_items);
+		let backlog_limit = Self::backlog_limit(weight);
 
 		while count_down > 0 &&
 			when <= current_block &&
 			weight.can_consume(service_agenda_base_weight)
 		{
+			if when < current_block && weight.consumed().any_gt(backlog_limit) {
+				incomplete_since = incomplete_since.min(when);
+				when = current_block;
+			}
 			if !Self::service_agenda(
 				weight,
 				executed,
@@ -1313,11 +1326,16 @@ impl<T: Config> Pallet<T> {
 		let max_items = T::MaxScheduledPerBlock::get();
 		let mut count_down = max;
 		let service_agenda_base_weight = T::WeightInfo::service_agenda_base(max_items);
+		let backlog_limit = Self::backlog_limit(weight);
 
 		while count_down > 0 &&
 			when <= normalized_time &&
 			weight.can_consume(service_agenda_base_weight)
 		{
+			if when < normalized_time && weight.consumed().any_gt(backlog_limit) {
+				incomplete_since = incomplete_since.min(when);
+				when = normalized_time;
+			}
 			log::debug!(target: "scheduler", "service_timestamp_agendas: when: {:?}", when);
 			if !Self::service_agenda(
 				weight,
