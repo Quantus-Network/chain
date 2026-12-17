@@ -1223,6 +1223,83 @@ fn unavailable_task_does_not_cause_next_task_loss() {
 	});
 }
 
+/// A task held back by `Config::Postponed` counts as serviced work, so a following task that
+/// only exceeds the *remaining* weight is kept for a later block instead of being
+/// misclassified as permanently overweight and deleted.
+#[test]
+fn postponed_task_does_not_cause_next_task_loss() {
+	let max_weight: Weight = <Test as Config>::MaximumWeight::get();
+	new_test_ext().execute_with(|| {
+		PostponedLog::set(Some(1));
+		let held_back =
+			RuntimeCall::Logger(LoggerCall::log { i: 1, weight: Weight::from_parts(10, 0) });
+		let held_back_address = Scheduler::do_schedule(
+			DispatchTime::At(4),
+			0,
+			root(),
+			Preimage::bound(held_back).unwrap(),
+		)
+		.unwrap();
+
+		// Fits the scheduler's budget on its own, but not once the task ahead of it has been
+		// serviced.
+		let heavy = RuntimeCall::Logger(LoggerCall::log {
+			i: 2,
+			weight: max_weight - Weight::from_parts(500, 0),
+		});
+		assert_ok!(Scheduler::do_schedule(
+			DispatchTime::At(4),
+			1,
+			root(),
+			Preimage::bound(heavy).unwrap(),
+		));
+
+		run_to_block(4);
+		assert!(logger::log().is_empty());
+		assert!(!System::events().iter().any(|e| matches!(
+			e.event,
+			RuntimeEvent::Scheduler(crate::Event::PermanentlyOverweight { .. })
+		)));
+
+		assert_ok!(Scheduler::do_cancel(None, held_back_address));
+		run_to_block(5);
+		assert_eq!(logger::log(), vec![(root(), 2u32)]);
+	});
+}
+
+/// Agendas left incomplete by earlier blocks get at most half of the scheduler's weight, so
+/// the tasks they hold cannot keep the agenda that is due now from being serviced.
+#[test]
+fn backlog_leaves_weight_for_the_due_agenda() {
+	let max_weight: Weight = <Test as Config>::MaximumWeight::get();
+	new_test_ext().execute_with(|| {
+		let schedule = |when, i, weight| {
+			let call = RuntimeCall::Logger(LoggerCall::log { i, weight });
+			assert_ok!(Scheduler::do_schedule(
+				DispatchTime::At(when),
+				0,
+				root(),
+				Preimage::bound(call).unwrap(),
+			));
+		};
+		schedule(4, 1, max_weight / 10 * 6);
+		schedule(5, 1, max_weight / 10 * 3);
+		schedule(6, 2, max_weight / 10 * 3);
+
+		PostponedLog::set(Some(1));
+		run_to_block(5);
+		assert!(logger::log().is_empty());
+
+		// Both held-back tasks may run now, but together they would leave no room for the
+		// task that is due.
+		PostponedLog::set(None);
+		run_to_block(6);
+		assert_eq!(logger::log(), vec![(root(), 1u32), (root(), 2u32)]);
+		run_to_block(7);
+		assert_eq!(logger::log(), vec![(root(), 1u32), (root(), 2u32), (root(), 1u32)]);
+	});
+}
+
 #[test]
 fn scheduler_respects_priority_ordering() {
 	let max_weight: Weight = <Test as Config>::MaximumWeight::get();
@@ -3205,6 +3282,8 @@ fn timestamp_incomplete_processing_across_multiple_buckets() {
 		// - service_agenda_base() weight for each bucket processed
 		// - dispatch overhead for each task
 		// - storage read/write overhead
+		// And why not 3? The buckets left over from earlier blocks get half of the weight, the
+		// other half is kept for the bucket that is due.
 
 		println!("\n=== EXECUTION ===");
 		MockTimestamp::set_timestamp(75000);
@@ -3256,19 +3335,16 @@ fn timestamp_incomplete_processing_across_multiple_buckets() {
 					);
 				}
 
-				// Based on the output, we expect 3 tasks in first block
-				assert_eq!(
-					tasks_executed_this_block, 3,
-					"Expected 3 tasks in first block based on weight limits"
-				);
-				assert_eq!(incomplete_after, Some(60000), "Should be incomplete at bucket 60000");
-			} else if block == 2 {
-				// Second block: should complete remaining tasks
 				assert_eq!(
 					tasks_executed_this_block, 2,
-					"Expected 2 remaining tasks in second block"
+					"Expected 2 tasks in first block based on weight limits"
 				);
-				assert_eq!(total_executed, 5, "Should have executed all 5 tasks by second block");
+				assert_eq!(incomplete_after, Some(50000), "Should be incomplete at bucket 50000");
+			} else if block == 2 {
+				assert_eq!(tasks_executed_this_block, 2, "Expected 2 tasks in second block");
+				assert_eq!(incomplete_after, Some(70000), "Should be incomplete at bucket 70000");
+			} else {
+				assert_eq!(total_executed, 5, "Should have executed all 5 tasks by third block");
 				assert_eq!(
 					incomplete_after, None,
 					"Should have no incomplete timestamp after all tasks executed"
@@ -3290,8 +3366,8 @@ fn timestamp_incomplete_processing_across_multiple_buckets() {
 		// All tasks should eventually execute
 		assert_eq!(total_executed, 5, "All 5 tasks should eventually execute");
 		assert!(
-			block <= 3,
-			"Should complete within 2 blocks (block counter is 3 after 2 executions)"
+			block <= 4,
+			"Should complete within 3 blocks (block counter is 4 after 3 executions)"
 		);
 
 		// After all processing is complete, IncompleteTimestampSince should be None

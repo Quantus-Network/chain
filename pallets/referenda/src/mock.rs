@@ -139,6 +139,7 @@ impl pallet_scheduler::Config for Test {
 	type Moment = u64;
 	type TimeProvider = MockTime;
 	type TimestampBucketSize = SchedulerTimestampBucketSize;
+	type Postponed = frame_support::traits::Nothing;
 }
 #[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
 impl pallet_balances::Config for Test {

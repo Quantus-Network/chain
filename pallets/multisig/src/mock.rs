@@ -281,6 +281,7 @@ impl pallet_scheduler::Config for Test {
 	type Moment = Moment;
 	type TimeProvider = MockTimestamp<Test>;
 	type TimestampBucketSize = TimestampBucketSize;
+	type Postponed = frame_support::traits::Nothing;
 }
 
 impl pallet_utility::Config for Test {

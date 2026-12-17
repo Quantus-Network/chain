@@ -118,6 +118,7 @@ impl frame_system::Config for Test {
 	type AccountId = AccountId;
 	type Lookup = sp_runtime::traits::IdentityLookup<Self::AccountId>;
 	type AccountData = pallet_balances::AccountData<Balance>;
+	type DbWeight = frame_support::weights::constants::RocksDbWeight;
 }
 
 parameter_types! {
@@ -292,6 +293,7 @@ impl pallet_scheduler::Config for Test {
 	type Moment = Moment;
 	type TimeProvider = MockTimestamp<Test>;
 	type TimestampBucketSize = TimestampBucketSize;
+	type Postponed = pallet_reversible_transfers::ExecutionTooEarly<Test>;
 }
 
 impl pallet_utility::Config for Test {

@@ -26,6 +26,8 @@ NOTE: Failed transfers are not retried in this version.
 
 High-security accounts **must** use the pallet's transfer extrinsics. Direct balance transfers are blocked by the `ReversibleTransactionExtension` which validates that high-security accounts only call whitelisted operations.
 
+A delay is a number of blocks that could include a `cancel`. A block in which a multi-block migration lets no extrinsic in does not count toward the delay of any pending transfer, and no transfer executes in it. A timestamp delay must pass in wall-clock time and also span `MinDelayPeriodBlocks` such blocks, so that a long gap between two blocks cannot use up the whole delay. The runtime enforces this by configuring `ExecutionTooEarly` as the scheduler's `Postponed` filter. A transfer already pending when a runtime with this rule is enacted is given its wait by the multi-block migration `migrations::v1::RecordExecutableFrom`, which must be in the runtime's `pallet_migrations::Config::Migrations`: a block delay keeps its block, a timestamp delay waits `MinDelayPeriodBlocks` from the upgrade.
+
 ### Tracking
 
 Pending/delayed transfers can be tracked via:

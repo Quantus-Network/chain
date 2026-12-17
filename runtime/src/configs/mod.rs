@@ -149,17 +149,28 @@ impl frame_system::Config for Runtime {
 impl pallet_custom_origins::Config for Runtime {}
 
 parameter_types! {
-	/// Per-block weight budget for multi-block migration steps. Blocks that run a step
-	/// carry only inherents, so most of the block is available.
-	pub MbmServiceWeight: Weight = Perbill::from_percent(80) * RuntimeBlockWeights::get().max_block;
+	/// Weight a multi-block migration step gets even in a block that is otherwise full, so a
+	/// migration always progresses. Next to the scheduler's 80% it leaves 10% of the block to
+	/// the other hooks and the inherents.
+	pub MbmReservedWeight: Weight = Perbill::from_percent(10) * RuntimeBlockWeights::get().max_block;
+	/// Weight budget for a multi-block migration step: what the hooks and inherents that ran
+	/// before it left of the block, at most 80% of it and at least [`MbmReservedWeight`].
+	pub MbmServiceWeight: Weight = RuntimeBlockWeights::get()
+		.max_block
+		.saturating_sub(System::block_weight().total())
+		.min(Perbill::from_percent(80) * RuntimeBlockWeights::get().max_block)
+		.max(MbmReservedWeight::get());
 }
 
 impl pallet_migrations::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
 	/// Multi-block migrations to run on upgrade. Append in release PRs; remove once the
 	/// `Cursor` is `None` again on-chain (`Historic` keeps completed ones from re-running).
+	///
+	/// `pallet-reversible-transfers` v0 -> v1: record when the transfers already pending become
+	/// executable.
 	#[cfg(not(feature = "runtime-benchmarks"))]
-	type Migrations = ();
+	type Migrations = pallet_reversible_transfers::migrations::v1::RecordExecutableFrom<Runtime>;
 	// Benchmarks need mocked migrations to guarantee that they succeed.
 	#[cfg(feature = "runtime-benchmarks")]
 	type Migrations = pallet_migrations::mock_helpers::MockedMigrations;
@@ -390,6 +401,7 @@ impl pallet_scheduler::Config for Runtime {
 	type TimeProvider = Timestamp;
 	type Moment = u64;
 	type TimestampBucketSize = TimestampBucketSize;
+	type Postponed = pallet_reversible_transfers::ExecutionTooEarly<Runtime>;
 }
 
 // ============================================================================
