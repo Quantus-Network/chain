@@ -18,10 +18,7 @@
 
 //! Implementation of the `archive_storage` method.
 
-use std::{
-	collections::{hash_map::Entry, HashMap},
-	sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use itertools::Itertools;
 use sc_client_api::{Backend, ChildInfo, StorageKey, StorageProvider};
@@ -211,74 +208,84 @@ where
 		let maybe_child_trie_str =
 			items.first().and_then(|item| item.child_trie_key_string.clone());
 
-		// Iterator over the current block and previous block
-		// at the same time to compare the keys. This approach effectively
-		// leverages backpressure to avoid memory consumption.
-		let keys_iter = self.client.raw_keys_iter(hash, maybe_child_trie.clone())?;
-		let previous_keys_iter =
-			self.client.raw_keys_iter(previous_hash, maybe_child_trie.clone())?;
+		for prefix in disjoint_prefixes(&items) {
+			// A key that produces no event never reaches `blocking_send`, so the walk has to
+			// check for a disconnected subscriber itself.
+			if tx.is_closed() {
+				return Ok(())
+			}
 
-		let mut diff_iter = lexicographic_diff(keys_iter, previous_keys_iter);
+			// Iterator over the current block and previous block
+			// at the same time to compare the keys. This approach effectively
+			// leverages backpressure to avoid memory consumption.
+			let keys_iter = self.client.raw_keys_iter(hash, &prefix, maybe_child_trie.clone())?;
+			let previous_keys_iter =
+				self.client.raw_keys_iter(previous_hash, &prefix, maybe_child_trie.clone())?;
 
-		while let Some(item) = diff_iter.next() {
-			let (operation_type, key) = match item {
-				Diff::Added(key) => (ArchiveStorageDiffOperationType::Added, key),
-				Diff::Deleted(key) => (ArchiveStorageDiffOperationType::Deleted, key),
-				Diff::Equal(key) => (ArchiveStorageDiffOperationType::Modified, key),
-			};
+			for item in lexicographic_diff(keys_iter, previous_keys_iter) {
+				if tx.is_closed() {
+					return Ok(())
+				}
 
-			let Some(fetch_type) = Self::belongs_to_query(&key, &items) else {
-				// The key does not belong the the query items.
-				continue;
-			};
+				let (operation_type, key) = match item {
+					Diff::Added(key) => (ArchiveStorageDiffOperationType::Added, key),
+					Diff::Deleted(key) => (ArchiveStorageDiffOperationType::Deleted, key),
+					Diff::Equal(key) => (ArchiveStorageDiffOperationType::Modified, key),
+				};
 
-			let maybe_result = match operation_type {
-				ArchiveStorageDiffOperationType::Added =>
-					self.fetch_storage(hash, key.clone(), maybe_child_trie.clone(), fetch_type)?,
-				ArchiveStorageDiffOperationType::Deleted => self.fetch_storage(
-					previous_hash,
-					key.clone(),
-					maybe_child_trie.clone(),
-					fetch_type,
-				)?,
-				ArchiveStorageDiffOperationType::Modified => {
-					let Some(storage_result) = self.fetch_storage(
-						hash,
-						key.clone(),
-						maybe_child_trie.clone(),
-						fetch_type,
-					)?
-					else {
-						continue
-					};
+				let Some(fetch_type) = Self::belongs_to_query(&key, &items) else {
+					// The key does not belong the the query items.
+					continue;
+				};
 
-					let Some(previous_storage_result) = self.fetch_storage(
+				let maybe_result = match operation_type {
+					ArchiveStorageDiffOperationType::Added =>
+						self.fetch_storage(hash, key.clone(), maybe_child_trie.clone(), fetch_type)?,
+					ArchiveStorageDiffOperationType::Deleted => self.fetch_storage(
 						previous_hash,
 						key.clone(),
 						maybe_child_trie.clone(),
 						fetch_type,
-					)?
-					else {
-						continue
-					};
+					)?,
+					ArchiveStorageDiffOperationType::Modified => {
+						let Some(storage_result) = self.fetch_storage(
+							hash,
+							key.clone(),
+							maybe_child_trie.clone(),
+							fetch_type,
+						)?
+						else {
+							continue
+						};
 
-					// For modified records we need to check the actual storage values.
-					if storage_result == previous_storage_result {
-						continue
+						let Some(previous_storage_result) = self.fetch_storage(
+							previous_hash,
+							key.clone(),
+							maybe_child_trie.clone(),
+							fetch_type,
+						)?
+						else {
+							continue
+						};
+
+						// For modified records we need to check the actual storage values.
+						if storage_result == previous_storage_result {
+							continue
+						}
+
+						Some(storage_result)
+					},
+				};
+
+				if let Some(storage_result) = maybe_result {
+					if !Self::send_result(
+						&tx,
+						storage_result,
+						operation_type,
+						maybe_child_trie_str.clone(),
+					) {
+						return Ok(())
 					}
-
-					Some(storage_result)
-				},
-			};
-
-			if let Some(storage_result) = maybe_result {
-				if !Self::send_result(
-					&tx,
-					storage_result,
-					operation_type,
-					maybe_child_trie_str.clone(),
-				) {
-					return Ok(())
 				}
 			}
 		}
@@ -299,6 +306,11 @@ where
 		let this = ArchiveStorageDiff { client: self.client.clone() };
 
 		tokio::task::spawn_blocking(move || {
+			// The subscriber may have left while this task waited for a blocking thread.
+			if tx.is_closed() {
+				return
+			}
+
 			// Deduplicate the items.
 			let mut trie_items = match deduplicate_storage_diff_items(items) {
 				Ok(items) => items,
@@ -312,6 +324,18 @@ where
 				trie_items.push(Vec::new());
 			}
 			log::trace!(target: LOG_TARGET, "Storage diff deduplicated items: {:?}", trie_items);
+
+			// A block does not differ from itself. Opening its trie instead of walking it still
+			// reports a block that has no state.
+			if hash == previous_hash {
+				let event = match this.client.raw_keys_iter(hash, &StorageKey(Vec::new()), None) {
+					Ok(_) => ArchiveStorageDiffEvent::StorageDiffDone,
+					Err(error) => ArchiveStorageDiffEvent::err(error),
+				};
+				let _ = tx.blocking_send(event);
+
+				return
+			}
 
 			for items in trie_items {
 				log::trace!(
@@ -401,6 +425,21 @@ where
 	})
 }
 
+/// The requested key prefixes in lexicographic order, without those that a shorter one covers.
+///
+/// Walking them in turn visits every requested key once, in the order of a walk of the whole trie.
+fn disjoint_prefixes(items: &[DiffDetails]) -> Vec<StorageKey> {
+	// No items request every key.
+	if items.is_empty() {
+		return vec![StorageKey(Vec::new())]
+	}
+
+	let mut prefixes: Vec<_> = items.iter().map(|item| item.key.clone()).collect();
+	prefixes.sort();
+	prefixes.dedup_by(|prefix, shorter| prefix.as_ref().starts_with(shorter.as_ref()));
+	prefixes
+}
+
 /// Deduplicate the provided items and return a list of `DiffDetails`.
 ///
 /// Each list corresponds to a single child trie or the main trie.
@@ -419,65 +458,289 @@ fn deduplicate_storage_diff_items(
 			.transpose()?
 			.map(ChildInfo::new_default_from_vec);
 
-		let diff_item = DiffDetails {
+		deduplicated.entry(child_trie_key.clone()).or_default().push(DiffDetails {
 			key,
 			return_type: diff_item.return_type,
-			child_trie_key: child_trie_key.clone(),
+			child_trie_key,
 			child_trie_key_string,
-		};
-
-		match deduplicated.entry(child_trie_key.clone()) {
-			Entry::Occupied(mut entry) => {
-				let mut should_insert = true;
-
-				for existing in entry.get() {
-					// This points to a different return type.
-					if existing.return_type != diff_item.return_type {
-						continue
-					}
-					// Keys and return types are identical.
-					if existing.key == diff_item.key {
-						should_insert = false;
-						break
-					}
-
-					// The following two conditions ensure that we keep the shortest key.
-
-					// The current key is a longer prefix of the existing key.
-					if diff_item.key.as_ref().starts_with(&existing.key.as_ref()) {
-						should_insert = false;
-						break
-					}
-
-					// The existing key is a longer prefix of the current key.
-					// We need to keep the current key and remove the existing one.
-					if existing.key.as_ref().starts_with(&diff_item.key.as_ref()) {
-						let to_remove = existing.clone();
-						entry.get_mut().retain(|item| item != &to_remove);
-						break;
-					}
-				}
-
-				if should_insert {
-					entry.get_mut().push(diff_item);
-				}
-			},
-			Entry::Vacant(entry) => {
-				entry.insert(vec![diff_item]);
-			},
-		}
+		});
 	}
 
 	Ok(deduplicated
 		.into_iter()
 		.sorted_by_key(|(child_trie_key, _)| child_trie_key.clone())
-		.map(|(_, values)| values)
+		.map(|(_, mut items)| {
+			// In this order the keys that a shorter key of the same return type covers
+			// directly follow it, so only the shortest is kept.
+			items.sort_by(|a, b| (a.return_type as u8, &a.key).cmp(&(b.return_type as u8, &b.key)));
+			items.dedup_by(|item, shorter| {
+				item.return_type == shorter.return_type &&
+					item.key.as_ref().starts_with(shorter.key.as_ref())
+			});
+			items
+		})
 		.collect())
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::{common::events::StorageResultType, hex_string};
+	use parking_lot::Mutex;
+	use sc_client_api::{
+		in_mem, KeysIter, MerkleValue, PairsIter, StateBackend, StateBackendFor, StorageData,
+	};
+	use sp_runtime::{
+		generic,
+		traits::{BlakeTwo256, Hash as _},
+		OpaqueExtrinsic, StateVersion,
+	};
+	use std::{
+		collections::BTreeMap,
+		sync::atomic::{AtomicUsize, Ordering},
+	};
+
+	type Block = generic::Block<generic::Header<u64, BlakeTwo256>, OpaqueExtrinsic>;
+	type Hash = <Block as BlockT>::Hash;
+	type Backend = in_mem::Backend<Block>;
+	type State = StateBackendFor<Backend, Block>;
+
+	/// Serves the main trie of the blocks it holds.
+	#[derive(Default)]
+	struct Client {
+		states: HashMap<Hash, State>,
+		values_read: AtomicUsize,
+		/// Dropped by the first value read, which disconnects the subscriber during a walk.
+		subscriber: Mutex<Option<mpsc::Receiver<ArchiveStorageDiffEvent>>>,
+	}
+
+	impl Client {
+		fn state(&self, hash: Hash) -> sp_blockchain::Result<&State> {
+			self.states
+				.get(&hash)
+				.ok_or_else(|| sp_blockchain::Error::UnknownBlock(hash.to_string()))
+		}
+	}
+
+	impl StorageProvider<Block, Backend> for Client {
+		fn storage(
+			&self,
+			hash: Hash,
+			key: &StorageKey,
+		) -> sp_blockchain::Result<Option<StorageData>> {
+			self.values_read.fetch_add(1, Ordering::Relaxed);
+			self.subscriber.lock().take();
+			Ok(self.state(hash)?.storage(&key.0).unwrap().map(StorageData))
+		}
+
+		fn storage_hash(
+			&self,
+			hash: Hash,
+			key: &StorageKey,
+		) -> sp_blockchain::Result<Option<Hash>> {
+			Ok(self.state(hash)?.storage_hash(&key.0).unwrap())
+		}
+
+		fn storage_keys(
+			&self,
+			hash: Hash,
+			prefix: Option<&StorageKey>,
+			start_key: Option<&StorageKey>,
+		) -> sp_blockchain::Result<KeysIter<State, Block>> {
+			Ok(KeysIter::new(self.state(hash)?.clone(), prefix, start_key).unwrap())
+		}
+
+		fn storage_pairs(
+			&self,
+			_: Hash,
+			_: Option<&StorageKey>,
+			_: Option<&StorageKey>,
+		) -> sp_blockchain::Result<PairsIter<State, Block>> {
+			unimplemented!()
+		}
+
+		fn child_storage(
+			&self,
+			_: Hash,
+			_: &ChildInfo,
+			_: &StorageKey,
+		) -> sp_blockchain::Result<Option<StorageData>> {
+			unimplemented!()
+		}
+
+		fn child_storage_keys(
+			&self,
+			_: Hash,
+			_: ChildInfo,
+			_: Option<&StorageKey>,
+			_: Option<&StorageKey>,
+		) -> sp_blockchain::Result<KeysIter<State, Block>> {
+			unimplemented!()
+		}
+
+		fn child_storage_hash(
+			&self,
+			_: Hash,
+			_: &ChildInfo,
+			_: &StorageKey,
+		) -> sp_blockchain::Result<Option<Hash>> {
+			unimplemented!()
+		}
+
+		fn closest_merkle_value(
+			&self,
+			_: Hash,
+			_: &StorageKey,
+		) -> sp_blockchain::Result<Option<MerkleValue<Hash>>> {
+			unimplemented!()
+		}
+
+		fn child_closest_merkle_value(
+			&self,
+			_: Hash,
+			_: &ChildInfo,
+			_: &StorageKey,
+		) -> sp_blockchain::Result<Option<MerkleValue<Hash>>> {
+			unimplemented!()
+		}
+	}
+
+	fn state(values: &[(&[u8], &[u8])]) -> State {
+		let values: BTreeMap<_, _> =
+			values.iter().map(|(key, value)| (key.to_vec(), value.to_vec())).collect();
+		(values, StateVersion::V1).into()
+	}
+
+	fn item(key: &[u8], return_type: ArchiveStorageDiffType) -> DiffDetails {
+		DiffDetails {
+			key: StorageKey(key.to_vec()),
+			return_type,
+			child_trie_key: None,
+			child_trie_key_string: None,
+		}
+	}
+
+	#[test]
+	fn disjoint_prefixes_are_sorted_and_cover_each_key_once() {
+		let items = [
+			item(&[2], ArchiveStorageDiffType::Value),
+			item(&[1, 2], ArchiveStorageDiffType::Hash),
+			item(&[1, 2, 3], ArchiveStorageDiffType::Value),
+			item(&[1], ArchiveStorageDiffType::Value),
+		];
+		assert_eq!(disjoint_prefixes(&items), vec![StorageKey(vec![1]), StorageKey(vec![2])]);
+
+		assert_eq!(disjoint_prefixes(&[]), vec![StorageKey(vec![])]);
+	}
+
+	#[test]
+	fn walk_stops_when_the_subscriber_disconnects() {
+		let (tx, rx) = mpsc::channel(1);
+		let (previous_hash, hash) = (Hash::repeat_byte(1), Hash::repeat_byte(2));
+		let unchanged = || state(&[(&[1], &[0]), (&[2], &[0]), (&[3], &[0])]);
+		let client = Arc::new(Client {
+			states: [(previous_hash, unchanged()), (hash, unchanged())].into(),
+			subscriber: Mutex::new(Some(rx)),
+			..Default::default()
+		});
+
+		// No key differs between the two blocks, so the walk sends no event.
+		ArchiveStorageDiff::new(client.clone())
+			.handle_trie_queries_inner(hash, previous_hash, vec![], &tx)
+			.unwrap();
+
+		// Only the first key was compared, at both blocks.
+		assert_eq!(client.values_read.load(Ordering::Relaxed), 2);
+	}
+
+	#[test]
+	fn dead_subscription_opens_no_trie() {
+		let (tx, _) = mpsc::channel(1);
+		// A client without blocks fails to open the trie of one.
+		let client = Arc::new(Client::default());
+
+		ArchiveStorageDiff::new(client)
+			.handle_trie_queries_inner(Hash::repeat_byte(2), Hash::repeat_byte(1), vec![], &tx)
+			.unwrap();
+	}
+
+	#[tokio::test]
+	async fn block_is_not_walked_against_itself() {
+		let (tx, mut rx) = mpsc::channel(1);
+		let hash = Hash::repeat_byte(1);
+		let client = Arc::new(Client {
+			states: [(hash, state(&[(&[1], &[0]), (&[2], &[0])]))].into(),
+			..Default::default()
+		});
+
+		ArchiveStorageDiff::new(client.clone())
+			.handle_trie_queries(hash, vec![], hash, tx)
+			.await
+			.unwrap();
+
+		assert_eq!(rx.recv().await, Some(ArchiveStorageDiffEvent::StorageDiffDone));
+		assert_eq!(client.values_read.load(Ordering::Relaxed), 0);
+	}
+
+	#[tokio::test]
+	async fn unknown_block_against_itself_is_an_error() {
+		let (tx, mut rx) = mpsc::channel(1);
+		let hash = Hash::repeat_byte(1);
+
+		ArchiveStorageDiff::new(Arc::new(Client::default()))
+			.handle_trie_queries(hash, vec![], hash, tx)
+			.await
+			.unwrap();
+
+		assert!(rx.recv().await.unwrap().is_err());
+	}
+
+	#[test]
+	fn walk_reports_the_changes_under_the_requested_prefixes() {
+		let (tx, mut rx) = mpsc::channel(16);
+		let (previous_hash, hash) = (Hash::repeat_byte(1), Hash::repeat_byte(2));
+		let client = Arc::new(Client {
+			states: [
+				(
+					previous_hash,
+					state(&[(&[1, 1], &[0]), (&[1, 2], &[0]), (&[2], &[0]), (&[3], &[0])]),
+				),
+				(hash, state(&[(&[1, 1], &[1]), (&[1, 2], &[0]), (&[1, 3], &[1]), (&[3], &[1])])),
+			]
+			.into(),
+			..Default::default()
+		});
+		let items = vec![
+			item(&[2], ArchiveStorageDiffType::Value),
+			item(&[1, 1], ArchiveStorageDiffType::Hash),
+			item(&[1], ArchiveStorageDiffType::Value),
+		];
+
+		ArchiveStorageDiff::new(client)
+			.handle_trie_queries_inner(hash, previous_hash, items, &tx)
+			.unwrap();
+
+		let event = |key: &[u8], result, operation_type| {
+			ArchiveStorageDiffEvent::StorageDiff(ArchiveStorageDiffResult {
+				key: hex_string(&key),
+				result,
+				operation_type,
+				child_trie_key: None,
+			})
+		};
+		let value = |value: &[u8]| StorageResultType::Value(hex_string(&value));
+		let expected = vec![
+			event(&[1, 1], value(&[1]), ArchiveStorageDiffOperationType::Modified),
+			event(
+				&[1, 1],
+				StorageResultType::Hash(hex_string(&BlakeTwo256::hash(&[1]).as_ref())),
+				ArchiveStorageDiffOperationType::Modified,
+			),
+			event(&[1, 3], value(&[1]), ArchiveStorageDiffOperationType::Added),
+			event(&[2], value(&[0]), ArchiveStorageDiffOperationType::Deleted),
+		];
+		assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>(), expected);
+	}
 
 	#[test]
 	fn dedup_empty() {
@@ -720,6 +983,38 @@ mod tests {
 			child_trie_key_string: None,
 		}];
 		assert_eq!(result[0], expected);
+	}
+
+	#[test]
+	fn dedup_with_shorter_key_after_longer_keys() {
+		let item = |key: &str, return_type| ArchiveStorageDiffItem {
+			key: key.into(),
+			return_type,
+			child_trie_key: None,
+		};
+		let items = vec![
+			item("0x01aa", ArchiveStorageDiffType::Value),
+			item("0x01bb", ArchiveStorageDiffType::Value),
+			item("0x01cc", ArchiveStorageDiffType::Hash),
+			item("0x01", ArchiveStorageDiffType::Value),
+		];
+		let result = deduplicate_storage_diff_items(items).unwrap();
+
+		let expected = vec![vec![
+			DiffDetails {
+				key: StorageKey(vec![1]),
+				return_type: ArchiveStorageDiffType::Value,
+				child_trie_key: None,
+				child_trie_key_string: None,
+			},
+			DiffDetails {
+				key: StorageKey(vec![1, 0xcc]),
+				return_type: ArchiveStorageDiffType::Hash,
+				child_trie_key: None,
+				child_trie_key_string: None,
+			},
+		]];
+		assert_eq!(result, expected);
 	}
 
 	#[test]
