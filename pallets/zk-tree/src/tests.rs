@@ -8,7 +8,7 @@ use frame_support::{
 use sp_core::{crypto::AccountId32, H256};
 use sp_runtime::{
 	traits::{BlakeTwo256, IdentityLookup},
-	BuildStorage,
+	BuildStorage, DispatchError,
 };
 
 construct_runtime!(
@@ -267,6 +267,59 @@ fn tree_grows_at_capacity() {
 
 		assert_eq!(ZkTree::leaf_count(), 5);
 		assert_eq!(ZkTree::depth(), 2);
+	});
+}
+
+/// A batched append must be indistinguishable from the same leaves inserted one
+/// at a time: same indices, same counters, same root, one `LeafInserted` per leaf.
+#[test]
+fn insert_leaves_matches_sequential_inserts() {
+	let leaves: Vec<_> = (0..6u64)
+		.map(|i| ZkLeaf {
+			to: make_account(i as u8 + 1),
+			transfer_count: i,
+			asset_id: 0u32,
+			amount: 100u128 + i as u128,
+		})
+		.collect();
+
+	let sequential_root = new_test_ext().execute_with(|| {
+		for leaf in leaves.clone() {
+			ZkTree::insert_leaf(leaf.to, leaf.transfer_count, leaf.asset_id, leaf.amount);
+		}
+		settle();
+		ZkTree::root()
+	});
+
+	new_test_ext().execute_with(|| {
+		ZkTree::insert_leaf(make_account(99), 0, 0u32, 1u128);
+		System::reset_events();
+
+		assert_eq!(ZkTree::insert_leaves(Vec::new()), 1);
+		assert_eq!(ZkTree::leaf_count(), 1);
+		assert!(System::events().is_empty());
+
+		let first = ZkTree::insert_leaves(leaves.clone());
+		assert_eq!(first, 1);
+		assert_eq!(ZkTree::leaf_count(), 7);
+		assert_eq!(UnprocessedLeaves::<Test>::get(), 7);
+		for (offset, leaf) in leaves.iter().enumerate() {
+			assert_eq!(Leaves::<Test>::get(first + offset as u64).as_ref(), Some(leaf));
+		}
+		let inserted: Vec<u64> = System::events()
+			.into_iter()
+			.filter_map(|r| match r.event {
+				RuntimeEvent::ZkTree(Event::LeafInserted { index }) => Some(index),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(inserted, (1..7).collect::<Vec<_>>());
+	});
+
+	new_test_ext().execute_with(|| {
+		ZkTree::insert_leaves(leaves);
+		settle();
+		assert_eq!(ZkTree::root(), sequential_root);
 	});
 }
 
@@ -774,4 +827,38 @@ fn growth_boundary_settlements_are_consistent() {
 
 	assert_eq!(at_boundary, reference);
 	assert_eq!(spanning, reference);
+}
+
+// ============================================================================
+// try_state
+// ============================================================================
+
+/// Corrupt a settled tree of `leaf_count` leaves with `corrupt` and require `do_try_state`
+/// to report `expected`.
+fn assert_try_state_detects(leaf_count: u64, expected: &'static str, corrupt: impl FnOnce()) {
+	new_test_ext().execute_with(|| {
+		for i in 0..leaf_count {
+			insert_equivalence_leaf(i);
+		}
+		settle();
+		assert_eq!(ZkTree::do_try_state(), Ok(()));
+
+		corrupt();
+		assert_eq!(ZkTree::do_try_state(), Err(DispatchError::Other(expected)));
+	});
+}
+
+#[test]
+fn try_state_detects_a_missing_interior_leaf() {
+	assert_try_state_detects(12, "leaf missing below LeafCount", || Leaves::<Test>::remove(4));
+}
+
+/// Covers the empty tree, and an index past the first out-of-range one.
+#[test]
+fn try_state_detects_a_leaf_beyond_the_leaf_count() {
+	for leaf_count in [0, 12] {
+		assert_try_state_detects(leaf_count, "leaf stored at or beyond LeafCount", || {
+			Leaves::<Test>::insert(leaf_count + 1, equivalence_leaf(0));
+		});
+	}
 }

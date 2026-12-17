@@ -310,6 +310,10 @@ impl From<PathBuf> for BasePath {
 /// RPC configuration.
 #[derive(Debug)]
 pub struct RpcConfiguration {
+	/// Handle to the tokio runtime that serves JSON-RPC and validates the transactions submitted
+	/// over it. Everything else runs on [`Configuration::tokio_handle`], so RPC load cannot take
+	/// its worker threads or its place in the validation queue.
+	pub tokio_handle: tokio::runtime::Handle,
 	/// JSON-RPC server endpoints.
 	pub addr: Option<Vec<RpcEndpoint>>,
 	/// Maximum number of connections for JSON-RPC server.

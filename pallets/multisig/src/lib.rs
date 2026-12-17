@@ -302,6 +302,87 @@ pub mod pallet {
 		OptionQuery,
 	>;
 
+	#[pallet::hooks]
+	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+		#[cfg(feature = "try-runtime")]
+		fn try_state(_n: BlockNumberFor<T>) -> Result<(), sp_runtime::TryRuntimeError> {
+			Self::do_try_state()
+		}
+	}
+
+	#[cfg(any(feature = "try-runtime", test))]
+	impl<T: Config> Pallet<T> {
+		/// Multisigs, their proposals and the proposers' deposits must agree:
+		///
+		/// - signers are sorted and unique, and the threshold is reachable;
+		/// - every proposal belongs to an existing multisig, uses an id below its nonce, and is
+		///   approved only by distinct signers;
+		/// - `proposals_per_signer` equals the number of stored proposals per proposer and holds no
+		///   zero entries;
+		/// - each proposer has at least the sum of its proposal deposits reserved.
+		pub fn do_try_state() -> Result<(), sp_runtime::TryRuntimeError> {
+			use alloc::collections::{btree_map::BTreeMap, btree_set::BTreeSet};
+			use sp_runtime::{traits::CheckedAdd, DispatchError::Other};
+
+			let mut stored: BTreeMap<(T::AccountId, T::AccountId), u32> = BTreeMap::new();
+			let mut deposits: BTreeMap<T::AccountId, BalanceOf<T>> = BTreeMap::new();
+			for (multisig_address, proposal_id, proposal) in Proposals::<T>::iter() {
+				let multisig = Multisigs::<T>::get(&multisig_address)
+					.ok_or(Other("proposal belongs to a missing multisig"))?;
+				ensure!(
+					proposal_id < multisig.proposal_nonce,
+					Other("proposal id is not below the multisig proposal nonce")
+				);
+				let approvers: BTreeSet<_> = proposal.approvals.iter().collect();
+				ensure!(
+					approvers.len() == proposal.approvals.len(),
+					Other("proposal has a duplicate approval")
+				);
+				ensure!(
+					approvers.iter().all(|approver| multisig.signers.contains(approver)),
+					Other("proposal is approved by a non-signer")
+				);
+
+				let count =
+					stored.entry((multisig_address, proposal.proposer.clone())).or_default();
+				*count = count.saturating_add(1);
+				let total = deposits.entry(proposal.proposer).or_default();
+				*total = total
+					.checked_add(&proposal.deposit)
+					.ok_or(Other("proposal deposits of one proposer overflow"))?;
+			}
+
+			for (multisig_address, multisig) in Multisigs::<T>::iter() {
+				ensure!(
+					multisig.signers.windows(2).all(|pair| pair[0] < pair[1]),
+					Other("multisig signers are not sorted and unique")
+				);
+				ensure!(
+					multisig.threshold > 0 && multisig.threshold as usize <= multisig.signers.len(),
+					Other("multisig threshold is unreachable")
+				);
+				for (proposer, count) in multisig.proposals_per_signer.iter() {
+					ensure!(*count > 0, Other("zero entry in proposals_per_signer"));
+					ensure!(
+						stored.remove(&(multisig_address.clone(), proposer.clone())) ==
+							Some(*count),
+						Other("proposals_per_signer does not match stored proposals")
+					);
+				}
+			}
+			ensure!(stored.is_empty(), Other("stored proposal missing from proposals_per_signer"));
+
+			for (proposer, deposit) in deposits {
+				ensure!(
+					T::Currency::reserved_balance(&proposer) >= deposit,
+					Other("proposer has less reserved than its proposal deposits")
+				);
+			}
+
+			Ok(())
+		}
+	}
+
 	#[pallet::event]
 	#[pallet::generate_deposit(pub(super) fn deposit_event)]
 	pub enum Event<T: Config> {

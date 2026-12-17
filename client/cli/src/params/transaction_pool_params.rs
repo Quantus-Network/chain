@@ -25,10 +25,8 @@ use sc_transaction_pool::{
 #[derive(Debug, Clone, Copy, ValueEnum)]
 #[value(rename_all = "kebab-case")]
 pub enum TransactionPoolType {
-	/// Uses a legacy, single-state transaction pool.
+	/// Uses a single-state transaction pool.
 	SingleState,
-	/// Uses a fork-aware transaction pool.
-	ForkAware,
 }
 
 impl Into<sc_transaction_pool::TransactionPoolType> for TransactionPoolType {
@@ -36,7 +34,6 @@ impl Into<sc_transaction_pool::TransactionPoolType> for TransactionPoolType {
 		match self {
 			TransactionPoolType::SingleState =>
 				sc_transaction_pool::TransactionPoolType::SingleState,
-			TransactionPoolType::ForkAware => sc_transaction_pool::TransactionPoolType::ForkAware,
 		}
 	}
 }
@@ -64,9 +61,6 @@ pub struct TransactionPoolParams {
 	pub tx_ban_seconds: Option<u64>,
 
 	/// The type of transaction pool to be instantiated.
-	///
-	/// Defaults to `single-state` to preserve prior Quantus node behavior; pass
-	/// `--pool-type fork-aware` to exercise the fork-aware pool.
 	#[arg(long, value_enum, default_value_t = TransactionPoolType::SingleState)]
 	pub pool_type: TransactionPoolType,
 }
@@ -105,5 +99,11 @@ mod tests {
 			usize::from(cli.pool.transaction_pool(false).known_transaction_cache_limit()),
 			DEFAULT_READY_POOL_LIMIT
 		);
+	}
+
+	#[test]
+	fn single_state_is_the_only_pool_type() {
+		assert!(Cli::try_parse_from(["", "--pool-type", "single-state"]).is_ok());
+		assert!(Cli::try_parse_from(["", "--pool-type", "fork-aware"]).is_err());
 	}
 }

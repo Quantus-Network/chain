@@ -180,6 +180,17 @@ impl Verify for DilithiumSignatureScheme {
 					sig_public.signature().as_ref(),
 				)
 			},
+			Self::SlhDsa256s(sig_public) => {
+				let account: AccountId32 = hash_bytes(sig_public.public_bytes()).into();
+				if account != *signer {
+					return false;
+				}
+				crate::verify_slh_dsa_256s(
+					sig_public.public_bytes(),
+					msg.get(),
+					sig_public.signature_bytes(),
+				)
+			},
 		}
 	}
 }
@@ -196,6 +207,7 @@ impl IdentifyAccount for DilithiumSigner {
 		match self {
 			Self::Dilithium87(who) => hash_bytes(who.as_ref()).into(),
 			Self::Dilithium65(who) => hash_bytes(who.as_ref()).into(),
+			Self::SlhDsa256s(who) => hash_bytes(who.as_ref()).into(),
 		}
 	}
 }

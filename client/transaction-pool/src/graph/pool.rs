@@ -460,11 +460,8 @@ impl<B: ChainApi, L: EventHandler<B>> Pool<B, L> {
 		// Make sure that we don't revalidate extrinsics that were part of the recently
 		// imported block. This is especially important for UTXO-like chains cause the
 		// inputs are pruned so such transaction would go to future again.
-		self.validated_pool.ban(
-			&Instant::now(),
-			known_imported_hashes.clone().into_iter(),
-			crate::graph::rotator::BanReason::Validation,
-		);
+		self.validated_pool
+			.ban(&Instant::now(), known_imported_hashes.clone().into_iter());
 
 		// Try to re-validate pruned transactions since some of them might be still valid.
 		// note that `known_imported_hashes` will be rejected here due to temporary ban.
@@ -586,22 +583,6 @@ impl<B: ChainApi, L: EventHandler<B>> Pool<B, L> {
 	pub fn validated_pool(&self) -> &ValidatedPool<B, L> {
 		&self.validated_pool
 	}
-
-	/// Clears the recently pruned transactions in validated pool.
-	pub fn clear_recently_pruned(&mut self) {
-		self.validated_pool.pool.write().clear_recently_pruned();
-	}
-}
-
-impl<B: ChainApi, L: EventHandler<B>> Pool<B, L> {
-	/// Deep clones the pool.
-	///
-	/// Must be called on purpose: it duplicates all the internal structures.
-	pub fn deep_clone_with_event_handler(&self, event_handler: L) -> Self {
-		let other: ValidatedPool<B, L> =
-			self.validated_pool().deep_clone_with_event_handler(event_handler);
-		Self { validated_pool: Arc::from(other) }
-	}
 }
 
 #[cfg(all(test, feature = "test-helpers"))]
@@ -702,11 +683,7 @@ mod tests {
 		});
 
 		// when
-		pool.validated_pool.ban(
-			&Instant::now(),
-			vec![pool.hash_of(&uxt)],
-			crate::graph::rotator::BanReason::Validation,
-		);
+		pool.validated_pool.ban(&Instant::now(), vec![pool.hash_of(&uxt)]);
 		let res = block_on(pool.submit_one(&api.expect_hash_and_number(0), SOURCE, uxt.into()))
 			.map(|o| o.hash());
 		assert_eq!(pool.validated_pool().status().ready, 0);

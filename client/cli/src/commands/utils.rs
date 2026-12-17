@@ -296,6 +296,9 @@ macro_rules! with_crypto_scheme {
 			$crate::CryptoScheme::Dilithium65 => {
 				$method::<qp_dilithium_crypto::Dilithium65Pair, $($generics),*>($($params),*)
 			}
+			$crate::CryptoScheme::SlhDsa256s => {
+				$method::<qp_dilithium_crypto::SlhDsa256sPair, $($generics),*>($($params),*)
+			}
 		}
 	};
 }

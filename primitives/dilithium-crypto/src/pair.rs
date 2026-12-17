@@ -199,10 +199,12 @@ mod tests {
 	/// otherwise existing accounts created from mnemonics would change address.
 	#[test]
 	fn test_from_phrase_matches_hd_derivation() {
-		let keypair = qp_rusty_crystals_hdwallet::derive_key_from_mnemonic(
+		let mut keypair = qp_rusty_crystals_hdwallet::ml_dsa_87::Keypair::zeroed();
+		qp_rusty_crystals_hdwallet::derive_key_from_mnemonic(
 			TEST_PHRASE,
 			None,
 			"m/44'/189189'/0'/0'/0'",
+			&mut keypair,
 		)
 		.expect("valid phrase");
 		let expected = Dilithium87Pair::from_keypair(keypair);

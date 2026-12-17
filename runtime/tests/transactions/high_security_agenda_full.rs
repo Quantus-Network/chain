@@ -20,8 +20,9 @@ use frame_support::{
 use pallet_reversible_transfers::{HighSecurityTxQuota, PendingTransfersBySender};
 use qp_scheduler::{BlockNumberOrTimestamp, DispatchTime};
 use quantus_runtime::{
-	transaction_extensions::HIGH_SECURITY_AGENDA_FULL, Balances, Executive, ReversibleTransfers,
-	Runtime, RuntimeCall, RuntimeOrigin, System, UncheckedExtrinsic, TARGET_BLOCK_TIME_MS, UNIT,
+	configs::MinDelayPeriodMoment, transaction_extensions::HIGH_SECURITY_AGENDA_FULL, Balances,
+	Executive, ReversibleTransfers, Runtime, RuntimeCall, RuntimeOrigin, System,
+	UncheckedExtrinsic, TARGET_BLOCK_TIME_MS, UNIT,
 };
 use sp_core::{Pair, H256};
 use sp_runtime::{
@@ -345,7 +346,7 @@ fn cancelling_someone_elses_transfer_frees_nothing() {
 }
 
 /// A timestamp-based high-security delay, a whole number of scheduler buckets.
-const HS_DELAY_MS: u64 = 10 * TARGET_BLOCK_TIME_MS;
+const HS_DELAY_MS: u64 = MinDelayPeriodMoment::get();
 
 fn bucket() -> u64 {
 	<Runtime as pallet_scheduler::Config>::TimestampBucketSize::get()

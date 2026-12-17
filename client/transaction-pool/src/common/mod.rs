@@ -30,6 +30,7 @@ pub(crate) mod sliding_stat;
 #[cfg(all(test, feature = "test-helpers"))]
 pub(crate) mod tests;
 pub(crate) mod tracing_log_xt;
+pub(crate) mod validation_budget;
 
 use futures::StreamExt;
 use std::sync::Arc;

@@ -915,7 +915,6 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "unicode-normalization",
- "zeroize",
 ]
 
 [[package]]
@@ -7322,6 +7321,7 @@ dependencies = [
  "qp-poseidon-core",
  "qp-rusty-crystals-dilithium",
  "qp-rusty-crystals-hdwallet",
+ "qp-rusty-crystals-sphincs",
  "scale-info",
  "sp-core",
  "sp-runtime",
@@ -7450,8 +7450,7 @@ checksum = "5872607e25ea4ee5fb37e64bf1462168e1a36a4e719cdc8a105533c708253918"
 [[package]]
 name = "qp-rusty-crystals-dilithium"
 version = "4.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "789877c169226a35d2ea686bbd9d506becc693f7bb0ee91acc03f74491e80c0f"
+source = "git+https://github.com/Quantus-Network/qp-rusty-crystals?rev=89811565c92fbd8cf5e1e2f3ca8c8563cacc8013#89811565c92fbd8cf5e1e2f3ca8c8563cacc8013"
 dependencies = [
  "zeroize",
 ]
@@ -7459,20 +7458,23 @@ dependencies = [
 [[package]]
 name = "qp-rusty-crystals-hdwallet"
 version = "4.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51ec6c3db4055c217a503c45d0c101cf3c10d4fc1e562f0588aa55dda4f60a4d"
+source = "git+https://github.com/Quantus-Network/qp-rusty-crystals?rev=89811565c92fbd8cf5e1e2f3ca8c8563cacc8013#89811565c92fbd8cf5e1e2f3ca8c8563cacc8013"
 dependencies = [
- "bip39",
- "getrandom 0.2.17",
- "hex",
- "hex-literal 0.4.1",
  "qp-poseidon-core",
  "qp-rusty-crystals-dilithium",
- "serde",
- "serde_json",
+ "qp-rusty-crystals-sphincs",
  "sha2 0.10.9",
- "thiserror 2.0.18",
  "unicode-normalization",
+ "zeroize",
+]
+
+[[package]]
+name = "qp-rusty-crystals-sphincs"
+version = "0.1.0"
+source = "git+https://github.com/Quantus-Network/qp-rusty-crystals?rev=89811565c92fbd8cf5e1e2f3ca8c8563cacc8013#89811565c92fbd8cf5e1e2f3ca8c8563cacc8013"
+dependencies = [
+ "qp-rusty-crystals-dilithium",
+ "sha2 0.10.9",
  "zeroize",
 ]
 
@@ -7499,9 +7501,9 @@ dependencies = [
 
 [[package]]
 name = "qp-wormhole-aggregator"
-version = "4.3.0"
+version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6604a9d9248e3270d330155fc27a4a84b382849b2aecb1f92a110511314fe07b"
+checksum = "9f32f9fbbd49a0655b267a151afe4e6fd38edcad13bce79e487a949073672d46"
 dependencies = [
  "anyhow",
  "hex",
@@ -7511,15 +7513,16 @@ dependencies = [
  "qp-wormhole-prover",
  "qp-zk-circuits-common",
  "rand 0.8.6",
+ "rayon",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "qp-wormhole-circuit"
-version = "4.3.0"
+version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55167daf965a3616b74184171148b94c64b3a48771d6433a1a43377a6e46c6e8"
+checksum = "997bce0db5f628ff973b9983b167f8499ab5e0aa2b07848d97d6be5e7b0e921a"
 dependencies = [
  "anyhow",
  "hex",
@@ -7531,9 +7534,9 @@ dependencies = [
 
 [[package]]
 name = "qp-wormhole-circuit-builder"
-version = "4.3.0"
+version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4fe35e0d8ad019e37e447e092da348fe4c52ae691d84dfd919fc9b58e7effe5"
+checksum = "372d30af09b9b9fcde24549d40749219ecf4098a48ef7c0cae2cc414141b4435"
 dependencies = [
  "anyhow",
  "clap",
@@ -7546,18 +7549,18 @@ dependencies = [
 
 [[package]]
 name = "qp-wormhole-inputs"
-version = "4.3.0"
+version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c07863a2211a17b46319289c5ef22e5670a3fb8653386bb366c418193254793"
+checksum = "536c7358f87bb209d3113e89763a1bc7a45a2cd4fc82968869f1be3cdd59a21a"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "qp-wormhole-prover"
-version = "4.3.0"
+version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7203e454113812e1ca85aee7687dc5f270f7c297d113a647a3a00b6d43c5a4f6"
+checksum = "ee1fd5f90cfca2e5f01d7e36fe35d417b541443d7e6548d99b7e73b0c3ce75c4"
 dependencies = [
  "anyhow",
  "qp-plonky2",
@@ -7567,9 +7570,9 @@ dependencies = [
 
 [[package]]
 name = "qp-wormhole-verifier"
-version = "4.3.0"
+version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "677a24da8f5a55f52d7dab865d8d70f3f501f26a85c1ab086684fa1f16b8a671"
+checksum = "019abd6bf19f3340227acf7d5129e3f5091f30edcbc5e51601e531456122309a"
 dependencies = [
  "anyhow",
  "qp-plonky2-verifier",
@@ -7579,9 +7582,9 @@ dependencies = [
 
 [[package]]
 name = "qp-zk-circuits-common"
-version = "4.3.0"
+version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dec45510701f160fdb730bdb622d6cdd0a62547e607c9b1ecb19558202797f81"
+checksum = "10135f3f253f33423341f97c71de9eeaf39fe7f1d791e1cfab026c14fdf172bd"
 dependencies = [
  "anyhow",
  "qp-plonky2",
@@ -7632,6 +7635,7 @@ name = "quantus-node"
 version = "1.0.10"
 dependencies = [
  "array-bytes 6.2.3",
+ "async-trait",
  "clap",
  "frame-benchmarking",
  "frame-benchmarking-cli",
@@ -7645,12 +7649,18 @@ dependencies = [
  "pallet-transaction-payment",
  "pallet-transaction-payment-rpc",
  "pallet-utility",
+ "pallet-wormhole",
  "pallet-zk-tree",
  "parity-scale-codec",
+ "parking_lot",
  "prometheus",
  "qp-dilithium-crypto",
+ "qp-plonky2",
  "qp-rusty-crystals-hdwallet",
  "qp-wormhole",
+ "qp-wormhole-aggregator",
+ "qp-wormhole-inputs",
+ "qp-zk-circuits-common",
  "qpow-math",
  "quantus-miner-api",
  "quantus-runtime",
@@ -7690,6 +7700,7 @@ dependencies = [
  "sp-runtime",
  "sp-state-machine",
  "sp-timestamp",
+ "sp-transaction-pool",
  "substrate-build-script-utils",
  "substrate-frame-rpc-system",
  "tokio",
@@ -8562,6 +8573,7 @@ dependencies = [
  "futures-timer",
  "hex",
  "itertools 0.11.0",
+ "libc",
  "litep2p",
  "log",
  "names",
@@ -8744,6 +8756,7 @@ dependencies = [
  "sc-client-api",
  "sc-client-db",
  "sc-consensus",
+ "sc-executor",
  "sp-api",
  "sp-block-builder",
  "sp-blockchain",
@@ -8752,6 +8765,7 @@ dependencies = [
  "sp-core",
  "sp-inherents",
  "sp-runtime",
+ "sp-timestamp",
  "substrate-prometheus-endpoint",
  "tempfile",
  "thiserror 2.0.18",
@@ -8792,12 +8806,14 @@ dependencies = [
  "sc-executor-wasmtime",
  "schnellru",
  "sp-api",
+ "sp-blockchain",
  "sp-core",
  "sp-externalities",
  "sp-io",
  "sp-panic-handler",
  "sp-runtime",
  "sp-runtime-interface",
+ "sp-state-machine",
  "sp-trie",
  "sp-version",
  "sp-wasm-interface",
@@ -8983,6 +8999,7 @@ dependencies = [
  "sp-arithmetic",
  "sp-blockchain",
  "sp-consensus",
+ "sp-consensus-qpow",
  "sp-core",
  "sp-runtime",
  "sp-state-machine",
@@ -9241,6 +9258,7 @@ dependencies = [
  "sp-api",
  "sp-blockchain",
  "sp-consensus",
+ "sp-consensus-qpow",
  "sp-core",
  "sp-externalities",
  "sp-keystore",
@@ -9364,11 +9382,9 @@ dependencies = [
  "futures",
  "futures-timer",
  "indexmap",
- "itertools 0.11.0",
  "linked-hash-map",
  "parity-scale-codec",
  "parking_lot",
- "rstest",
  "sc-client-api",
  "sc-transaction-pool-api",
  "sc-utils",
@@ -9384,7 +9400,6 @@ dependencies = [
  "substrate-prometheus-endpoint",
  "thiserror 2.0.18",
  "tokio",
- "tokio-stream",
  "tracing",
 ]
 

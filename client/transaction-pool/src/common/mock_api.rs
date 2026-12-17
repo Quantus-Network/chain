@@ -20,6 +20,8 @@
 //! runtime (not available in this vendored crate).
 
 use crate::{
+	api::is_rpc_submission,
+	common::validation_budget,
 	graph::{self, ExtrinsicFor, ExtrinsicHash, RawExtrinsicFor},
 	ValidateTransactionPriority,
 };
@@ -38,9 +40,8 @@ use sp_runtime::{
 	},
 };
 use std::{
-	collections::{HashMap, HashSet},
+	collections::HashMap,
 	sync::atomic::{AtomicUsize, Ordering},
-	time::Duration,
 };
 
 /// Extrinsic type used with [`MockChainApi`].
@@ -66,33 +67,34 @@ pub(crate) fn signed_xt(value: u64, signer: u64) -> Extrinsic {
 }
 
 /// Minimal `ChainApi` mock: treats every block id as existing and validates transactions
-/// based on their call value only.
+/// based on their call value. A transaction is `Stale` at a block that includes one with its
+/// call value, which provides the same tag, and at the descendants of that block.
 #[derive(Default)]
 pub(crate) struct MockChainApi {
 	/// Number of performed `validate_transaction` calls.
 	validation_count: AtomicUsize,
-	/// Optional artificial delay applied inside `validate_transaction`.
-	validation_delay: Option<Duration>,
-	/// Transactions that fail validation as `Stale`.
-	invalidated: Mutex<HashSet<H256>>,
+	/// Number of performed `validate_transaction` calls that took a turn of a validation budget.
+	budgeted_validation_count: AtomicUsize,
+	/// Number of performed `validate_transaction` calls that an RPC submission made.
+	rpc_validation_count: AtomicUsize,
 	/// Known blocks: hash to parent hash and body.
 	blocks: Mutex<HashMap<H256, (H256, Vec<Extrinsic>)>>,
 }
 
 impl MockChainApi {
-	/// Creates a mock that sleeps for `delay` on every `validate_transaction` call.
-	pub(crate) fn with_validation_delay(delay: Duration) -> Self {
-		Self { validation_delay: Some(delay), ..Default::default() }
-	}
-
 	/// Returns the number of performed `validate_transaction` calls.
 	pub(crate) fn validation_count(&self) -> usize {
 		self.validation_count.load(Ordering::Relaxed)
 	}
 
-	/// Makes every later validation of the transaction fail as `Stale`.
-	pub(crate) fn invalidate(&self, hash: H256) {
-		self.invalidated.lock().insert(hash);
+	/// Returns the number of `validate_transaction` calls that took a turn of a validation budget.
+	pub(crate) fn budgeted_validation_count(&self) -> usize {
+		self.budgeted_validation_count.load(Ordering::Relaxed)
+	}
+
+	/// Returns the number of `validate_transaction` calls that an RPC submission made.
+	pub(crate) fn rpc_validation_count(&self) -> usize {
+		self.rpc_validation_count.load(Ordering::Relaxed)
 	}
 
 	/// Registers a block so `block_body` and `block_header` know it.
@@ -127,20 +129,26 @@ impl graph::ChainApi for MockChainApi {
 
 	async fn validate_transaction(
 		&self,
-		_at: <Self::Block as BlockT>::Hash,
+		at: <Self::Block as BlockT>::Hash,
 		_source: TransactionSource,
 		uxt: ExtrinsicFor<Self>,
 		_priority: ValidateTransactionPriority,
 	) -> Result<TransactionValidity, Self::Error> {
-		if let Some(delay) = self.validation_delay {
-			tokio::time::sleep(delay).await;
-		}
+		let mut turn = validation_budget::ValidationBudget::turn().await;
+		self.budgeted_validation_count.fetch_add(turn.iter().count(), Ordering::Relaxed);
+		self.rpc_validation_count
+			.fetch_add(is_rpc_submission().into(), Ordering::Relaxed);
 		self.validation_count.fetch_add(1, Ordering::Relaxed);
-		if self.invalidated.lock().contains(&self.hash_and_length(&uxt).0) {
-			return Ok(Err(InvalidTransaction::Stale.into()))
-		}
 		let value = uxt.function.0;
-		Ok(if value >= INVALID_CALL_THRESHOLD {
+		let tag_is_included = {
+			let blocks = self.blocks.lock();
+			std::iter::successors(blocks.get(&at), |(parent, _)| blocks.get(parent))
+				.flat_map(|(_, body)| body)
+				.any(|included| included.function == uxt.function)
+		};
+		let validity = if tag_is_included {
+			Err(InvalidTransaction::Stale.into())
+		} else if value >= INVALID_CALL_THRESHOLD {
 			Err(InvalidTransaction::Custom(0).into())
 		} else {
 			Ok(ValidTransaction {
@@ -150,7 +158,11 @@ impl graph::ChainApi for MockChainApi {
 				longevity: 64,
 				propagate: true,
 			})
-		})
+		};
+		if let (Some(turn), Ok(_)) = (&mut turn, &validity) {
+			turn.verified();
+		}
+		Ok(validity)
 	}
 
 	fn validate_transaction_blocking(

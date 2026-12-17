@@ -79,6 +79,8 @@ sp-blockchain.default-features = true
 sp-blockchain.workspace = true
 sp-consensus.default-features = true
 sp-consensus.workspace = true
+sp-consensus-qpow.default-features = true
+sp-consensus-qpow.workspace = true
 sp-core.default-features = true
 sp-core.workspace = true
 sp-externalities.default-features = true
@@ -107,6 +109,9 @@ thiserror = { workspace = true }
 tokio = { features = ["parking_lot", "rt-multi-thread", "time"], workspace = true, default-features = true }
 tracing = { workspace = true, default-features = true }
 tracing-futures = { workspace = true }
+
+[dev-dependencies]
+jsonrpsee = { features = ["ws-client"], workspace = true }
 
 [features]
 default = ["rocksdb"]

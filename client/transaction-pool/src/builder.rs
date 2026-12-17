@@ -20,8 +20,8 @@
 
 use crate::{
 	common::api::FullChainApi,
-	fork_aware_txpool::ForkAwareTxPool as ForkAwareFullPool,
 	graph::{base_pool::Transaction, ChainApi, ExtrinsicFor, ExtrinsicHash, IsValidator, Options},
+	interceptor::SubmissionInterceptor,
 	single_state_txpool::BasicPool as SingleStateFullPool,
 	TransactionPoolWrapper, LOG_TARGET,
 };
@@ -46,8 +46,6 @@ pub const DEFAULT_READY_POOL_KBYTES: usize = 262_144;
 pub enum TransactionPoolType {
 	/// Single-state transaction pool
 	SingleState,
-	/// Fork-aware transaction pool
-	ForkAware,
 }
 
 /// Transaction pool options.
@@ -195,6 +193,8 @@ pub struct Builder<'a, Block, Client> {
 	prometheus: Option<&'a PrometheusRegistry>,
 	client: Arc<Client>,
 	spawner: Box<dyn SpawnEssentialNamed>,
+	rpc_spawner: Box<dyn SpawnEssentialNamed>,
+	interceptor: Option<Arc<dyn SubmissionInterceptor<Block>>>,
 	_phantom: PhantomData<(Client, Block)>,
 }
 
@@ -215,8 +215,12 @@ where
 	Client::Api: sp_transaction_pool::runtime_api::TaggedTransactionQueue<Block>,
 {
 	/// Creates new instance of `Builder`
+	///
+	/// `rpc_spawner` spawns the workers that validate the
+	/// [RPC submissions](crate::rpc_submission), `spawner` all other tasks of the pool.
 	pub fn new(
 		spawner: impl SpawnEssentialNamed + 'static,
+		rpc_spawner: impl SpawnEssentialNamed + 'static,
 		client: Arc<Client>,
 		is_validator: IsValidator,
 	) -> Builder<'a, Block, Client> {
@@ -224,9 +228,11 @@ where
 			options: Default::default(),
 			_phantom: Default::default(),
 			spawner: Box::new(spawner),
+			rpc_spawner: Box::new(rpc_spawner),
 			client,
 			is_validator,
 			prometheus: None,
+			interceptor: None,
 		}
 	}
 
@@ -242,6 +248,16 @@ where
 		self
 	}
 
+	/// Fronts the pool with a [`SubmissionInterceptor`] that may claim extrinsics
+	/// before they are admitted.
+	pub fn with_submission_interceptor(
+		mut self,
+		interceptor: Arc<dyn SubmissionInterceptor<Block>>,
+	) -> Self {
+		self.interceptor = Some(interceptor);
+		self
+	}
+
 	/// Creates an instance of transaction pool.
 	pub fn build(self) -> TransactionPoolHandle<Block, Client> {
 		tracing::info!(
@@ -251,22 +267,18 @@ where
 			future = ?self.options.options.future,
 			"Creating transaction pool"
 		);
-		TransactionPoolWrapper::<Block, Client>(match self.options.txpool_type {
-			TransactionPoolType::SingleState => Box::new(SingleStateFullPool::new_full(
-				self.options.options,
-				self.is_validator,
-				self.prometheus,
-				self.spawner,
-				self.client,
-			)),
-			TransactionPoolType::ForkAware => Box::new(ForkAwareFullPool::new_full(
-				self.options.options,
-				self.is_validator,
-				self.prometheus,
-				self.spawner,
-				self.client,
-			)),
-		})
+		let inner: Box<dyn FullClientTransactionPool<Block, Client>> =
+			match self.options.txpool_type {
+				TransactionPoolType::SingleState => Box::new(SingleStateFullPool::new_full(
+					self.options.options,
+					self.is_validator,
+					self.prometheus,
+					self.spawner,
+					self.rpc_spawner,
+					self.client,
+				)),
+			};
+		TransactionPoolWrapper::new(inner, self.interceptor)
 	}
 }
 

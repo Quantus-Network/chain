@@ -25,26 +25,28 @@
 
 mod builder;
 mod common;
-mod fork_aware_txpool;
 mod graph;
+mod interceptor;
 mod single_state_txpool;
 mod transaction_pool_wrapper;
 
-use common::{api, enactment_state};
+use common::api;
 use std::sync::Arc;
 
-pub use api::FullChainApi;
+pub use api::{is_rpc_submission, rpc_submission, FullChainApi, RPC_VALIDATION_WORKERS};
 pub use builder::{
 	Builder, TransactionPoolHandle, TransactionPoolOptions, TransactionPoolType,
 	DEFAULT_READY_POOL_KBYTES, DEFAULT_READY_POOL_LIMIT,
 };
-pub use common::notification_future;
-pub use fork_aware_txpool::{ForkAwareTxPool, ForkAwareTxPoolTask};
+pub use common::{
+	notification_future,
+	validation_budget::{ValidationBudget, ValidationTurn},
+};
 pub use graph::{
 	base_pool::{Limit as PoolLimit, TimedTransactionSource},
 	ChainApi, Options, Pool, ValidateTransactionPriority,
 };
-use single_state_txpool::prune_known_txs_for_block;
+pub use interceptor::{Interception, SubmissionInterceptor};
 pub use single_state_txpool::{BasicPool, RevalidationType};
 pub use transaction_pool_wrapper::TransactionPoolWrapper;
 

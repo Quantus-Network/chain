@@ -606,8 +606,10 @@ where
 		.transpose()?;
 
 	let gen_rpc_module = || {
+		// Tasks that an RPC module spawns while it is built belong on the RPC runtime as well.
+		let _rpc_runtime = config.rpc.tokio_handle.enter();
 		gen_rpc_module(GenRpcModuleParams {
-			spawn_handle: task_manager.spawn_handle(),
+			spawn_handle: task_manager.spawn_handle().on_runtime(config.rpc.tokio_handle.clone()),
 			client: client.clone(),
 			transaction_pool: transaction_pool.clone(),
 			keystore: keystore.clone(),
@@ -627,7 +629,6 @@ where
 	let rpc_server_handle = start_rpc_servers(
 		&config.rpc,
 		config.prometheus_registry(),
-		&config.tokio_handle,
 		gen_rpc_module,
 		rpc_id_provider,
 	)?;
@@ -756,7 +757,8 @@ where
 
 /// Parameters for [`gen_rpc_module`].
 pub struct GenRpcModuleParams<'a, TBl: BlockT, TBackend, TCl, TRpc, TExPool> {
-	/// The handle to spawn tasks.
+	/// The handle to spawn the tasks of the RPC modules. It should spawn on the runtime that
+	/// serves RPC, see [`SpawnTaskHandle::on_runtime`].
 	pub spawn_handle: SpawnTaskHandle,
 	/// Access to the client.
 	pub client: Arc<TCl>,
@@ -836,7 +838,7 @@ where
 	};
 
 	let mut rpc_api = RpcModule::new(());
-	let task_executor = Arc::new(spawn_handle);
+	let task_executor = Arc::new(crate::rpc_pool::CallerSpawner(spawn_handle));
 
 	let (chain, state, child_state) = {
 		let chain = sc_rpc::chain::new_full(client.clone(), task_executor.clone()).into_rpc();
@@ -850,13 +852,23 @@ where
 
 	const MAX_TRANSACTION_PER_CONNECTION: usize = 16;
 
-	// Enforce a shared concurrency + rate budget on bare (unsigned) RPC submissions across all
-	// public submission entry points (`transaction_v1_broadcast`,
-	// `transactionWatch_v1_submitAndWatch`, `author_submitExtrinsic`,
-	// `author_submitAndWatchExtrinsic`), without affecting signed traffic or P2P gossip.
+	// Admit bare (unsigned) RPC submissions to one validation budget across all public submission
+	// entry points (`transaction_v1_broadcast`, `transactionWatch_v1_submitAndWatch`,
+	// `author_submitExtrinsic`, `author_submitAndWatchExtrinsic`), without affecting signed
+	// traffic or P2P gossip. The handlers spawn through `task_executor`, which is how the pool
+	// knows the caller of a submission and charges its allowance.
 	let rpc_transaction_pool = Arc::new(crate::rpc_pool::RpcTransactionPool::new(
 		transaction_pool,
-		Arc::new(crate::rpc_pool::RpcUnsignedSubmissionBudget::default()),
+		Arc::new(
+			sc_transaction_pool::ValidationBudget::new(
+				crate::rpc_pool::DEFAULT_UNSIGNED_RPC_BURST,
+				crate::rpc_pool::DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL,
+			)
+			.with_caller_allowance(
+				crate::rpc_pool::DEFAULT_UNSIGNED_RPC_BURST_PER_CALLER,
+				crate::rpc_pool::DEFAULT_UNSIGNED_RPC_REFILL_INTERVAL_PER_CALLER,
+			),
+		),
 	));
 
 	let transaction_broadcast_rpc_v2 = sc_rpc_spec_v2::transaction::TransactionBroadcast::new(
@@ -914,13 +926,15 @@ where
 	)
 	.into_rpc();
 
-	let author = sc_rpc::author::Author::new(
+	let mut author = sc_rpc::author::Author::new(
 		client.clone(),
-		rpc_transaction_pool,
+		rpc_transaction_pool.clone(),
 		keystore,
 		task_executor.clone(),
 	)
 	.into_rpc();
+	crate::rpc_pool::bound_pending_extrinsics(&mut author, rpc_transaction_pool)
+		.map_err(|e| Error::Application(e.into()))?;
 
 	let system = sc_rpc::system::System::new(system_info, system_rpc_tx).into_rpc();
 

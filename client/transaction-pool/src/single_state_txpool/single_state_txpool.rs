@@ -486,9 +486,11 @@ where
 		is_validator: IsValidator,
 		prometheus: Option<&PrometheusRegistry>,
 		spawner: impl SpawnEssentialNamed,
+		rpc_spawner: impl SpawnEssentialNamed,
 		client: Arc<Client>,
 	) -> Self {
-		let pool_api = Arc::new(FullChainApi::new(client.clone(), prometheus, &spawner));
+		let pool_api =
+			Arc::new(FullChainApi::new(client.clone(), prometheus, &spawner, &rpc_spawner));
 		let pool = Self::with_revalidation_type(
 			options,
 			is_validator,
@@ -955,6 +957,12 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn admitted_submissions_are_validated_within_their_budget() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::admitted_submissions_are_validated_within_their_budget(&pool, &api).await;
+	}
+
+	#[tokio::test]
 	async fn replaced_transaction_ends_invalid() {
 		let (pool, api) = test_pool(Default::default());
 		pool_scenarios::replaced_transaction_ends_invalid(&pool, &api).await;
@@ -970,5 +978,17 @@ mod tests {
 	async fn block_transactions_report_body_positions() {
 		let (pool, api) = test_pool(Default::default());
 		pool_scenarios::block_transactions_report_body_positions(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn finality_far_behind_best_block_reaches_watchers() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::finality_far_behind_best_block_reaches_watchers(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn only_rpc_submissions_are_validated_as_such() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::only_rpc_submissions_are_validated_as_such(&pool, &api).await;
 	}
 }
