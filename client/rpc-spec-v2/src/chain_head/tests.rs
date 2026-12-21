@@ -3820,30 +3820,34 @@ async fn chain_head_unfinalized_window_survives_past_lagging_distance() {
 		FollowEvent::NewBlock(_)
 	);
 
-	// Opening a new subscription past max_lagging_distance must succeed and must not stop sub1.
-	let mut sub2 = api.subscribe_unbounded("chainHead_v1_follow", [false]).await.unwrap();
-	let init_anchor = match get_next_event::<FollowEvent<String>>(&mut sub2).await {
-		FollowEvent::Initialized(init) => init.finalized_block_hashes.into_iter().last().unwrap(),
+	// Opening a new subscription past max_lagging_distance must succeed, preserve truthful
+	// finality (genesis only), and must not stop sub1.
+	let mut sub2 = api.subscribe_unbounded("chainHead_v1_follow", [true]).await.unwrap();
+	let init_2 = match get_next_event::<FollowEvent<String>>(&mut sub2).await {
+		FollowEvent::Initialized(init) => init,
 		other => panic!("Expected Initialized, got {:?}", other),
 	};
-	assert_eq!(init_anchor, format!("{:?}", hashes[8]));
+	assert_eq!(init_2.finalized_block_hashes, vec![format!("{:?}", hashes[0])]);
+	assert_matches!(init_2.finalized_block_runtime, Some(RuntimeEvent::Valid(_)));
 
-	let mut announced = HashSet::new();
+	let mut announced = Vec::new();
 	let best_hash = loop {
 		match get_next_event::<FollowEvent<String>>(&mut sub2).await {
 			FollowEvent::NewBlock(nb) => {
-				announced.insert(nb.block_hash);
+				announced.push((nb.block_hash, nb.parent_block_hash));
 			},
 			FollowEvent::BestBlockChanged(best) => break best.best_block_hash,
 			other => panic!("Unexpected init event: {:?}", other),
 		}
 	};
 	assert_eq!(best_hash, format!("{:?}", hashes[12]));
-	for h in &hashes[9..=12] {
-		assert!(announced.contains(&format!("{:?}", h)));
+	assert_eq!(announced[0], (format!("{:?}", hashes[8]), format!("{:?}", hashes[7])));
+	let announced_hashes: HashSet<String> = announced.into_iter().map(|(h, _)| h).collect();
+	for h in &hashes[8..=12] {
+		assert!(announced_hashes.contains(&format!("{:?}", h)));
 	}
-	assert!(announced.contains(&format!("{:?}", recent_fork_hash)));
-	assert!(!announced.contains(&format!("{:?}", old_fork_hash)));
+	assert!(announced_hashes.contains(&format!("{:?}", recent_fork_hash)));
+	assert!(!announced_hashes.contains(&format!("{:?}", old_fork_hash)));
 
 	// Both subscriptions continue receiving new blocks.
 	let block_13 = BlockBuilderBuilder::new(&*client)
@@ -3873,7 +3877,8 @@ async fn chain_head_unfinalized_window_survives_past_lagging_distance() {
 	drop(sub2);
 
 	// Simulate an upgraded database with a retained historical finalized block > lagging distance
-	// behind tip.
+	// behind tip: Initialized must report only the true finalized chain ending at #3, while
+	// unfinalized NewBlock events start from snapshot root #12.
 	client.finalize_block(hashes[3], None).unwrap();
 	for number in 13..16u64 {
 		let block = BlockBuilderBuilder::new(&*client)
@@ -3890,23 +3895,154 @@ async fn chain_head_unfinalized_window_survives_past_lagging_distance() {
 	}
 
 	let mut sub3 = api.subscribe_unbounded("chainHead_v1_follow", [false]).await.unwrap();
-	let init_anchor_3 = match get_next_event::<FollowEvent<String>>(&mut sub3).await {
-		FollowEvent::Initialized(init) => init.finalized_block_hashes.into_iter().last().unwrap(),
+	let init_3 = match get_next_event::<FollowEvent<String>>(&mut sub3).await {
+		FollowEvent::Initialized(init) => init,
 		other => panic!("Expected Initialized, got {:?}", other),
 	};
-	assert_eq!(init_anchor_3, format!("{:?}", hashes[12]));
-	let mut seen_best = None;
-	for _ in 0..5 {
+	assert_eq!(
+		init_3.finalized_block_hashes,
+		hashes[0..=3].iter().map(|h| format!("{:?}", h)).collect::<Vec<_>>(),
+	);
+	let mut announced_3 = Vec::new();
+	let seen_best = loop {
 		match get_next_event::<FollowEvent<String>>(&mut sub3).await {
-			FollowEvent::NewBlock(_) => {},
-			FollowEvent::BestBlockChanged(best) => {
-				seen_best = Some(best.best_block_hash);
-				break;
+			FollowEvent::NewBlock(nb) => {
+				announced_3.push((nb.block_hash, nb.parent_block_hash));
 			},
+			FollowEvent::BestBlockChanged(best) => break best.best_block_hash,
 			other => panic!("Unexpected event on sub3: {:?}", other),
 		}
+	};
+	assert_eq!(seen_best, format!("{:?}", hashes[16]));
+	assert_eq!(announced_3[0], (format!("{:?}", hashes[12]), format!("{:?}", hashes[11])));
+	let announced_3_hashes: HashSet<String> = announced_3.into_iter().map(|(h, _)| h).collect();
+	for h in &hashes[12..=16] {
+		assert!(announced_3_hashes.contains(&format!("{:?}", h)));
 	}
-	assert_eq!(seen_best, Some(format!("{:?}", hashes[16])));
+}
+
+#[tokio::test]
+async fn chain_head_unfinalized_window_stops_on_shorter_best_below_snapshot() {
+	let builder = TestClientBuilder::new();
+	let backend = builder.backend();
+	let client = Arc::new(builder.build());
+
+	let api = ChainHead::new(
+		client.clone(),
+		backend,
+		Arc::new(TokioTestExecutor::default()),
+		ChainHeadConfig {
+			global_max_pinned_blocks: MAX_PINNED_BLOCKS,
+			subscription_max_pinned_duration: Duration::from_secs(MAX_PINNED_SECS),
+			subscription_max_ongoing_operations: MAX_OPERATIONS,
+			max_lagging_distance: 5,
+			max_follow_subscriptions_per_connection: MAX_FOLLOW_SUBSCRIPTIONS_PER_CONNECTION,
+			subscription_buffer_cap: MAX_PINNED_BLOCKS,
+		},
+	)
+	.with_unfinalized_init_window(4)
+	.into_rpc();
+
+	let mut hashes = vec![client.chain_info().genesis_hash];
+	for number in 0..12u64 {
+		let block = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(hashes[number as usize])
+			.with_parent_block_number(number)
+			.build()
+			.unwrap()
+			.build()
+			.unwrap()
+			.block;
+		let hash = block.hash();
+		client.import(BlockOrigin::Own, block).await.unwrap();
+		hashes.push(hash);
+	}
+
+	// Open subscription at height #12 with window = 4 (snapshot root #8, true finalized #0).
+	let mut sub = api.subscribe_unbounded("chainHead_v1_follow", [false]).await.unwrap();
+	let init = match get_next_event::<FollowEvent<String>>(&mut sub).await {
+		FollowEvent::Initialized(init) => init,
+		other => panic!("Expected Initialized, got {:?}", other),
+	};
+	assert_eq!(init.finalized_block_hashes, vec![format!("{:?}", hashes[0])]);
+	loop {
+		match get_next_event::<FollowEvent<String>>(&mut sub).await {
+			FollowEvent::NewBlock(_) => {},
+			FollowEvent::BestBlockChanged(best) => {
+				assert_eq!(best.best_block_hash, format!("{:?}", hashes[12]));
+				break;
+			},
+			other => panic!("Unexpected init event: {:?}", other),
+		}
+	}
+
+	// A non-best block off the announced snapshot (height #2 < snapshot root #8) must be ignored
+	// without terminating the subscription.
+	let mut fork_2_builder = BlockBuilderBuilder::new(&*client)
+		.on_parent_block(hashes[1])
+		.with_parent_block_number(1)
+		.build()
+		.unwrap();
+	fork_2_builder
+		.push_transfer(Transfer {
+			from: Sr25519Keyring::Alice.into(),
+			to: Sr25519Keyring::Ferdie.into(),
+			amount: 10,
+			nonce: 0,
+		})
+		.unwrap();
+	let fork_2 = fork_2_builder.build().unwrap().block;
+	let fork_2_hash = fork_2.hash();
+	client.import(BlockOrigin::Own, fork_2).await.unwrap();
+
+	let block_13 = BlockBuilderBuilder::new(&*client)
+		.on_parent_block(hashes[12])
+		.with_parent_block_number(12)
+		.build()
+		.unwrap()
+		.build()
+		.unwrap()
+		.block;
+	let hash_13 = block_13.hash();
+	client.import(BlockOrigin::Own, block_13).await.unwrap();
+	assert_matches!(
+		get_next_event::<FollowEvent<String>>(&mut sub).await,
+		FollowEvent::NewBlock(nb) if nb.block_hash == format!("{:?}", hash_13)
+	);
+	assert_matches!(
+		get_next_event::<FollowEvent<String>>(&mut sub).await,
+		FollowEvent::BestBlockChanged(best) if best.best_block_hash == format!("{:?}", hash_13)
+	);
+
+	// A shorter-height heavier-work branch becoming best at height #3 (below snapshot root #8)
+	// must NOT be filtered out; the subscription must stop so the client reinitializes on it.
+	let fork_3 = BlockBuilderBuilder::new(&*client)
+		.on_parent_block(fork_2_hash)
+		.with_parent_block_number(2)
+		.build()
+		.unwrap()
+		.build()
+		.unwrap()
+		.block;
+	let fork_3_hash = fork_3.hash();
+	client.import_as_best(BlockOrigin::Own, fork_3).await.unwrap();
+	assert_matches!(get_next_event::<FollowEvent<String>>(&mut sub).await, FollowEvent::Stop);
+
+	// Re-subscribing after Stop initializes cleanly on the new shorter best chain.
+	let mut sub_reinit = api.subscribe_unbounded("chainHead_v1_follow", [false]).await.unwrap();
+	let reinit = match get_next_event::<FollowEvent<String>>(&mut sub_reinit).await {
+		FollowEvent::Initialized(init) => init,
+		other => panic!("Expected Initialized, got {:?}", other),
+	};
+	assert_eq!(reinit.finalized_block_hashes, vec![format!("{:?}", hashes[0])]);
+	let reinit_best = loop {
+		match get_next_event::<FollowEvent<String>>(&mut sub_reinit).await {
+			FollowEvent::NewBlock(_) => {},
+			FollowEvent::BestBlockChanged(best) => break best.best_block_hash,
+			other => panic!("Unexpected reinit event: {:?}", other),
+		}
+	};
+	assert_eq!(reinit_best, format!("{:?}", fork_3_hash));
 }
 
 #[tokio::test]

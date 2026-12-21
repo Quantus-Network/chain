@@ -210,6 +210,9 @@ struct InitialBlocks<Block: BlockT> {
 	/// This is because the `NewBlock` events are generated for children of
 	/// the finalized hash.
 	pruned_forks: HashSet<Block::Hash>,
+	/// First unfinalized block of a bounded initialization snapshot, whose parent was omitted
+	/// because it sits beyond the configured lookback window behind `best_hash`.
+	snapshot_root: Option<Block::Hash>,
 }
 
 /// The startup point from which chainHead started to generate events.
@@ -218,9 +221,9 @@ struct StartupPoint<Block: BlockT> {
 	pub best_hash: Block::Hash,
 	/// Best block number.
 	pub best_number: NumberFor<Block>,
-	/// The head of the finalized chain (or sliding anchor on non-finalizing chains).
+	/// The head of the finalized chain.
 	pub finalized_hash: Block::Hash,
-	/// Last finalized block number (or sliding anchor number on non-finalizing chains).
+	/// Last finalized block number.
 	pub finalized_number: NumberFor<Block>,
 }
 
@@ -343,11 +346,11 @@ where
 		Ok(finalized_block_hashes)
 	}
 
-	/// Anchor initialization within `window` canonical blocks behind `best_hash` so subscriptions
-	/// keep working when finality does not advance past genesis or a pre-upgrade finalized block.
+	/// Build a bounded unfinalized snapshot within `window` canonical blocks behind `best_hash`
+	/// while preserving the true finalized chain in `Initialized`.
 	fn get_init_blocks_from_window_anchor(
 		&self,
-		startup_point: &mut StartupPoint<Block>,
+		startup_point: &StartupPoint<Block>,
 		window: usize,
 	) -> Result<InitialBlocks<Block>, SubscriptionManagementError> {
 		let blockchain = self.backend.blockchain();
@@ -374,11 +377,19 @@ where
 			return Err(SubscriptionManagementError::BlockHeaderAbsent);
 		};
 		let anchor_number = *anchor_header.number();
-		startup_point.finalized_hash = anchor_hash;
-		startup_point.finalized_number = anchor_number;
 
 		let mut finalized_block_descendants = Vec::new();
 		let mut unique_descendants = HashSet::new();
+
+		let snapshot_root = if anchor_hash != startup_point.finalized_hash {
+			let pair = (anchor_hash, *anchor_header.parent_hash());
+			unique_descendants.insert(pair);
+			self.sub_handle.pin_block(&self.sub_id, anchor_hash)?;
+			finalized_block_descendants.push(pair);
+			Some(anchor_hash)
+		} else {
+			None
+		};
 
 		for pair @ (child, _) in best_chain {
 			if unique_descendants.insert(pair) {
@@ -422,12 +433,14 @@ where
 			}
 		}
 
-		let finalized_block_hashes = self.collect_finalized_block_hashes(anchor_hash)?;
+		let finalized_block_hashes =
+			self.collect_finalized_block_hashes(startup_point.finalized_hash)?;
 
 		Ok(InitialBlocks {
 			finalized_block_descendants,
 			finalized_block_hashes,
 			pruned_forks: HashSet::new(),
+			snapshot_root,
 		})
 	}
 
@@ -477,7 +490,12 @@ where
 
 		let finalized_block_hashes = self.collect_finalized_block_hashes(finalized)?;
 
-		Ok(InitialBlocks { finalized_block_descendants, finalized_block_hashes, pruned_forks })
+		Ok(InitialBlocks {
+			finalized_block_descendants,
+			finalized_block_hashes,
+			pruned_forks,
+			snapshot_root: None,
+		})
 	}
 
 	/// Generate the initial events reported by the RPC `follow` method.
@@ -485,7 +503,7 @@ where
 	/// Returns the initial events that should be reported directly.
 	fn generate_init_events(
 		&mut self,
-		startup_point: &mut StartupPoint<Block>,
+		startup_point: &StartupPoint<Block>,
 	) -> Result<Vec<FollowEvent<Block::Hash>>, SubscriptionManagementError> {
 		let init = match self.unfinalized_init_window {
 			Some(window) => self.get_init_blocks_from_window_anchor(startup_point, window)?,
@@ -495,6 +513,7 @@ where
 		// The initialized event is the first one sent.
 		let initial_blocks = init.finalized_block_descendants;
 		let finalized_block_hashes = init.finalized_block_hashes;
+		let snapshot_root = init.snapshot_root;
 		// These are the pruned blocks that we should not report again.
 		for pruned in init.pruned_forks {
 			self.pruned_blocks.insert(pruned, ());
@@ -517,14 +536,16 @@ where
 
 		finalized_block_descendants.push(initialized_event);
 		for (child, parent) in initial_blocks.into_iter() {
+			let is_snapshot_root = snapshot_root == Some(child);
 			// If the parent was not announced we have a gap currently.
 			// This can happen during a WarpSync.
-			if !self.announced_blocks.was_announced(&parent) {
+			if !is_snapshot_root && !self.announced_blocks.was_announced(&parent) {
 				return Err(SubscriptionManagementError::BlockHeaderAbsent);
 			}
 			self.announced_blocks.insert(child, false);
 
-			let new_runtime = self.generate_runtime_event(child, Some(parent));
+			let runtime_parent = if is_snapshot_root { finalized_block_hash } else { parent };
+			let new_runtime = self.generate_runtime_event(child, Some(runtime_parent));
 
 			let event = FollowEvent::NewBlock(NewBlock {
 				block_hash: child,
@@ -606,6 +627,19 @@ where
 			return Ok(Default::default())
 		}
 
+		let parent_block_hash = *notification.header.parent_hash();
+		if self.unfinalized_init_window.is_some() &&
+			!self.announced_blocks.was_announced(&block_hash) &&
+			!self.announced_blocks.was_announced(&parent_block_hash)
+		{
+			if notification.is_new_best {
+				return Err(SubscriptionManagementError::Custom(
+					"Best block switched outside announced window".into(),
+				))
+			}
+			return Ok(Default::default())
+		}
+
 		// Ensure the block can be pinned before generating the events.
 		if !self.sub_handle.pin_block(&self.sub_id, block_hash)? {
 			// The block is already pinned, this is similar to the check above.
@@ -626,7 +660,6 @@ where
 		}
 
 		// Double check the parent hash. If the parent hash is not reported, we have a gap.
-		let parent_block_hash = *notification.header.parent_hash();
 		if !self.announced_blocks.was_announced(&parent_block_hash) {
 			// The parent block was not reported, we have a gap.
 			return Err(SubscriptionManagementError::Custom("Parent block was not reported".into()))
@@ -874,8 +907,8 @@ where
 			.response_receiver
 			.map(|response| NotificationType::MethodResponse(response));
 
-		let mut startup_point = StartupPoint::from(self.client.info());
-		let initial_events = match self.generate_init_events(&mut startup_point) {
+		let startup_point = StartupPoint::from(self.client.info());
+		let initial_events = match self.generate_init_events(&startup_point) {
 			Ok(blocks) => blocks,
 			Err(err) => {
 				debug!(
