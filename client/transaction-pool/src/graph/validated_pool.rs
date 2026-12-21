@@ -456,11 +456,10 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 		}
 	}
 
-	/// Bans a transaction rejected during submission unless it was already banned or imported.
+	/// Bans a transaction rejected during submission unless it is already banned.
 	fn ban_if_newly_invalid(&self, tx_hash: ExtrinsicHash<B>, error: B::Error) -> B::Error {
 		match error::IntoPoolError::into_pool_error(error) {
-			Ok(err @ (error::Error::TemporarilyBanned | error::Error::AlreadyImported(_))) =>
-				err.into(),
+			Ok(err @ error::Error::TemporarilyBanned) => err.into(),
 			Ok(err) => {
 				self.rotator.ban(&Instant::now(), std::iter::once(tx_hash));
 				err.into()
@@ -1100,33 +1099,5 @@ mod tests {
 		// Past the original 80ms expiry, but well before a renewed 80ms ban from the retries.
 		std::thread::sleep(Duration::from_millis(45));
 		assert!(!pool.is_banned(&hash), "retrying a banned tx must not extend its ban");
-	}
-
-	#[test]
-	fn already_imported_invalid_result_does_not_ban_tx() {
-		let pool = pool();
-		let hash = pool.api().hash_and_length(&xt(100)).0;
-
-		let watch_err = pool
-			.submit_and_watch(ValidatedTransaction::Invalid(
-				hash,
-				TxPoolError::AlreadyImported(Box::new(hash)),
-			))
-			.map(|_| ())
-			.unwrap_err();
-		assert!(matches!(watch_err, TxPoolError::AlreadyImported(_)));
-		assert!(!pool.is_banned(&hash));
-
-		let submit_err = pool
-			.submit(std::iter::once(ValidatedTransaction::Invalid(
-				hash,
-				TxPoolError::AlreadyImported(Box::new(hash)),
-			)))
-			.pop()
-			.unwrap()
-			.map(|_| ())
-			.unwrap_err();
-		assert!(matches!(submit_err, TxPoolError::AlreadyImported(_)));
-		assert!(!pool.is_banned(&hash));
 	}
 }

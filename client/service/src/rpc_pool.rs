@@ -54,13 +54,14 @@ use jsonrpsee::{
 	},
 	RpcModule,
 };
-use sc_rpc_server::MaxResponseSize;
+use sc_rpc_server::{ConnectionClosed, MaxResponseSize};
 use sc_transaction_pool::{rpc_submission, ValidationBudget};
 use sc_transaction_pool_api::{
-	error::Error as PoolError, ImportNotificationStream, InPoolTransaction, PoolStatus,
-	ReadyTransactions, TransactionFor, TransactionPool, TransactionSource,
-	TransactionStatusStreamFor, TxHash, TxInvalidityReportMap,
+	error::{Error as PoolError, IntoPoolError},
+	ImportNotificationStream, InPoolTransaction, PoolStatus, ReadyTransactions, TransactionFor,
+	TransactionPool, TransactionSource, TransactionStatusStreamFor, TxHash, TxInvalidityReportMap,
 };
+use sp_blockchain::HeaderBackend;
 use sp_core::{traits::SpawnNamed, Bytes};
 use sp_runtime::traits::Block as BlockT;
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
@@ -404,6 +405,101 @@ where
 	Ok(())
 }
 
+/// Replaces the `author_submitAndWatchExtrinsic` handler of `author` so that closing the caller's
+/// connection cancels an in-flight `pool.submit_and_watch` call instead of leaving the spawned
+/// task alive until submission resolves.
+pub fn bound_watch_extrinsic<Context, Client, P>(
+	author: &mut RpcModule<Context>,
+	client: Arc<Client>,
+	pool: Arc<P>,
+	executor: sc_rpc::SubscriptionTaskExecutor,
+) -> Result<(), RegisterMethodError>
+where
+	Context: Send + Sync + 'static,
+	P: TransactionPool + Sync + Send + 'static,
+	Client: HeaderBackend<P::Block> + Send + Sync + 'static,
+	P::Hash: Unpin,
+	<P::Block as BlockT>::Hash: Unpin,
+{
+	const SUBSCRIBE: &str = "author_submitAndWatchExtrinsic";
+	const NOTIFY: &str = "author_extrinsicUpdate";
+	const UNSUBSCRIBE: &str = "author_unwatchExtrinsic";
+
+	author.remove_method(SUBSCRIBE);
+	author.remove_method(UNSUBSCRIBE);
+	author.register_subscription_raw(
+		SUBSCRIBE,
+		NOTIFY,
+		UNSUBSCRIBE,
+		move |params, pending, _, extensions| {
+			let extrinsic = match params.one::<Bytes>() {
+				Ok(extrinsic) => extrinsic,
+				Err(err) => {
+					sc_rpc::utils::spawn_subscription_task(&executor, pending.reject(err));
+					return;
+				},
+			};
+
+			let decoded = match TransactionFor::<P>::decode(&mut &extrinsic[..])
+				.map_err(sc_rpc::author::error::Error::from)
+			{
+				Ok(decoded) => decoded,
+				Err(err) => {
+					sc_rpc::utils::spawn_subscription_task(&executor, pending.reject(err));
+					return;
+				},
+			};
+
+			let connection_closed = extensions.get::<ConnectionClosed>().cloned();
+			if connection_closed.as_ref().is_some_and(ConnectionClosed::is_closed) {
+				return;
+			}
+
+			let best_block_hash = client.info().best_hash;
+			let pool = Arc::clone(&pool);
+			let fut = async move {
+				let submit = async move {
+					pool.submit_and_watch(best_block_hash, TransactionSource::External, decoded)
+						.await
+						.map_err(|e| {
+							e.into_pool_error()
+								.map(sc_rpc::author::error::Error::from)
+								.unwrap_or_else(|e| {
+									sc_rpc::author::error::Error::Verification(Box::new(e))
+								})
+						})
+				};
+
+				let submit = if let Some(connection_closed) = connection_closed {
+					let closed = connection_closed.closed();
+					futures::pin_mut!(closed, submit);
+					match futures::future::select(closed, submit).await {
+						futures::future::Either::Left(((), _)) => return,
+						futures::future::Either::Right((result, _)) => result,
+					}
+				} else {
+					submit.await
+				};
+
+				let stream = match submit {
+					Ok(stream) => stream,
+					Err(err) => {
+						pending.reject(err).await;
+						return;
+					},
+				};
+
+				sc_rpc::utils::PendingSubscription::from(pending)
+					.pipe_from_stream(stream, sc_rpc::utils::BoundedVecDeque::default())
+					.await;
+			};
+
+			sc_rpc::utils::spawn_subscription_task(&executor, fut);
+		},
+	)?;
+	Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -432,7 +528,7 @@ mod tests {
 	};
 	use sc_transaction_pool_api::TransactionStatus;
 	use sp_api::ProvideRuntimeApi;
-	use sp_blockchain::{HeaderBackend, Info as BlockchainInfo};
+	use sp_blockchain::Info as BlockchainInfo;
 	use sp_core::{traits::SpawnNamed, Bytes, H256};
 	use sp_runtime::{
 		generic::{self, UncheckedExtrinsic},
@@ -848,8 +944,11 @@ mod tests {
 				.into_rpc(),
 			)
 			.unwrap();
-		let mut author = Author::new(client, Arc::clone(&rpc_pool), keystore, spawner).into_rpc();
-		bound_pending_extrinsics(&mut author, rpc_pool).unwrap();
+		let mut author =
+			Author::new(Arc::clone(&client), Arc::clone(&rpc_pool), keystore, Arc::clone(&spawner))
+				.into_rpc();
+		bound_pending_extrinsics(&mut author, Arc::clone(&rpc_pool)).unwrap();
+		bound_watch_extrinsic(&mut author, client, rpc_pool, spawner).unwrap();
 		module.merge(author).unwrap();
 		module
 	}
@@ -1492,12 +1591,26 @@ mod tests {
 		.await
 		.unwrap();
 		assert!(response.contains("200 OK"), "{response}");
+		let (_, response_body) = response.split_once("\r\n\r\n").unwrap();
+		let json_slice =
+			&response_body[response_body.find('{').unwrap()..=response_body.rfind('}').unwrap()];
+		let json: serde_json::Value = serde_json::from_str(json_slice).unwrap();
+		assert!(json["result"].is_string(), "HTTP broadcast must return an operation id: {json}");
+		assert_eq!(
+			inner.total_submissions(),
+			1,
+			"HTTP broadcast must actually submit a valid transaction to the pool"
+		);
+		assert_eq!(live_tasks.load(Ordering::SeqCst), 0);
+		assert_eq!(client_mock.active_import_sinks(), 0);
 
-		wait_until(
-			|| live_tasks.load(Ordering::SeqCst) == 0 && client_mock.active_import_sinks() == 0,
-			"HTTP broadcast task must stop once the HTTP request completes",
-		)
-		.await;
+		client_mock.notify_new_best(2);
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		assert_eq!(
+			inner.total_submissions(),
+			1,
+			"HTTP broadcast must not retry after the HTTP response completes"
+		);
 	}
 
 	#[tokio::test]
@@ -1647,6 +1760,56 @@ mod tests {
 		wait_until(
 			|| live_tasks.load(Ordering::SeqCst) == 0,
 			"transactionWatch_v1_submitAndWatch must exit on disconnect while submit is pending",
+		)
+		.await;
+	}
+
+	#[tokio::test]
+	async fn legacy_author_watch_exits_on_disconnect_while_submission_is_pending() {
+		let client_mock = Arc::new(MockClient::default());
+		let (pool, entered, _release) = CountingPool::with_gate();
+		let inner = Arc::new(pool);
+		let budget = Arc::new(ValidationBudget::new(16, Duration::from_secs(60)));
+		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
+		let (spawner, live_tasks) = CountingSpawner::new();
+		let executor: sc_rpc::SubscriptionTaskExecutor = Arc::new(CallerSpawner(spawner));
+		let keystore = Arc::new(LocalKeystore::in_memory());
+
+		let mut author = Author::new(
+			Arc::clone(&client_mock),
+			Arc::clone(&rpc_pool),
+			keystore,
+			Arc::clone(&executor),
+		)
+		.into_rpc();
+		bound_watch_extrinsic(&mut author, Arc::clone(&client_mock), rpc_pool, executor).unwrap();
+		let mut module = RpcModule::new(());
+		module.merge(author).unwrap();
+		let server = serve(module).await;
+		let url = format!("ws://{}", server.listen_addrs()[0]);
+
+		let ws_client = WsClientBuilder::default().build(&url).await.unwrap();
+		let xt = Bytes::from(signed_opaque_xt(6).encode());
+		let client_task = tokio::spawn(async move {
+			let _ = ws_client
+				.subscribe::<serde_json::Value, _>(
+					"author_submitAndWatchExtrinsic",
+					rpc_params![xt],
+					"author_unwatchExtrinsic",
+				)
+				.await;
+			drop(ws_client);
+		});
+
+		entered.notified().await;
+		assert_eq!(live_tasks.load(Ordering::SeqCst), 1);
+
+		client_task.abort();
+		let _ = client_task.await;
+
+		wait_until(
+			|| live_tasks.load(Ordering::SeqCst) == 0,
+			"author_submitAndWatchExtrinsic must exit on disconnect while submit is pending",
 		)
 		.await;
 	}

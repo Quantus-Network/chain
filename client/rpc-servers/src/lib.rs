@@ -55,28 +55,55 @@ const MEGABYTE: u32 = 1024 * 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct MaxResponseSize(pub u32);
 
-/// Signals when the RPC connection or HTTP request serving a call closes.
-///
-/// The server sets this as a request extension so background tasks started by RPC methods
-/// (such as `transaction_v1_broadcast`) can stop when the caller disconnects.
 #[derive(Debug, Clone)]
-pub struct ConnectionClosed(tokio::sync::watch::Receiver<bool>);
+enum ConnectionLifecycle {
+	WebSocket(tokio::sync::watch::Receiver<bool>),
+	Http,
+}
+
+/// Signals when the RPC connection serving a call closes, and identifies single-request HTTP
+/// calls that have no persistent connection.
+///
+/// The server sets this as a request extension so RPC methods can tie background work to the
+/// caller's connection lifecycle.
+#[derive(Debug, Clone)]
+pub struct ConnectionClosed(ConnectionLifecycle);
 
 impl ConnectionClosed {
-	/// Creates a `(sender, handle)` pair that resolves once the sender sends `true` or drops.
+	/// Creates a `(sender, handle)` pair for a persistent connection that resolves once the sender
+	/// sends `true` or drops.
 	pub fn channel() -> (tokio::sync::watch::Sender<bool>, Self) {
 		let (sender, receiver) = tokio::sync::watch::channel(false);
-		(sender, Self(receiver))
+		(sender, Self(ConnectionLifecycle::WebSocket(receiver)))
+	}
+
+	/// Creates a handle for a single-request HTTP call with no persistent connection.
+	pub fn http() -> Self {
+		Self(ConnectionLifecycle::Http)
+	}
+
+	/// Returns `true` if this request arrived over HTTP rather than a persistent connection.
+	pub fn is_http(&self) -> bool {
+		matches!(self.0, ConnectionLifecycle::Http)
 	}
 
 	/// Returns `true` if the connection has already closed.
 	pub fn is_closed(&self) -> bool {
-		*self.0.borrow() || self.0.has_changed().is_err()
+		match &self.0 {
+			ConnectionLifecycle::WebSocket(receiver) =>
+				*receiver.borrow() || receiver.has_changed().is_err(),
+			ConnectionLifecycle::Http => false,
+		}
 	}
 
 	/// Waits until the connection closes.
-	pub async fn closed(mut self) {
-		let _ = self.0.wait_for(|closed| *closed).await;
+	pub async fn closed(self) {
+		match self.0 {
+			ConnectionLifecycle::WebSocket(mut receiver) => {
+				let _ = receiver.wait_for(|closed| *closed).await;
+			},
+			ConnectionLifecycle::Http => std::future::pending().await,
+		}
 	}
 }
 
@@ -303,11 +330,17 @@ where
 							.set_rpc_middleware(rpc_middleware)
 							.build(methods, stop_handle);
 
-						let (connection_closed_tx, connection_closed) = ConnectionClosed::channel();
-						req.extensions_mut().insert(connection_closed);
+						let connection_closed_tx = if is_websocket {
+							let (tx, connection_closed) = ConnectionClosed::channel();
+							req.extensions_mut().insert(connection_closed);
+							Some(tx)
+						} else {
+							req.extensions_mut().insert(ConnectionClosed::http());
+							None
+						};
 
 						async move {
-							let http_connection_closed = if is_websocket {
+							if let Some(connection_closed_tx) = connection_closed_tx {
 								let on_disconnect = svc.on_session_closed();
 
 								// Spawn a task to handle when the connection is closed.
@@ -318,17 +351,12 @@ where
 									let _ = connection_closed_tx.send(true);
 									middleware_layer.as_ref().map(|m| m.ws_disconnect(now));
 								});
-								None
-							} else {
-								Some(connection_closed_tx)
-							};
+							}
 
 							// https://github.com/rust-lang/rust/issues/102211 the error type can't be inferred
 							// to be `Box<dyn std::error::Error + Send + Sync>` so we need to
 							// convert it to a concrete type as workaround.
-							let response = svc.call(req).await.map_err(|e| BoxError::from(e));
-							drop(http_connection_closed);
-							response
+							svc.call(req).await.map_err(|e| BoxError::from(e))
 						}
 					});
 

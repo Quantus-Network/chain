@@ -933,8 +933,15 @@ where
 		task_executor.clone(),
 	)
 	.into_rpc();
-	crate::rpc_pool::bound_pending_extrinsics(&mut author, rpc_transaction_pool)
+	crate::rpc_pool::bound_pending_extrinsics(&mut author, rpc_transaction_pool.clone())
 		.map_err(|e| Error::Application(e.into()))?;
+	crate::rpc_pool::bound_watch_extrinsic(
+		&mut author,
+		client,
+		rpc_transaction_pool,
+		task_executor.clone(),
+	)
+	.map_err(|e| Error::Application(e.into()))?;
 
 	let system = sc_rpc::system::System::new(system_info, system_rpc_tx).into_rpc();
 

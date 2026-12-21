@@ -183,6 +183,11 @@ where
 		// `InstantSeal`.
 		let best_hash = self.client.info().best_hash;
 
+		if connection_closed.as_ref().is_some_and(ConnectionClosed::is_http) {
+			let submitted = pool.submit_one(best_hash, TX_SOURCE, decoded_extrinsic).await.is_ok();
+			return Ok(submitted.then_some(id));
+		}
+
 		// The compiler can no longer deduce the type of the stream and complains
 		// about `one type is more general than the other`.
 		let mut best_block_import_stream: std::pin::Pin<
