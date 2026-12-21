@@ -121,11 +121,19 @@ where
 						.unwrap_or_else(|e| Error::Verification(Box::new(e)))
 				});
 
-			let Ok(sink) = pending.accept().await.map(Subscription::from) else {
+			let Ok(raw_sink) = pending.accept().await else {
 				return;
 			};
 
-			match submit.await {
+			let submit_res = tokio::select! {
+				biased;
+				_ = raw_sink.closed() => return,
+				res = submit => res,
+			};
+
+			let sink = Subscription::from(raw_sink);
+
+			match submit_res {
 				Ok(stream) => {
 					let stream = stream
 						.filter_map(|event| {

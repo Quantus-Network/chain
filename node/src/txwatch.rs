@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use codec::{Decode, Encode};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use jsonrpsee::{
 	core::{async_trait, SubscriptionResult},
 	proc_macros::rpc,
@@ -152,12 +152,20 @@ impl TxWatchApiServer for TxWatch {
 		let mut listener_rx = self.broadcast.subscribe();
 
 		jsonrpsee::tokio::spawn(async move {
+			let closed = sink.closed().fuse();
+			futures::pin_mut!(closed);
+
 			loop {
-				match listener_rx.recv().await {
+				let recv = listener_rx.recv().fuse();
+				futures::pin_mut!(recv);
+
+				let received = futures::select_biased! {
+					_ = closed => break,
+					received = recv => received,
+				};
+
+				match received {
 					Ok(decoded) => {
-						if sink.is_closed() {
-							break;
-						}
 						for (dest, amount, asset_id) in &decoded.transfers {
 							if dest != &target {
 								continue;
@@ -184,7 +192,13 @@ impl TxWatchApiServer for TxWatch {
 							let Ok(msg) = SubscriptionMessage::from_json(&notification) else {
 								continue;
 							};
-							if sink.send(msg).await.is_err() {
+							let send = sink.send(msg).fuse();
+							futures::pin_mut!(send);
+							let sent = futures::select_biased! {
+								_ = closed => return,
+								sent = send => sent,
+							};
+							if sent.is_err() {
 								return;
 							}
 						}
@@ -409,5 +423,30 @@ mod tests {
 		assert_eq!(all[0], (merchant(), 10 * UNIT, None));
 		assert_eq!(all[1], (other(), 20 * UNIT, None));
 		assert_eq!(all[2], (customer(), 300, None));
+	}
+
+	#[tokio::test]
+	async fn watch_address_exits_on_disconnect_without_transfers() {
+		let (broadcast, _) = broadcast::channel(BROADCAST_CAPACITY);
+		let module = TxWatch { broadcast: broadcast.clone() }.into_rpc();
+
+		let sub = module
+			.subscribe_unbounded(
+				"txWatch_watchAddress",
+				jsonrpsee::rpc_params![merchant().to_ss58check()],
+			)
+			.await
+			.unwrap();
+		assert_eq!(broadcast.receiver_count(), 1);
+
+		drop(sub);
+
+		tokio::time::timeout(std::time::Duration::from_secs(2), async {
+			while broadcast.receiver_count() > 0 {
+				tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.expect("txWatch_watchAddress task must exit when the subscription closes");
 	}
 }

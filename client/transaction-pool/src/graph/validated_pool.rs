@@ -356,8 +356,7 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 					?error,
 					"ValidatedPool::submit_one invalid"
 				);
-				self.rotator.ban(&Instant::now(), std::iter::once(tx_hash));
-				Err(error)
+				Err(self.ban_if_newly_invalid(tx_hash, error))
 			},
 			ValidatedTransaction::Unknown(tx_hash, error) => {
 				trace!(
@@ -452,11 +451,24 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 					},
 				}
 			},
-			ValidatedTransaction::Invalid(hash, err) => {
-				self.rotator.ban(&Instant::now(), std::iter::once(hash));
-				Err(err)
-			},
+			ValidatedTransaction::Invalid(hash, err) => Err(self.ban_if_newly_invalid(hash, err)),
 			ValidatedTransaction::Unknown(_, err) => Err(err),
+		}
+	}
+
+	/// Bans a transaction rejected during submission unless it was already banned or imported.
+	fn ban_if_newly_invalid(&self, tx_hash: ExtrinsicHash<B>, error: B::Error) -> B::Error {
+		match error::IntoPoolError::into_pool_error(error) {
+			Ok(err @ (error::Error::TemporarilyBanned | error::Error::AlreadyImported(_))) =>
+				err.into(),
+			Ok(err) => {
+				self.rotator.ban(&Instant::now(), std::iter::once(tx_hash));
+				err.into()
+			},
+			Err(err) => {
+				self.rotator.ban(&Instant::now(), std::iter::once(tx_hash));
+				err
+			},
 		}
 	}
 
@@ -1051,5 +1063,70 @@ mod tests {
 			block_on_stream(stale_watcher).collect::<Vec<_>>(),
 			vec![TransactionStatus::Ready, TransactionStatus::Invalid]
 		);
+	}
+
+	#[test]
+	fn retrying_temporarily_banned_tx_does_not_renew_ban() {
+		let ban_time = Duration::from_millis(80);
+		let pool = ValidatedPool::<MockChainApi, ()>::new(
+			Options { ban_time, ..Options::default() },
+			true.into(),
+			Arc::new(MockChainApi::default()),
+		);
+		let hash = pool.api().hash_and_length(&xt(99)).0;
+
+		pool.ban(&Instant::now(), std::iter::once(hash));
+		assert!(pool.is_banned(&hash));
+
+		std::thread::sleep(Duration::from_millis(45));
+
+		let watch_err = pool
+			.submit_and_watch(ValidatedTransaction::Invalid(hash, TxPoolError::TemporarilyBanned))
+			.map(|_| ())
+			.unwrap_err();
+		assert!(matches!(watch_err, TxPoolError::TemporarilyBanned));
+
+		let submit_err = pool
+			.submit(std::iter::once(ValidatedTransaction::Invalid(
+				hash,
+				TxPoolError::TemporarilyBanned,
+			)))
+			.pop()
+			.unwrap()
+			.map(|_| ())
+			.unwrap_err();
+		assert!(matches!(submit_err, TxPoolError::TemporarilyBanned));
+
+		// Past the original 80ms expiry, but well before a renewed 80ms ban from the retries.
+		std::thread::sleep(Duration::from_millis(45));
+		assert!(!pool.is_banned(&hash), "retrying a banned tx must not extend its ban");
+	}
+
+	#[test]
+	fn already_imported_invalid_result_does_not_ban_tx() {
+		let pool = pool();
+		let hash = pool.api().hash_and_length(&xt(100)).0;
+
+		let watch_err = pool
+			.submit_and_watch(ValidatedTransaction::Invalid(
+				hash,
+				TxPoolError::AlreadyImported(Box::new(hash)),
+			))
+			.map(|_| ())
+			.unwrap_err();
+		assert!(matches!(watch_err, TxPoolError::AlreadyImported(_)));
+		assert!(!pool.is_banned(&hash));
+
+		let submit_err = pool
+			.submit(std::iter::once(ValidatedTransaction::Invalid(
+				hash,
+				TxPoolError::AlreadyImported(Box::new(hash)),
+			)))
+			.pop()
+			.unwrap()
+			.map(|_| ())
+			.unwrap_err();
+		assert!(matches!(submit_err, TxPoolError::AlreadyImported(_)));
+		assert!(!pool.is_banned(&hash));
 	}
 }

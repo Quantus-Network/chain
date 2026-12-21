@@ -55,6 +55,31 @@ const MEGABYTE: u32 = 1024 * 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct MaxResponseSize(pub u32);
 
+/// Signals when the RPC connection or HTTP request serving a call closes.
+///
+/// The server sets this as a request extension so background tasks started by RPC methods
+/// (such as `transaction_v1_broadcast`) can stop when the caller disconnects.
+#[derive(Debug, Clone)]
+pub struct ConnectionClosed(tokio::sync::watch::Receiver<bool>);
+
+impl ConnectionClosed {
+	/// Creates a `(sender, handle)` pair that resolves once the sender sends `true` or drops.
+	pub fn channel() -> (tokio::sync::watch::Sender<bool>, Self) {
+		let (sender, receiver) = tokio::sync::watch::channel(false);
+		(sender, Self(receiver))
+	}
+
+	/// Returns `true` if the connection has already closed.
+	pub fn is_closed(&self) -> bool {
+		*self.0.borrow() || self.0.has_changed().is_err()
+	}
+
+	/// Waits until the connection closes.
+	pub async fn closed(mut self) {
+		let _ = self.0.wait_for(|closed| *closed).await;
+	}
+}
+
 /// Type to encapsulate the server handle and listening address.
 pub struct Server {
 	/// Handle to the rpc server
@@ -278,8 +303,11 @@ where
 							.set_rpc_middleware(rpc_middleware)
 							.build(methods, stop_handle);
 
+						let (connection_closed_tx, connection_closed) = ConnectionClosed::channel();
+						req.extensions_mut().insert(connection_closed);
+
 						async move {
-							if is_websocket {
+							let http_connection_closed = if is_websocket {
 								let on_disconnect = svc.on_session_closed();
 
 								// Spawn a task to handle when the connection is closed.
@@ -287,14 +315,20 @@ where
 									let now = std::time::Instant::now();
 									middleware_layer.as_ref().map(|m| m.ws_connect());
 									on_disconnect.await;
+									let _ = connection_closed_tx.send(true);
 									middleware_layer.as_ref().map(|m| m.ws_disconnect(now));
 								});
-							}
+								None
+							} else {
+								Some(connection_closed_tx)
+							};
 
 							// https://github.com/rust-lang/rust/issues/102211 the error type can't be inferred
 							// to be `Box<dyn std::error::Error + Send + Sync>` so we need to
 							// convert it to a concrete type as workaround.
-							svc.call(req).await.map_err(|e| BoxError::from(e))
+							let response = svc.call(req).await.map_err(|e| BoxError::from(e));
+							drop(http_connection_closed);
+							response
 						}
 					});
 

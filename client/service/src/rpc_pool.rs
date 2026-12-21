@@ -514,6 +514,8 @@ mod tests {
 		ready_bytes: usize,
 		/// Number of ready transactions that the iterators of `ready` have yielded.
 		ready_yielded: Arc<AtomicUsize>,
+		/// Optional error returned from `submit_and_watch`.
+		fail_submit_and_watch: Option<fn() -> PoolError>,
 	}
 
 	impl CountingPool {
@@ -530,6 +532,7 @@ mod tests {
 				ready: Vec::new(),
 				ready_bytes: 0,
 				ready_yielded: Arc::default(),
+				fail_submit_and_watch: None,
 			}
 		}
 
@@ -608,6 +611,9 @@ mod tests {
 			if let Some(release) = &self.release {
 				self.entered.notify_one();
 				release.notified().await;
+			}
+			if let Some(err) = self.fail_submit_and_watch {
+				return Err(err());
 			}
 			Ok(Box::pin(stream::iter(vec![TransactionStatus::Ready])))
 		}
@@ -689,6 +695,42 @@ mod tests {
 	#[derive(Clone, Default)]
 	struct MockClient {
 		best_hash: H256,
+		import_sinks: Arc<
+			std::sync::Mutex<
+				Vec<sc_utils::mpsc::TracingUnboundedSender<BlockImportNotification<Block>>>,
+			>,
+		>,
+	}
+
+	impl MockClient {
+		fn active_import_sinks(&self) -> usize {
+			let mut sinks = self.import_sinks.lock().expect("import_sinks lock poisoned");
+			sinks.retain(|sink| !sink.is_closed());
+			sinks.len()
+		}
+
+		fn notify_new_best(&self, number: u32) {
+			use sp_runtime::traits::Header as HeaderT;
+
+			let (unpin_sink, _unpin_stream) = sc_utils::mpsc::tracing_unbounded("test_unpin", 16);
+			let header = TestHeader::new(
+				number,
+				H256::zero(),
+				H256::zero(),
+				H256::zero(),
+				sp_runtime::Digest::default(),
+			);
+			let notification = BlockImportNotification::new(
+				header.hash(),
+				sp_consensus::BlockOrigin::Own,
+				header,
+				true,
+				None,
+				unpin_sink,
+			);
+			let mut sinks = self.import_sinks.lock().expect("import_sinks lock poisoned");
+			sinks.retain(|sink| sink.unbounded_send(notification.clone()).is_ok());
+		}
 	}
 
 	sp_api::mock_impl_runtime_apis! {
@@ -745,7 +787,7 @@ mod tests {
 		fn import_notification_stream(&self) -> ImportNotifications<Block> {
 			let (tx, rx) =
 				sc_utils::mpsc::tracing_unbounded::<BlockImportNotification<Block>>("test", 16);
-			std::mem::forget(tx);
+			self.import_sinks.lock().expect("import_sinks lock poisoned").push(tx);
 			rx
 		}
 
@@ -1307,5 +1349,280 @@ mod tests {
 			"{error:?}"
 		);
 		assert_eq!(inner.ready_yielded.load(Ordering::SeqCst), 0);
+	}
+
+	#[derive(Clone)]
+	struct CountingSpawner {
+		live: Arc<AtomicUsize>,
+	}
+
+	impl CountingSpawner {
+		fn new() -> (Self, Arc<AtomicUsize>) {
+			let live = Arc::new(AtomicUsize::new(0));
+			(Self { live: Arc::clone(&live) }, live)
+		}
+	}
+
+	impl SpawnNamed for CountingSpawner {
+		fn spawn(
+			&self,
+			_name: &'static str,
+			_group: Option<&'static str>,
+			future: BoxFuture<'static, ()>,
+		) {
+			struct DecrementOnDrop(Arc<AtomicUsize>);
+			impl Drop for DecrementOnDrop {
+				fn drop(&mut self) {
+					self.0.fetch_sub(1, Ordering::SeqCst);
+				}
+			}
+
+			self.live.fetch_add(1, Ordering::SeqCst);
+			let guard = DecrementOnDrop(Arc::clone(&self.live));
+			tokio::spawn(async move {
+				let _guard = guard;
+				future.await;
+			});
+		}
+
+		fn spawn_blocking(
+			&self,
+			name: &'static str,
+			group: Option<&'static str>,
+			future: BoxFuture<'static, ()>,
+		) {
+			self.spawn(name, group, future);
+		}
+	}
+
+	async fn wait_until(condition: impl Fn() -> bool, message: &str) {
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while !condition() {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("{message}"));
+	}
+
+	#[tokio::test]
+	async fn broadcast_task_aborts_when_websocket_disconnects() {
+		let client_mock = Arc::new(MockClient::default());
+		let inner = Arc::new(CountingPool::new());
+		let budget = Arc::new(ValidationBudget::new(16, Duration::from_secs(60)));
+		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
+		let (spawner, live_tasks) = CountingSpawner::new();
+
+		let module = RpcTransactionBroadcast::new(
+			Arc::clone(&client_mock),
+			rpc_pool,
+			Arc::new(CallerSpawner(spawner)),
+			16,
+		)
+		.into_rpc();
+		let server = serve(module).await;
+		let url = format!("ws://{}", server.listen_addrs()[0]);
+
+		let ws_client = WsClientBuilder::default().build(&url).await.unwrap();
+		let xt = Bytes::from(signed_opaque_xt(1).encode());
+		let operation_id: Option<String> =
+			ws_client.request("transaction_v1_broadcast", rpc_params![xt]).await.unwrap();
+		assert!(operation_id.is_some());
+
+		wait_until(|| inner.total_submissions() == 1, "broadcast submits the transaction").await;
+		assert_eq!(live_tasks.load(Ordering::SeqCst), 1);
+		assert_eq!(client_mock.active_import_sinks(), 1);
+
+		drop(ws_client);
+
+		wait_until(
+			|| live_tasks.load(Ordering::SeqCst) == 0 && client_mock.active_import_sinks() == 0,
+			"broadcast task and import stream must end when the websocket disconnects",
+		)
+		.await;
+	}
+
+	#[tokio::test]
+	async fn broadcast_task_does_not_outlive_http_request() {
+		use std::io::{Read, Write};
+
+		let client_mock = Arc::new(MockClient::default());
+		let inner = Arc::new(CountingPool::new());
+		let budget = Arc::new(ValidationBudget::new(16, Duration::from_secs(60)));
+		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
+		let (spawner, live_tasks) = CountingSpawner::new();
+
+		let module = RpcTransactionBroadcast::new(
+			Arc::clone(&client_mock),
+			rpc_pool,
+			Arc::new(CallerSpawner(spawner)),
+			16,
+		)
+		.into_rpc();
+		let server = serve(module).await;
+		let addr = server.listen_addrs()[0];
+
+		let xt_json = serde_json::to_string(&Bytes::from(signed_opaque_xt(2).encode())).unwrap();
+		let body = format!(
+			r#"{{"jsonrpc":"2.0","id":1,"method":"transaction_v1_broadcast","params":[{xt_json}]}}"#
+		);
+		let response = tokio::task::spawn_blocking(move || {
+			let mut stream = std::net::TcpStream::connect(addr).unwrap();
+			write!(
+				stream,
+				"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+				 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+				body.len()
+			)
+			.unwrap();
+			let mut response = String::new();
+			stream.read_to_string(&mut response).unwrap();
+			response
+		})
+		.await
+		.unwrap();
+		assert!(response.contains("200 OK"), "{response}");
+
+		wait_until(
+			|| live_tasks.load(Ordering::SeqCst) == 0 && client_mock.active_import_sinks() == 0,
+			"HTTP broadcast task must stop once the HTTP request completes",
+		)
+		.await;
+	}
+
+	#[tokio::test]
+	async fn broadcast_enforces_global_limit_and_releases_on_disconnect() {
+		let client_mock = Arc::new(MockClient::default());
+		let inner = Arc::new(CountingPool::new());
+		let budget = Arc::new(ValidationBudget::new(16, Duration::from_secs(60)));
+		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
+		let (spawner, live_tasks) = CountingSpawner::new();
+
+		let module = RpcTransactionBroadcast::new(
+			Arc::clone(&client_mock),
+			rpc_pool,
+			Arc::new(CallerSpawner(spawner)),
+			4,
+		)
+		.with_max_total_transactions(2)
+		.into_rpc();
+		let server = serve(module).await;
+		let url = format!("ws://{}", server.listen_addrs()[0]);
+
+		let client_a = WsClientBuilder::default().build(&url).await.unwrap();
+		let client_b = WsClientBuilder::default().build(&url).await.unwrap();
+
+		for tag in [1u8, 2] {
+			let xt = Bytes::from(signed_opaque_xt(tag).encode());
+			let id: Option<String> =
+				client_a.request("transaction_v1_broadcast", rpc_params![xt]).await.unwrap();
+			assert!(id.is_some());
+		}
+
+		// Second connection is rejected once the global cap is full.
+		let xt3 = Bytes::from(signed_opaque_xt(3).encode());
+		let rejected: Option<String> = client_b
+			.request("transaction_v1_broadcast", rpc_params![xt3.clone()])
+			.await
+			.unwrap();
+		assert!(rejected.is_none());
+
+		drop(client_a);
+		wait_until(
+			|| live_tasks.load(Ordering::SeqCst) == 0,
+			"closing client_a frees the global broadcast slots",
+		)
+		.await;
+
+		let accepted: Option<String> =
+			client_b.request("transaction_v1_broadcast", rpc_params![xt3]).await.unwrap();
+		assert!(accepted.is_some());
+	}
+
+	#[tokio::test]
+	async fn broadcast_stops_on_temporarily_banned_without_retrying_new_best_blocks() {
+		let client_mock = Arc::new(MockClient::default());
+		let inner = Arc::new(CountingPool {
+			fail_submit_and_watch: Some(|| PoolError::TemporarilyBanned),
+			..CountingPool::new()
+		});
+		let budget = Arc::new(ValidationBudget::new(16, Duration::from_secs(60)));
+		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
+		let (spawner, live_tasks) = CountingSpawner::new();
+
+		let module = RpcTransactionBroadcast::new(
+			Arc::clone(&client_mock),
+			rpc_pool,
+			Arc::new(CallerSpawner(spawner)),
+			16,
+		)
+		.into_rpc();
+		let server = serve(module).await;
+		let url = format!("ws://{}", server.listen_addrs()[0]);
+
+		let ws_client = WsClientBuilder::default().build(&url).await.unwrap();
+		let xt = Bytes::from(signed_opaque_xt(4).encode());
+		let id: Option<String> =
+			ws_client.request("transaction_v1_broadcast", rpc_params![xt]).await.unwrap();
+		assert!(id.is_some());
+
+		wait_until(
+			|| {
+				inner.total_submissions() == 1 &&
+					live_tasks.load(Ordering::SeqCst) == 0 &&
+					client_mock.active_import_sinks() == 0
+			},
+			"banned transaction broadcast must exit after the first rejection",
+		)
+		.await;
+
+		for block_number in 2..=4 {
+			client_mock.notify_new_best(block_number);
+		}
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		assert_eq!(inner.total_submissions(), 1);
+	}
+
+	#[tokio::test]
+	async fn submit_and_watch_exits_on_disconnect_while_submission_is_pending() {
+		let client_mock = Arc::new(MockClient::default());
+		let (pool, entered, _release) = CountingPool::with_gate();
+		let inner = Arc::new(pool);
+		let budget = Arc::new(ValidationBudget::new(16, Duration::from_secs(60)));
+		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
+		let (spawner, live_tasks) = CountingSpawner::new();
+
+		let module = RpcTransaction::new(
+			Arc::clone(&client_mock),
+			rpc_pool,
+			Arc::new(CallerSpawner(spawner)),
+			None,
+		)
+		.into_rpc();
+		let server = serve(module).await;
+		let url = format!("ws://{}", server.listen_addrs()[0]);
+
+		let ws_client = WsClientBuilder::default().build(&url).await.unwrap();
+		let xt = Bytes::from(signed_opaque_xt(5).encode());
+		let sub = ws_client
+			.subscribe::<serde_json::Value, _>(
+				"transactionWatch_v1_submitAndWatch",
+				rpc_params![xt],
+				"transactionWatch_v1_unwatch",
+			)
+			.await
+			.unwrap();
+
+		entered.notified().await;
+		assert_eq!(live_tasks.load(Ordering::SeqCst), 1);
+
+		drop(sub);
+		drop(ws_client);
+
+		wait_until(
+			|| live_tasks.load(Ordering::SeqCst) == 0,
+			"transactionWatch_v1_submitAndWatch must exit on disconnect while submit is pending",
+		)
+		.await;
 	}
 }

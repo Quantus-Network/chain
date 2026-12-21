@@ -363,59 +363,11 @@ async fn tx_broadcast_resubmits_invalid_tx() {
 	let block_2_header = api.push_block(2, vec![], true);
 	client_mock.trigger_import_stream(block_2_header).await;
 
-	// Ensure we propagate the temporary ban error to `submit_and_watch`.
-	// This ensures we'll loop again with the next announced block and try to resubmit the
-	// transaction. The transaction remains temporarily banned until the pool is maintained.
+	// Ensure we propagate the temporary ban error to `submit_and_watch` and stop broadcasting.
 	let event = get_next_event!(&mut pool_middleware);
 	assert_matches!(event, MiddlewarePoolEvent::PoolError { transaction, err } if transaction == xt && err.contains("Transaction temporarily Banned"));
 
-	// Import block 3.
-	let block_3_header = api.push_block(3, vec![], true);
-	let block_3 = block_3_header.hash();
-	// Remove the invalid transaction from the pool to allow it to pass through.
-	api.remove_invalid(&uxt);
-	let event = ChainEvent::NewBestBlock { hash: block_3, tree_route: None };
-	// We have to maintain the pool to ensure the transaction is no longer invalid.
-	// This clears out the banned transactions.
-	pool.inner_pool.maintain(event).await;
-	assert_eq!(0, pool.inner_pool.status().ready);
-
-	// Announce block to `transaction_v1_broadcast`.
-	client_mock.trigger_import_stream(block_3_header).await;
-
-	let event = get_next_event!(&mut pool_middleware);
-	assert_eq!(
-		event,
-		MiddlewarePoolEvent::TransactionStatus {
-			transaction: xt.clone(),
-			status: TxStatusTypeTest::Ready,
-		}
-	);
-	assert_eq!(1, pool.inner_pool.status().ready);
-
-	let block_4_header = api.push_block(4, vec![uxt], true);
-	let block_4 = block_4_header.hash();
-	let event = ChainEvent::Finalized { hash: block_4, tree_route: Arc::from(vec![]) };
-	pool.inner_pool.maintain(event).await;
-
-	let event = get_next_event!(&mut pool_middleware);
-	assert_eq!(
-		event,
-		MiddlewarePoolEvent::TransactionStatus {
-			transaction: xt.clone(),
-			status: TxStatusTypeTest::InBlock((block_4, 0)),
-		}
-	);
-	let event = get_next_event!(&mut pool_middleware);
-	assert_eq!(
-		event,
-		MiddlewarePoolEvent::TransactionStatus {
-			transaction: xt.clone(),
-			status: TxStatusTypeTest::Finalized((block_4, 0)),
-		}
-	);
-
-	// Ensure the broadcast future terminated properly.
+	// Ensure the broadcast future terminated instead of retrying a banned transaction.
 	let _ = get_next_event!(&mut exec_middleware.recv);
 	assert_eq!(0, exec_middleware.num_tasks());
 }

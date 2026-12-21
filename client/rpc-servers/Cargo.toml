@@ -86,7 +86,10 @@ version = "1.0.132"
 
 [dependencies.tokio]
 default-features = true
-features = ["parking_lot"]
+features = [
+	"parking_lot",
+	"sync",
+]
 version = "1.45.0"
 
 [dependencies.tower]

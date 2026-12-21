@@ -32,15 +32,21 @@ use jsonrpsee::{
 use parking_lot::RwLock;
 use rand::{distributions::Alphanumeric, Rng};
 use sc_client_api::BlockchainEvents;
+use sc_rpc_server::ConnectionClosed;
 use sc_transaction_pool_api::{
-	error::IntoPoolError, TransactionFor, TransactionPool, TransactionSource,
+	error::{Error as PoolError, IntoPoolError},
+	TransactionFor, TransactionPool, TransactionSource,
 };
 use sp_blockchain::HeaderBackend;
 use sp_core::Bytes;
 use sp_runtime::traits::Block as BlockT;
 use std::{collections::HashMap, sync::Arc};
+use tokio::sync::Semaphore;
 
 use super::error::ErrorBroadcast;
+
+/// Default global cap on active `transaction_v1_broadcast` operations across all connections.
+pub const DEFAULT_MAX_TOTAL_TRANSACTIONS: usize = 256;
 
 /// An API for transaction RPC calls.
 pub struct TransactionBroadcast<Pool: TransactionPool, Client> {
@@ -54,6 +60,8 @@ pub struct TransactionBroadcast<Pool: TransactionPool, Client> {
 	broadcast_ids: Arc<RwLock<HashMap<String, BroadcastState<Pool>>>>,
 	/// Keep track of how many concurrent operations are active for each connection.
 	rpc_connections: RpcConnections,
+	/// Global cap on concurrent broadcast operations across all connections.
+	global_slots: Arc<Semaphore>,
 }
 
 /// The state of a broadcast operation.
@@ -78,7 +86,16 @@ impl<Pool: TransactionPool, Client> TransactionBroadcast<Pool, Client> {
 			executor,
 			broadcast_ids: Default::default(),
 			rpc_connections: RpcConnections::new(max_transactions_per_connection),
+			global_slots: Arc::new(Semaphore::new(
+				DEFAULT_MAX_TOTAL_TRANSACTIONS.max(max_transactions_per_connection),
+			)),
 		}
+	}
+
+	/// Sets the global cap on active broadcast operations across all connections.
+	pub fn with_max_total_transactions(mut self, max_total_transactions: usize) -> Self {
+		self.global_slots = Arc::new(Semaphore::new(max_total_transactions));
+		self
 	}
 
 	/// Generate an unique operation ID for the `transaction_broadcast` RPC method.
@@ -127,12 +144,19 @@ where
 			.get::<ConnectionId>()
 			.copied()
 			.expect("ConnectionId is always set by jsonrpsee; qed");
+		let connection_closed = ext.get::<ConnectionClosed>().cloned();
+		if connection_closed.as_ref().is_some_and(ConnectionClosed::is_closed) {
+			return Ok(None);
+		}
 
 		// The unique ID of this operation.
 		let id = self.generate_unique_id();
 
-		// Ensure that the connection has not reached the maximum number of active operations.
+		// Ensure that neither the per-connection nor the global limit has been reached.
 		let Some(reserved_connection) = self.rpc_connections.reserve_space(conn_id) else {
+			return Ok(None)
+		};
+		let Ok(global_permit) = self.global_slots.clone().try_acquire_owned() else {
 			return Ok(None)
 		};
 		let Some(reserved_identifier) = reserved_connection.register(id.clone()) else {
@@ -170,7 +194,7 @@ where
 			}),
 		));
 
-		let broadcast_transaction_fut = async move {
+		let broadcast_loop = async move {
 			// Flag to determine if the we should broadcast the transaction again.
 			let mut is_done = false;
 
@@ -191,7 +215,9 @@ where
 					Err(e) => {
 						let Ok(pool_err) = e.into_pool_error() else { return };
 
-						if pool_err.is_retriable() {
+						if !matches!(pool_err, PoolError::TemporarilyBanned) &&
+							pool_err.is_retriable()
+						{
 							// Try to resubmit the transaction at a later block for
 							// recoverable errors.
 							continue
@@ -218,6 +244,18 @@ where
 			}
 		};
 
+		let broadcast_transaction_fut = async move {
+			if let Some(connection_closed) = connection_closed {
+				tokio::select! {
+					biased;
+					_ = connection_closed.closed() => {},
+					_ = broadcast_loop => {},
+				}
+			} else {
+				broadcast_loop.await;
+			}
+		};
+
 		// Convert the future into an abortable future, for easily terminating it from the
 		// `transaction_stop` method.
 		let (fut, handle) = futures::future::abortable(broadcast_transaction_fut);
@@ -228,8 +266,9 @@ where
 		// `Future<Output = Result<(), Aborted>>`.
 		let fut = fut.then(move |result| {
 			async move {
-				// Connection space is cleaned when this object is dropped.
+				// Connection and global slots are cleaned when these guards are dropped.
 				drop(reserved_identifier);
+				drop(global_permit);
 
 				// Remove the entry from the broadcast IDs map.
 				let Some(broadcast_state) = broadcast_ids.write().remove(&drop_id) else { return };
