@@ -751,7 +751,7 @@ async fn ws_rpc_and_unsubscribe_succeed_under_active_subscription_backpressure()
 						}
 					}
 				}
-				sub_stopped.notify_waiters();
+				sub_stopped.notify_one();
 			}
 		})
 		.unwrap();
@@ -840,7 +840,7 @@ async fn ws_unsubscribe_succeeds_while_all_in_flight_call_permits_are_occupied()
 			async move {
 				let sink = pending.accept().await.unwrap();
 				sink.closed().await;
-				sub_stopped.notify_waiters();
+				sub_stopped.notify_one();
 			}
 		})
 		.unwrap();
