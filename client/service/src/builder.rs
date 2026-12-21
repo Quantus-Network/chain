@@ -894,7 +894,6 @@ where
 		// Defaults to sensible limits for the `ChainHead`.
 		sc_rpc_spec_v2::chain_head::ChainHeadConfig::default(),
 	)
-	.with_unfinalized_init_window(sc_rpc_spec_v2::chain_head::DEFAULT_UNFINALIZED_INIT_WINDOW)
 	.into_rpc();
 
 	// Part of the RPC v2 spec.

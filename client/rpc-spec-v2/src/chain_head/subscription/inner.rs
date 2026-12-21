@@ -27,8 +27,7 @@ use std::{
 };
 
 use crate::chain_head::{
-	chain_head::MAX_PINNED_BLOCKS, subscription::SubscriptionManagementError, FollowEventReceiver,
-	FollowEventSender,
+	subscription::SubscriptionManagementError, FollowEventReceiver, FollowEventSender,
 };
 
 type NotifyOnDrop = tokio::sync::mpsc::Receiver<()>;
@@ -355,7 +354,7 @@ impl<Block: BlockT> SubscriptionState<Block> {
 	/// - true if the block can be unpinned.
 	/// - false if the subscription does not contain the block or it was unpinned.
 	fn unregister_block(&mut self, hash: Block::Hash) -> bool {
-		let unregistered = match self.blocks.entry(hash) {
+		match self.blocks.entry(hash) {
 			Entry::Occupied(mut occupied) => {
 				let block_state = occupied.get_mut();
 
@@ -374,13 +373,7 @@ impl<Block: BlockT> SubscriptionState<Block> {
 			},
 			// Block was not tracked.
 			Entry::Vacant(_) => false,
-		};
-
-		if unregistered && self.blocks.len() > MAX_PINNED_BLOCKS * 2 {
-			self.blocks.retain(|k, state| *k == hash || !state.state_machine.was_unpinned());
 		}
-
-		unregistered
 	}
 
 	/// A subscription contains a block when the block was
@@ -405,9 +398,7 @@ impl<Block: BlockT> SubscriptionState<Block> {
 	fn find_oldest_block_timestamp(&self) -> Instant {
 		let mut timestamp = Instant::now();
 		for (_, state) in self.blocks.iter() {
-			if !state.state_machine.was_unpinned() {
-				timestamp = std::cmp::min(timestamp, state.timestamp);
-			}
+			timestamp = std::cmp::min(timestamp, state.timestamp);
 		}
 		timestamp
 	}
@@ -1399,34 +1390,5 @@ mod tests {
 		drop(reserved_sub_first);
 		drop(reserved_sub_second);
 		assert_eq!(subs.read().subs.len(), 0);
-	}
-
-	#[test]
-	fn sub_state_unpinned_blocks_do_not_age_out_or_leak() {
-		let (response_sender, _response_receiver) = futures::channel::mpsc::channel(1);
-		let mut sub_state = SubscriptionState::<Block> {
-			with_runtime: false,
-			tx_stop: None,
-			response_sender,
-			blocks: Default::default(),
-			operations: Operations::new(MAX_OPERATIONS_PER_SUB),
-		};
-
-		let old_hash = H256::random();
-		assert!(sub_state.register_block(old_hash));
-		assert!(sub_state.unregister_block(old_hash));
-
-		std::thread::sleep(Duration::from_millis(5));
-		let before_fresh = Instant::now();
-		let fresh_hash = H256::random();
-		assert!(sub_state.register_block(fresh_hash));
-		assert!(sub_state.find_oldest_block_timestamp() >= before_fresh);
-
-		for _ in 0..(MAX_PINNED_BLOCKS * 2 + 10) {
-			let hash = H256::random();
-			assert!(sub_state.register_block(hash));
-			assert!(sub_state.unregister_block(hash));
-		}
-		assert!(sub_state.blocks.len() <= MAX_PINNED_BLOCKS * 2);
 	}
 }
