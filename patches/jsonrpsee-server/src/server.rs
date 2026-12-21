@@ -37,7 +37,11 @@ use crate::future::{session_close, ConnectionGuard, ServerHandle, SessionClose, 
 use crate::middleware::rpc::{RpcService, RpcServiceBuilder, RpcServiceCfg, RpcServiceT};
 use crate::transport::ws::BackgroundTaskParams;
 use crate::transport::{http, ws};
-use crate::utils::deserialize;
+use crate::utils::{
+	deserialize, DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS, DEFAULT_HTTP_WRITE_TIMEOUT,
+	DEFAULT_MAX_IN_FLIGHT_WS_CALLS_PER_CONN, HTTP_GRACEFUL_SHUTDOWN_TIMEOUT, TimeoutWriteIo,
+	UpgradeAwareHyperService,
+};
 use crate::{Extensions, HttpBody, HttpRequest, HttpResponse, LOG_TARGET};
 
 use futures_util::future::{self, Either, FutureExt};
@@ -195,6 +199,12 @@ pub struct ServerConfig {
 	pub(crate) enable_ws: bool,
 	/// Number of messages that server is allowed to `buffer` until backpressure kicks in.
 	pub(crate) message_buffer_capacity: u32,
+	/// Maximum concurrent in-flight WebSocket RPC calls per connection.
+	pub(crate) max_in_flight_ws_calls_per_connection: u32,
+	/// Maximum concurrent HTTP/2 streams per connection.
+	pub(crate) http2_max_concurrent_streams: u32,
+	/// Timeout for stalled HTTP response writes and request body reads.
+	pub(crate) http_write_timeout: Duration,
 	/// Ping settings.
 	pub(crate) ping_config: Option<PingConfig>,
 	/// ID provider.
@@ -221,6 +231,12 @@ pub struct ServerConfigBuilder {
 	enable_ws: bool,
 	/// Number of messages that server is allowed to `buffer` until backpressure kicks in.
 	message_buffer_capacity: u32,
+	/// Maximum concurrent in-flight WebSocket RPC calls per connection.
+	max_in_flight_ws_calls_per_connection: u32,
+	/// Maximum concurrent HTTP/2 streams per connection.
+	http2_max_concurrent_streams: u32,
+	/// Timeout for stalled HTTP response writes and request body reads.
+	http_write_timeout: Duration,
 	/// Ping settings.
 	ping_config: Option<PingConfig>,
 	/// ID provider.
@@ -347,6 +363,9 @@ impl Default for ServerConfig {
 			enable_http: true,
 			enable_ws: true,
 			message_buffer_capacity: 1024,
+			max_in_flight_ws_calls_per_connection: DEFAULT_MAX_IN_FLIGHT_WS_CALLS_PER_CONN,
+			http2_max_concurrent_streams: DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS,
+			http_write_timeout: DEFAULT_HTTP_WRITE_TIMEOUT,
 			ping_config: None,
 			id_provider: Arc::new(RandomIntegerIdProvider),
 			tcp_no_delay: true,
@@ -374,6 +393,9 @@ impl Default for ServerConfigBuilder {
 			enable_http: this.enable_http,
 			enable_ws: this.enable_ws,
 			message_buffer_capacity: this.message_buffer_capacity,
+			max_in_flight_ws_calls_per_connection: this.max_in_flight_ws_calls_per_connection,
+			http2_max_concurrent_streams: this.http2_max_concurrent_streams,
+			http_write_timeout: this.http_write_timeout,
 			ping_config: this.ping_config,
 			id_provider: this.id_provider,
 		}
@@ -433,6 +455,24 @@ impl ServerConfigBuilder {
 	/// See [`Builder::set_message_buffer_capacity`] for documentation.
 	pub fn set_message_buffer_capacity(mut self, c: u32) -> Self {
 		self.message_buffer_capacity = c;
+		self
+	}
+
+	/// See [`Builder::set_max_in_flight_ws_calls_per_connection`] for documentation.
+	pub fn set_max_in_flight_ws_calls_per_connection(mut self, max: u32) -> Self {
+		self.max_in_flight_ws_calls_per_connection = max.max(1);
+		self
+	}
+
+	/// See [`Builder::set_http2_max_concurrent_streams`] for documentation.
+	pub fn set_http2_max_concurrent_streams(mut self, max: u32) -> Self {
+		self.http2_max_concurrent_streams = max.max(1);
+		self
+	}
+
+	/// See [`Builder::set_http_write_timeout`] for documentation.
+	pub fn set_http_write_timeout(mut self, timeout: Duration) -> Self {
+		self.http_write_timeout = timeout;
 		self
 	}
 
@@ -775,6 +815,32 @@ impl<HttpMiddleware, RpcMiddleware> Builder<HttpMiddleware, RpcMiddleware> {
 		self
 	}
 
+	/// Set the maximum number of concurrent in-flight WebSocket RPC calls per connection.
+	///
+	/// Default: 4. Unsubscribe requests bypass this limit so clients can always cancel active
+	/// subscriptions.
+	pub fn set_max_in_flight_ws_calls_per_connection(mut self, max: u32) -> Self {
+		self.server_cfg.max_in_flight_ws_calls_per_connection = max.max(1);
+		self
+	}
+
+	/// Set the maximum number of concurrent HTTP/2 streams per connection
+	/// (`SETTINGS_MAX_CONCURRENT_STREAMS`).
+	///
+	/// Default: 100.
+	pub fn set_http2_max_concurrent_streams(mut self, max: u32) -> Self {
+		self.server_cfg.http2_max_concurrent_streams = max.max(1);
+		self
+	}
+
+	/// Set the timeout for stalled HTTP response writes and request body reads.
+	///
+	/// Default: 30 seconds.
+	pub fn set_http_write_timeout(mut self, timeout: Duration) -> Self {
+		self.server_cfg.http_write_timeout = timeout;
+		self
+	}
+
 	/// Convert the server builder to a [`TowerServiceBuilder`].
 	///
 	/// This can be used to utilize the [`TowerService`] from jsonrpsee.
@@ -1050,7 +1116,8 @@ where
 
 			let response = match server.receive_request(&request) {
 				Ok(response) => {
-					let (tx, rx) = mpsc::channel::<String>(1);
+					let sink_capacity = ws::subscription_sink_capacity(this.server_cfg.message_buffer_capacity);
+					let (tx, rx) = mpsc::channel::<String>(sink_capacity);
 					let sink = MethodSink::new(tx);
 
 					// On each method call the `pending_calls` is cloned
@@ -1101,6 +1168,7 @@ where
 								ws_sender: sender,
 								ws_receiver: receiver,
 								rpc_service,
+								methods: this.methods,
 								sink,
 								rx,
 								pending_calls_completed,
@@ -1126,6 +1194,7 @@ where
 			let this = &self.inner;
 			let max_response_size = this.server_cfg.max_response_body_size;
 			let max_request_size = this.server_cfg.max_request_body_size;
+			let http_write_timeout = this.server_cfg.http_write_timeout;
 			let methods = this.methods.clone();
 			let batch_config = this.server_cfg.batch_requests_config;
 
@@ -1137,9 +1206,15 @@ where
 			));
 
 			Box::pin(async move {
-				let rp =
-					http::call_with_service(request, batch_config, max_request_size, rpc_service, max_response_size)
-						.await;
+				let rp = http::call_with_service_with_timeout(
+					request,
+					batch_config,
+					max_request_size,
+					rpc_service,
+					max_response_size,
+					http_write_timeout,
+				)
+				.await;
 				// Hold `conn` inside the response body until Hyper finishes draining it
 				// so unread HTTP responses continue to count against `max_connections`.
 				Ok(http::attach_connection_guard(rp, conn))
@@ -1196,6 +1271,9 @@ where
 		return;
 	}
 
+	let http2_max_concurrent_streams = server_cfg.http2_max_concurrent_streams;
+	let http_write_timeout = server_cfg.http_write_timeout;
+
 	let tower_service = TowerServiceNoHttp {
 		inner: ServiceData {
 			server_cfg,
@@ -1210,11 +1288,15 @@ where
 
 	let service = http_middleware.service(tower_service);
 
-	tokio::spawn(async {
+	tokio::spawn(async move {
+		let (io, write_timeout_enabled) = TimeoutWriteIo::new(socket, http_write_timeout);
 		// this requires Clone.
-		let service = crate::utils::TowerToHyperService::new(service);
-		let io = TokioIo::new(socket);
-		let builder = crate::utils::http_connection_builder();
+		let service = UpgradeAwareHyperService::new(
+			crate::utils::TowerToHyperService::new(service),
+			write_timeout_enabled,
+		);
+		let io = TokioIo::new(io);
+		let builder = crate::utils::http_connection_builder(http2_max_concurrent_streams);
 
 		let conn = builder.serve_connection_with_upgrades(io, service);
 		let stopped = stop_handle.shutdown();
@@ -1227,7 +1309,17 @@ where
 				// NOTE: the connection should continue to be polled until shutdown can finish.
 				// Thus, both lines below are needed and not a nit.
 				conn.as_mut().graceful_shutdown();
-				conn.await
+				match tokio::time::timeout(HTTP_GRACEFUL_SHUTDOWN_TIMEOUT, conn).await {
+					Ok(res) => res,
+					Err(_) => {
+						tracing::debug!(
+							target: LOG_TARGET,
+							"HTTP graceful shutdown drain timed out after {:?}",
+							HTTP_GRACEFUL_SHUTDOWN_TIMEOUT,
+						);
+						Ok(())
+					}
+				}
 			}
 		};
 

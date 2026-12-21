@@ -7,14 +7,16 @@
 #
 # Local changes on top of upstream:
 # - src/transport/ws.rs, src/server.rs: cap per-connection in-flight WebSocket
-#   calls, bound buffered outbound WebSocket responses by both message count and
-#   `max_response_body_size` bytes (applying backpressure to the read loop before
-#   further frames are read), and enforce `PingConfig` write-stall timeouts and
-#   shutdown cancellation in `send_task`.
+#   calls (configurable, bypassing limits for unsubscribe requests), isolate
+#   outbound unsubscribe, RPC, and subscription queues bounded by message count
+#   and `max_response_body_size` bytes so subscription backpressure cannot starve
+#   RPC calls or unsubscribes, preserve multi-slot `MethodSink` capacity, and
+#   enforce `PingConfig` write-stall and drain deadlines in `send_task`.
 # - src/transport/http.rs, src/server.rs, src/utils.rs: keep the HTTP
-#   `ConnectionState` permit alive across chunked response streaming until the
-#   socket accepts the body, and cap HTTP/2 `max_concurrent_streams` and
-#   keep-alive timeouts on `hyper_util::server::conn::auto::Builder`.
+#   `ConnectionState` permit alive across chunked response streaming, enforce
+#   HTTP/1.1 header/body/write-stall timeouts and bounded graceful shutdown
+#   drains, and configure HTTP/2 `max_concurrent_streams` (default 100,
+#   configurable) and keep-alive timeouts on `hyper_util::server::conn::auto::Builder`.
 [package]
 authors = [
 	"Parity Technologies <admin@parity.io>",

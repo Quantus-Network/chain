@@ -26,34 +26,198 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use crate::{HttpBody, HttpRequest};
+use crate::{HttpBody, HttpRequest, LOG_TARGET};
 
 use futures_util::future::{self, Either};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use jsonrpsee_core::BoxError;
 use pin_project::pin_project;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tower::util::Oneshot;
 use tower::ServiceExt;
 
-/// Maximum number of concurrent in-flight requests allowed on a single connection
-/// (used for both WebSocket calls and HTTP/2 concurrent streams).
-pub(crate) const MAX_IN_FLIGHT_CALLS_PER_CONN: usize = 4;
+/// Default maximum number of concurrent in-flight WebSocket RPC calls per connection.
+pub(crate) const DEFAULT_MAX_IN_FLIGHT_WS_CALLS_PER_CONN: u32 = 4;
 
+/// Default maximum number of concurrent HTTP/2 streams per connection (RFC 7540 recommends >= 100).
+pub(crate) const DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS: u32 = 100;
+
+/// Default timeout for stalled HTTP writes and request body reads.
+pub(crate) const DEFAULT_HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const HTTP_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) fn http_connection_builder() -> hyper_util::server::conn::auto::Builder<TokioExecutor> {
+pub(crate) fn http_connection_builder(
+	http2_max_concurrent_streams: u32,
+) -> hyper_util::server::conn::auto::Builder<TokioExecutor> {
 	let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+	builder.http1().timer(TokioTimer::new()).header_read_timeout(HTTP1_HEADER_READ_TIMEOUT);
 	builder
 		.http2()
 		.timer(TokioTimer::new())
-		.max_concurrent_streams(MAX_IN_FLIGHT_CALLS_PER_CONN as u32)
+		.max_concurrent_streams(http2_max_concurrent_streams.max(1))
 		.keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
 		.keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT);
 	builder
+}
+
+/// IO wrapper that enforces a write-stall timeout while `enabled` is true.
+///
+/// Disabled automatically upon HTTP 101 WebSocket upgrade so WebSocket write timeouts remain
+/// governed solely by `PingConfig`.
+pub(crate) struct TimeoutWriteIo<I> {
+	inner: I,
+	write_timeout: Duration,
+	enabled: Arc<AtomicBool>,
+	write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<I> TimeoutWriteIo<I> {
+	pub(crate) fn new(inner: I, write_timeout: Duration) -> (Self, Arc<AtomicBool>) {
+		let enabled = Arc::new(AtomicBool::new(true));
+		(Self { inner, write_timeout, enabled: enabled.clone(), write_deadline: None }, enabled)
+	}
+
+	fn poll_stall_timeout(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+		if !self.enabled.load(Ordering::Relaxed) {
+			self.write_deadline = None;
+			return Poll::Pending;
+		}
+		let sleep = self.write_deadline.get_or_insert_with(|| Box::pin(tokio::time::sleep(self.write_timeout)));
+		if sleep.as_mut().poll(cx).is_ready() {
+			self.write_deadline = None;
+			return Poll::Ready(Err(std::io::Error::new(
+				std::io::ErrorKind::TimedOut,
+				"HTTP response write stalled past timeout",
+			)));
+		}
+		Poll::Pending
+	}
+}
+
+impl<I: AsyncRead + Unpin> AsyncRead for TimeoutWriteIo<I> {
+	fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+		Pin::new(&mut self.inner).poll_read(cx, buf)
+	}
+}
+
+impl<I: AsyncWrite + Unpin> AsyncWrite for TimeoutWriteIo<I> {
+	fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+		match Pin::new(&mut self.inner).poll_write(cx, buf) {
+			Poll::Ready(res) => {
+				self.write_deadline = None;
+				Poll::Ready(res)
+			}
+			Poll::Pending => match self.poll_stall_timeout(cx) {
+				Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+				_ => Poll::Pending,
+			},
+		}
+	}
+
+	fn poll_write_vectored(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		bufs: &[std::io::IoSlice<'_>],
+	) -> Poll<std::io::Result<usize>> {
+		match Pin::new(&mut self.inner).poll_write_vectored(cx, bufs) {
+			Poll::Ready(res) => {
+				self.write_deadline = None;
+				Poll::Ready(res)
+			}
+			Poll::Pending => match self.poll_stall_timeout(cx) {
+				Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+				_ => Poll::Pending,
+			},
+		}
+	}
+
+	fn is_write_vectored(&self) -> bool {
+		self.inner.is_write_vectored()
+	}
+
+	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+		match Pin::new(&mut self.inner).poll_flush(cx) {
+			Poll::Ready(res) => {
+				self.write_deadline = None;
+				Poll::Ready(res)
+			}
+			Poll::Pending => self.poll_stall_timeout(cx),
+		}
+	}
+
+	fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+		match Pin::new(&mut self.inner).poll_shutdown(cx) {
+			Poll::Ready(res) => {
+				self.write_deadline = None;
+				Poll::Ready(res)
+			}
+			Poll::Pending => self.poll_stall_timeout(cx),
+		}
+	}
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UpgradeAwareHyperService<S> {
+	service: S,
+	write_timeout_enabled: Arc<AtomicBool>,
+}
+
+impl<S> UpgradeAwareHyperService<S> {
+	pub(crate) fn new(service: S, write_timeout_enabled: Arc<AtomicBool>) -> Self {
+		Self { service, write_timeout_enabled }
+	}
+}
+
+#[pin_project]
+pub(crate) struct UpgradeAwareHyperServiceFuture<F> {
+	#[pin]
+	future: F,
+	write_timeout_enabled: Arc<AtomicBool>,
+}
+
+impl<F, B, E> Future for UpgradeAwareHyperServiceFuture<F>
+where
+	F: Future<Output = Result<http::Response<B>, E>>,
+{
+	type Output = Result<http::Response<B>, E>;
+
+	fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+		let this = self.project();
+		match this.future.poll(cx) {
+			Poll::Ready(Ok(resp)) => {
+				if resp.status() == http::StatusCode::SWITCHING_PROTOCOLS {
+					this.write_timeout_enabled.store(false, Ordering::Relaxed);
+				}
+				Poll::Ready(Ok(resp))
+			}
+			other => other,
+		}
+	}
+}
+
+impl<S, Req, B> hyper::service::Service<Req> for UpgradeAwareHyperService<S>
+where
+	S: hyper::service::Service<Req, Response = http::Response<B>>,
+{
+	type Response = http::Response<B>;
+	type Error = S::Error;
+	type Future = UpgradeAwareHyperServiceFuture<S::Future>;
+
+	fn call(&self, req: Req) -> Self::Future {
+		UpgradeAwareHyperServiceFuture {
+			future: self.service.call(req),
+			write_timeout_enabled: self.write_timeout_enabled.clone(),
+		}
+	}
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -116,10 +280,14 @@ where
 	B::Error: Into<BoxError>,
 	I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-	let service = hyper_util::service::TowerToHyperService::new(service);
+	let (io, write_timeout_enabled) = TimeoutWriteIo::new(io, DEFAULT_HTTP_WRITE_TIMEOUT);
+	let service = UpgradeAwareHyperService::new(
+		hyper_util::service::TowerToHyperService::new(service),
+		write_timeout_enabled,
+	);
 	let io = TokioIo::new(io);
 
-	let builder = http_connection_builder();
+	let builder = http_connection_builder(DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS);
 	let conn = builder.serve_connection_with_upgrades(io, service);
 	conn.await
 }
@@ -140,10 +308,14 @@ where
 	B::Error: Into<BoxError>,
 	I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-	let service = hyper_util::service::TowerToHyperService::new(service);
+	let (io, write_timeout_enabled) = TimeoutWriteIo::new(io, DEFAULT_HTTP_WRITE_TIMEOUT);
+	let service = UpgradeAwareHyperService::new(
+		hyper_util::service::TowerToHyperService::new(service),
+		write_timeout_enabled,
+	);
 	let io = TokioIo::new(io);
 
-	let builder = http_connection_builder();
+	let builder = http_connection_builder(DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS);
 	let conn = builder.serve_connection_with_upgrades(io, service);
 
 	tokio::pin!(stopped, conn);
@@ -152,10 +324,20 @@ where
 		// Return if the connection was completed.
 		Either::Left((conn, _)) => conn,
 		// If the server is stopped, we should gracefully shutdown
-		// the connection and poll it until it finishes.
+		// the connection and poll it until it finishes (bounded by a drain timeout).
 		Either::Right((_, mut conn)) => {
 			conn.as_mut().graceful_shutdown();
-			conn.await
+			match tokio::time::timeout(HTTP_GRACEFUL_SHUTDOWN_TIMEOUT, conn).await {
+				Ok(res) => res,
+				Err(_) => {
+					tracing::debug!(
+						target: LOG_TARGET,
+						"HTTP graceful shutdown drain timed out after {:?}",
+						HTTP_GRACEFUL_SHUTDOWN_TIMEOUT,
+					);
+					Ok(())
+				}
+			}
 		}
 	}
 }

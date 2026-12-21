@@ -3,15 +3,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::transport::http::attach_connection_guard;
-use crate::utils::MAX_IN_FLIGHT_CALLS_PER_CONN;
+use crate::utils::{DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS, DEFAULT_MAX_IN_FLIGHT_WS_CALLS_PER_CONN};
 use crate::{ConnectionGuard, ConnectionState, HttpBody, HttpResponse, PingConfig, RpcModule, ServerBuilder};
 use futures_util::io::{BufReader, BufWriter};
 use http_body::Body as _;
 use http_body_util::BodyExt as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::Notify;
 use tokio_util::compat::TokioAsyncReadCompatExt;
+
+const DEFAULT_WS_IN_FLIGHT: usize = DEFAULT_MAX_IN_FLIGHT_WS_CALLS_PER_CONN as usize;
 
 async fn try_connect_ws(
 	addr: std::net::SocketAddr,
@@ -80,8 +82,8 @@ async fn ws_in_flight_calls_are_capped_per_connection() {
 	}
 
 	assert!(
-		peak_active.load(Ordering::SeqCst) <= MAX_IN_FLIGHT_CALLS_PER_CONN,
-		"expected peak in-flight calls <= {MAX_IN_FLIGHT_CALLS_PER_CONN}, got {}",
+		peak_active.load(Ordering::SeqCst) <= DEFAULT_WS_IN_FLIGHT,
+		"expected peak in-flight calls <= {DEFAULT_WS_IN_FLIGHT}, got {}",
 		peak_active.load(Ordering::SeqCst),
 	);
 
@@ -261,14 +263,14 @@ async fn ws_inactivity_timeout_fires_while_all_call_permits_are_occupied() {
 	let handle = server.start(module);
 
 	let (mut tx1, rx1) = connect_ws(addr).await;
-	for id in 0..MAX_IN_FLIGHT_CALLS_PER_CONN {
+	for id in 0..DEFAULT_WS_IN_FLIGHT {
 		let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"hold"}}"#);
 		tx1.send_text(req).await.unwrap();
 	}
 	tx1.flush().await.unwrap();
 
 	tokio::time::timeout(Duration::from_secs(2), async {
-		while entered.load(Ordering::SeqCst) < MAX_IN_FLIGHT_CALLS_PER_CONN {
+		while entered.load(Ordering::SeqCst) < DEFAULT_WS_IN_FLIGHT {
 			tokio::time::sleep(Duration::from_millis(10)).await;
 		}
 	})
@@ -332,14 +334,14 @@ async fn ws_inactivity_timeout_fires_with_full_ingress_queue() {
 
 	let (mut tx1, rx1) = connect_ws(addr).await;
 	// Occupy all in-flight permits, fill the bounded ingress queue, and leave extra requests behind it.
-	for id in 0..(MAX_IN_FLIGHT_CALLS_PER_CONN + INGRESS_CAP + 2) {
+	for id in 0..(DEFAULT_WS_IN_FLIGHT + INGRESS_CAP + 2) {
 		let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"hold"}}"#);
 		tx1.send_text(req).await.unwrap();
 	}
 	tx1.flush().await.unwrap();
 
 	tokio::time::timeout(Duration::from_secs(2), async {
-		while entered.load(Ordering::SeqCst) < MAX_IN_FLIGHT_CALLS_PER_CONN {
+		while entered.load(Ordering::SeqCst) < DEFAULT_WS_IN_FLIGHT {
 			tokio::time::sleep(Duration::from_millis(10)).await;
 		}
 	})
@@ -391,14 +393,14 @@ async fn ws_disconnect_releases_slot_while_all_call_permits_are_occupied() {
 	let handle = server.start(module);
 
 	let (mut tx1, rx1) = connect_ws(addr).await;
-	for id in 0..MAX_IN_FLIGHT_CALLS_PER_CONN {
+	for id in 0..DEFAULT_WS_IN_FLIGHT {
 		let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"hold"}}"#);
 		tx1.send_text(req).await.unwrap();
 	}
 	tx1.flush().await.unwrap();
 
 	tokio::time::timeout(Duration::from_secs(2), async {
-		while entered.load(Ordering::SeqCst) < MAX_IN_FLIGHT_CALLS_PER_CONN {
+		while entered.load(Ordering::SeqCst) < DEFAULT_WS_IN_FLIGHT {
 			tokio::time::sleep(Duration::from_millis(10)).await;
 		}
 	})
@@ -503,7 +505,7 @@ async fn ws_responsive_client_with_queued_requests_survives_pings_past_inactivit
 
 	let (mut tx, mut rx) = connect_ws(addr).await;
 
-	const TOTAL_CALLS: usize = MAX_IN_FLIGHT_CALLS_PER_CONN + 2;
+	const TOTAL_CALLS: usize = DEFAULT_WS_IN_FLIGHT + 2;
 	for id in 0..TOTAL_CALLS {
 		let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"slow_echo"}}"#);
 		tx.send_text(req).await.unwrap();
@@ -686,9 +688,369 @@ async fn http2_advertises_bounded_max_concurrent_streams() {
 		let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
 		(id == 0x0003).then_some(val)
 	});
-	assert_eq!(max_concurrent_streams, Some(MAX_IN_FLIGHT_CALLS_PER_CONN as u32));
+	assert_eq!(max_concurrent_streams, Some(DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS));
 
 	drop(stream);
 	handle.stop().unwrap();
 	handle.stopped().await;
+}
+
+#[tokio::test]
+async fn http2_max_concurrent_streams_is_configurable() {
+	let module = RpcModule::new(());
+	let server = ServerBuilder::default().set_http2_max_concurrent_streams(32).build("127.0.0.1:0").await.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let mut stream = TcpStream::connect(addr).await.unwrap();
+	stream.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+	stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+
+	let mut header = [0u8; 9];
+	stream.read_exact(&mut header).await.unwrap();
+	let payload_len = ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | (header[2] as usize);
+	assert_eq!(header[3], 0x04, "expected HTTP/2 SETTINGS frame");
+
+	let mut payload = vec![0u8; payload_len];
+	stream.read_exact(&mut payload).await.unwrap();
+
+	let max_concurrent_streams = payload.chunks_exact(6).find_map(|chunk| {
+		let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+		let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+		(id == 0x0003).then_some(val)
+	});
+	assert_eq!(max_concurrent_streams, Some(32));
+
+	drop(stream);
+	handle.stop().unwrap();
+	handle.stopped().await;
+}
+
+#[tokio::test]
+async fn ws_rpc_and_unsubscribe_succeed_under_active_subscription_backpressure() {
+	let sub_stopped = Arc::new(Notify::new());
+	let sub_stopped_clone = sub_stopped.clone();
+	let notif_payload = Arc::new("s".repeat(8 * 1024));
+
+	let mut module = RpcModule::new(());
+	module.register_method("ping_rpc", |_, _, _| "pong").unwrap();
+	module
+		.register_subscription("sub_flood", "sub_flood_notif", "unsub_flood", move |_, pending, _, _| {
+			let sub_stopped = sub_stopped_clone.clone();
+			let payload = notif_payload.clone();
+			async move {
+				let sink = pending.accept().await.unwrap();
+				while !sink.is_closed() {
+					let msg = crate::SubscriptionMessage::from_json(&*payload).unwrap();
+					tokio::select! {
+						_ = sink.closed() => break,
+						res = sink.send(msg) => {
+							if res.is_err() {
+								break;
+							}
+						}
+					}
+				}
+				sub_stopped.notify_waiters();
+			}
+		})
+		.unwrap();
+
+	let server = ServerBuilder::default()
+		.set_message_buffer_capacity(8)
+		.max_response_body_size(128 * 1024)
+		.build("127.0.0.1:0")
+		.await
+		.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let (mut tx, mut rx) = connect_ws(addr).await;
+
+	tx.send_text(r#"{"jsonrpc":"2.0","id":1,"method":"sub_flood"}"#).await.unwrap();
+	tx.flush().await.unwrap();
+
+	let mut buf = Vec::new();
+	rx.receive_data(&mut buf).await.unwrap();
+	let accept: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+	let sub_id = accept["result"].clone();
+	assert!(!sub_id.is_null(), "expected subscription id, got {accept}");
+
+	// Let the flooding subscription saturate send_task's outbound subscription buffer and MethodSink.
+	tokio::time::sleep(Duration::from_millis(80)).await;
+
+	// Send both a regular RPC call and an unsubscribe while subscription backpressure is saturated.
+	tx.send_text(r#"{"jsonrpc":"2.0","id":100,"method":"ping_rpc"}"#).await.unwrap();
+	let unsub_req = format!(r#"{{"jsonrpc":"2.0","id":101,"method":"unsub_flood","params":[{sub_id}]}}"#);
+	tx.send_text(unsub_req).await.unwrap();
+	tx.flush().await.unwrap();
+
+	let (mut saw_rpc, mut saw_unsub) = (false, false);
+	tokio::time::timeout(Duration::from_secs(3), async {
+		while !(saw_rpc && saw_unsub) {
+			buf.clear();
+			rx.receive_data(&mut buf).await.unwrap();
+			let val: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+			if val.get("id") == Some(&serde_json::json!(100)) {
+				assert_eq!(val["result"], serde_json::json!("pong"));
+				saw_rpc = true;
+			} else if val.get("id") == Some(&serde_json::json!(101)) {
+				assert_eq!(val["result"], serde_json::json!(true));
+				saw_unsub = true;
+			}
+		}
+	})
+	.await
+	.expect("RPC call and unsubscribe must not starve under active subscription backpressure");
+
+	tokio::time::timeout(Duration::from_secs(2), sub_stopped.notified())
+		.await
+		.expect("flooding subscription task should terminate after unsubscribe");
+
+	drop((tx, rx));
+	handle.stop().unwrap();
+	handle.stopped().await;
+}
+
+#[tokio::test]
+async fn ws_unsubscribe_succeeds_while_all_in_flight_call_permits_are_occupied() {
+	let entered = Arc::new(AtomicUsize::new(0));
+	let release = Arc::new(Notify::new());
+	let sub_stopped = Arc::new(Notify::new());
+
+	let mut module = RpcModule::new(());
+	let entered_clone = entered.clone();
+	let release_clone = release.clone();
+	module
+		.register_async_method("hold", move |_, _, _| {
+			let entered = entered_clone.clone();
+			let release = release_clone.clone();
+			async move {
+				entered.fetch_add(1, Ordering::SeqCst);
+				release.notified().await;
+				"held"
+			}
+		})
+		.unwrap();
+
+	let sub_stopped_clone = sub_stopped.clone();
+	module
+		.register_subscription("sub_hold", "sub_hold_notif", "unsub_hold", move |_, pending, _, _| {
+			let sub_stopped = sub_stopped_clone.clone();
+			async move {
+				let sink = pending.accept().await.unwrap();
+				sink.closed().await;
+				sub_stopped.notify_waiters();
+			}
+		})
+		.unwrap();
+
+	const IN_FLIGHT_CAP: u32 = 2;
+	let server = ServerBuilder::default()
+		.set_max_in_flight_ws_calls_per_connection(IN_FLIGHT_CAP)
+		.build("127.0.0.1:0")
+		.await
+		.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let (mut tx, mut rx) = connect_ws(addr).await;
+
+	tx.send_text(r#"{"jsonrpc":"2.0","id":1,"method":"sub_hold"}"#).await.unwrap();
+	tx.flush().await.unwrap();
+
+	let mut buf = Vec::new();
+	rx.receive_data(&mut buf).await.unwrap();
+	let accept: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+	let sub_id = accept["result"].clone();
+
+	// Occupy all in-flight call permits with blocked RPC calls.
+	for id in 10..(10 + IN_FLIGHT_CAP) {
+		let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"hold"}}"#);
+		tx.send_text(req).await.unwrap();
+	}
+	tx.flush().await.unwrap();
+
+	tokio::time::timeout(Duration::from_secs(2), async {
+		while entered.load(Ordering::SeqCst) < IN_FLIGHT_CAP as usize {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("all WS call permits should be occupied");
+
+	// Unsubscribe must still execute and respond immediately while all call permits are held.
+	let unsub_req = format!(r#"{{"jsonrpc":"2.0","id":99,"method":"unsub_hold","params":[{sub_id}]}}"#);
+	tx.send_text(unsub_req).await.unwrap();
+	tx.flush().await.unwrap();
+
+	buf.clear();
+	tokio::time::timeout(Duration::from_secs(2), rx.receive_data(&mut buf))
+		.await
+		.expect("unsubscribe response should not be blocked by occupied call permits")
+		.unwrap();
+	let unsub_rp: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+	assert_eq!(unsub_rp["id"], serde_json::json!(99));
+	assert_eq!(unsub_rp["result"], serde_json::json!(true));
+
+	tokio::time::timeout(Duration::from_secs(2), sub_stopped.notified())
+		.await
+		.expect("subscription should close on unsubscribe");
+
+	release.notify_waiters();
+	for _ in 0..IN_FLIGHT_CAP {
+		buf.clear();
+		rx.receive_data(&mut buf).await.unwrap();
+	}
+
+	drop((tx, rx));
+	handle.stop().unwrap();
+	handle.stopped().await;
+}
+
+#[tokio::test]
+async fn ws_subscription_sink_reports_multi_slot_capacity_and_try_send_burst() {
+	let mut module = RpcModule::new(());
+	module
+		.register_subscription("sub_burst", "sub_burst_notif", "unsub_burst", |_, pending, _, _| async move {
+			let mut sink = pending.accept().await.unwrap();
+			assert!(sink.max_capacity() > 1, "expected multi-slot MethodSink capacity, got {}", sink.max_capacity());
+			for i in 0..4u32 {
+				let msg = crate::SubscriptionMessage::from_json(&i).unwrap();
+				sink.try_send(msg).expect("try_send burst should not spuriously fail when outbound queue is empty");
+			}
+		})
+		.unwrap();
+
+	let server = ServerBuilder::default().set_message_buffer_capacity(64).build("127.0.0.1:0").await.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let (mut tx, mut rx) = connect_ws(addr).await;
+	tx.send_text(r#"{"jsonrpc":"2.0","id":1,"method":"sub_burst"}"#).await.unwrap();
+	tx.flush().await.unwrap();
+
+	let mut buf = Vec::new();
+	// 1 accept + 4 burst notifications
+	for _ in 0..5 {
+		buf.clear();
+		rx.receive_data(&mut buf).await.unwrap();
+	}
+
+	drop((tx, rx));
+	handle.stop().unwrap();
+	handle.stopped().await;
+}
+
+#[tokio::test]
+async fn ws_graceful_shutdown_drain_delivers_queued_responses_with_pings_enabled() {
+	let mut module = RpcModule::new(());
+	module
+		.register_async_method("delayed_reply", |_, _, _| async move {
+			tokio::time::sleep(Duration::from_millis(60)).await;
+			"final-answer"
+		})
+		.unwrap();
+
+	let server = ServerBuilder::default()
+		.enable_ws_ping(
+			PingConfig::new()
+				.ping_interval(Duration::from_millis(10))
+				.inactive_limit(Duration::from_millis(500))
+				.max_failures(2),
+		)
+		.build("127.0.0.1:0")
+		.await
+		.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let (mut tx, mut rx) = connect_ws(addr).await;
+	tx.send_text(r#"{"jsonrpc":"2.0","id":42,"method":"delayed_reply"}"#).await.unwrap();
+	tx.flush().await.unwrap();
+
+	// Stop the server while the call is in-flight and rapid pings are firing.
+	tokio::time::sleep(Duration::from_millis(15)).await;
+	handle.stop().unwrap();
+
+	let mut buf = Vec::new();
+	tokio::time::timeout(Duration::from_secs(2), rx.receive_data(&mut buf))
+		.await
+		.expect("graceful shutdown drain should deliver the in-flight response")
+		.unwrap();
+	let rp: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+	assert_eq!(rp["id"], serde_json::json!(42));
+	assert_eq!(rp["result"], serde_json::json!("final-answer"));
+
+	handle.stopped().await;
+	drop((tx, rx));
+}
+
+#[tokio::test]
+async fn http1_stalled_reader_releases_connection_permit_and_does_not_hang_shutdown() {
+	let payload = Arc::new("h".repeat(6 * 1024 * 1024));
+	let mut module = RpcModule::new(());
+	module.register_method("huge_http", move |_, _, _| (*payload).clone()).unwrap();
+	module.register_method("small_http", |_, _, _| "ok").unwrap();
+
+	let server = ServerBuilder::default()
+		.max_connections(1)
+		.max_response_body_size(8 * 1024 * 1024)
+		.set_http_write_timeout(Duration::from_millis(200))
+		.build("127.0.0.1:0")
+		.await
+		.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	// Connect with a small TCP receive window and never read the 6 MiB response.
+	let stalled_socket = TcpSocket::new_v4().unwrap();
+	let _ = stalled_socket.set_recv_buffer_size(32 * 1024);
+	let mut stalled_stream = stalled_socket.connect(addr).await.unwrap();
+	let huge_body = r#"{"jsonrpc":"2.0","id":1,"method":"huge_http"}"#;
+	let huge_req = format!(
+		"POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{huge_body}",
+		huge_body.len()
+	);
+	stalled_stream.write_all(huge_req.as_bytes()).await.unwrap();
+	stalled_stream.flush().await.unwrap();
+
+	// Once the HTTP/1.1 write-stall timeout fires, the single connection slot must become available again.
+	let small_body = r#"{"jsonrpc":"2.0","id":2,"method":"small_http"}"#;
+	let small_req = format!(
+		"POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{small_body}",
+		small_body.len()
+	);
+	let ok_response = tokio::time::timeout(Duration::from_secs(3), async {
+		loop {
+			let mut stream = TcpStream::connect(addr).await.unwrap();
+			stream.write_all(small_req.as_bytes()).await.unwrap();
+			let mut resp = Vec::new();
+			if stream.read_to_end(&mut resp).await.is_ok() {
+				let text = String::from_utf8_lossy(&resp);
+				if text.starts_with("HTTP/1.1 200") && text.contains(r#""result":"ok""#) {
+					break text.into_owned();
+				}
+			}
+			tokio::time::sleep(Duration::from_millis(30)).await;
+		}
+	})
+	.await
+	.expect("stalled HTTP/1.1 reader should release its connection permit after write timeout");
+	assert!(ok_response.contains(r#""result":"ok""#));
+
+	// Start a second stalled reader and stop the server immediately; graceful shutdown must not hang.
+	let stalled_socket2 = TcpSocket::new_v4().unwrap();
+	let _ = stalled_socket2.set_recv_buffer_size(32 * 1024);
+	let mut stalled_stream2 = stalled_socket2.connect(addr).await.unwrap();
+	stalled_stream2.write_all(huge_req.as_bytes()).await.unwrap();
+	stalled_stream2.flush().await.unwrap();
+	tokio::time::sleep(Duration::from_millis(30)).await;
+
+	handle.stop().unwrap();
+	tokio::time::timeout(Duration::from_secs(3), handle.stopped())
+		.await
+		.expect("graceful shutdown must not hang on a stalled HTTP/1.1 reader");
+
+	drop((stalled_stream, stalled_stream2));
 }

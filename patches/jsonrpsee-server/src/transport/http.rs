@@ -4,6 +4,7 @@ use std::task::{Context, Poll};
 use crate::{
 	middleware::rpc::{RpcService, RpcServiceBuilder, RpcServiceCfg, RpcServiceT},
 	server::{handle_rpc_call, ServerConfig},
+	utils::DEFAULT_HTTP_WRITE_TIMEOUT,
 	BatchRequestConfig, ConnectionState, HttpBody, HttpRequest, HttpResponse, LOG_TARGET,
 };
 use http::Method;
@@ -111,7 +112,13 @@ where
 	<L as tower::Layer<RpcService>>::Service: Send + Sync + 'static,
 	for<'a> <L as tower::Layer<RpcService>>::Service: RpcServiceT<'a>,
 {
-	let ServerConfig { max_response_body_size, batch_requests_config, max_request_body_size, .. } = server_cfg;
+	let ServerConfig {
+		max_response_body_size,
+		batch_requests_config,
+		max_request_body_size,
+		http_write_timeout,
+		..
+	} = server_cfg;
 
 	let rpc_service = rpc_service.service(RpcService::new(
 		methods.into(),
@@ -120,9 +127,15 @@ where
 		RpcServiceCfg::OnlyCalls,
 	));
 
-	let rp =
-		call_with_service(request, batch_requests_config, max_request_body_size, rpc_service, max_response_body_size)
-			.await;
+	let rp = call_with_service_with_timeout(
+		request,
+		batch_requests_config,
+		max_request_body_size,
+		rpc_service,
+		max_response_body_size,
+		http_write_timeout,
+	)
+	.await;
 
 	attach_connection_guard(rp, conn)
 }
@@ -143,20 +156,50 @@ where
 	B::Error: Into<BoxError>,
 	for<'a> S: RpcServiceT<'a> + Send,
 {
+	call_with_service_with_timeout(
+		request,
+		batch_config,
+		max_request_size,
+		rpc_service,
+		max_response_size,
+		DEFAULT_HTTP_WRITE_TIMEOUT,
+	)
+	.await
+}
+
+pub(crate) async fn call_with_service_with_timeout<S, B>(
+	request: HttpRequest<B>,
+	batch_config: BatchRequestConfig,
+	max_request_size: u32,
+	rpc_service: S,
+	max_response_size: u32,
+	body_read_timeout: std::time::Duration,
+) -> HttpResponse
+where
+	B: http_body::Body<Data = Bytes> + Send + 'static,
+	B::Data: Send,
+	B::Error: Into<BoxError>,
+	for<'a> S: RpcServiceT<'a> + Send,
+{
 	// Only the `POST` method is allowed.
 	match *request.method() {
 		Method::POST if content_type_is_json(&request) => {
 			let (parts, body) = request.into_parts();
 
-			let (body, is_single) = match read_body(&parts.headers, body, max_request_size).await {
-				Ok(r) => r,
-				Err(HttpError::TooLarge) => return response::too_large(max_request_size),
-				Err(HttpError::Malformed) => return response::malformed(),
-				Err(HttpError::Stream(e)) => {
-					tracing::warn!(target: LOG_TARGET, "Internal error reading request body: {}", e);
-					return response::internal_error();
-				}
-			};
+			let (body, is_single) =
+				match tokio::time::timeout(body_read_timeout, read_body(&parts.headers, body, max_request_size)).await {
+					Ok(Ok(r)) => r,
+					Ok(Err(HttpError::TooLarge)) => return response::too_large(max_request_size),
+					Ok(Err(HttpError::Malformed)) => return response::malformed(),
+					Ok(Err(HttpError::Stream(e))) => {
+						tracing::warn!(target: LOG_TARGET, "Internal error reading request body: {}", e);
+						return response::internal_error();
+					}
+					Err(_) => {
+						tracing::debug!(target: LOG_TARGET, "Timed out reading HTTP request body");
+						return response::request_timeout();
+					}
+				};
 
 			let rp = handle_rpc_call(&body, is_single, batch_config, max_response_size, &rpc_service, parts.extensions)
 				.await;
@@ -254,5 +297,10 @@ pub mod response {
 	/// Create a response for when the server denied the request.
 	pub fn denied() -> HttpResponse {
 		from_template(hyper::StatusCode::FORBIDDEN, HttpBody::default(), TEXT)
+	}
+
+	/// Create a response for when reading the HTTP request body timed out (408).
+	pub fn request_timeout() -> HttpResponse {
+		from_template(hyper::StatusCode::REQUEST_TIMEOUT, "Request body read timed out.\n", TEXT)
 	}
 }
