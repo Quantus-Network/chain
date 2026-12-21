@@ -4737,7 +4737,10 @@ pub(crate) mod security_tests {
 			justifications: None,
 		}];
 
-		assert_eq!(validate_blocks(&blocks, &peer, None), Err(BadPeer(peer, rep::BAD_BLOCK)));
+		assert_eq!(
+			validate_blocks::<TestBlock>(&blocks, &peer, None),
+			Err(BadPeer(peer, rep::BAD_BLOCK))
+		);
 
 		// Above the legacy cutoff, even a 111-byte digest is rejected.
 		let above_cutoff = <<TestBlock as BlockT>::Header as HeaderT>::new(
@@ -4765,7 +4768,7 @@ pub(crate) mod security_tests {
 		}];
 
 		assert_eq!(
-			validate_blocks(&legacy_blocks, &peer, None),
+			validate_blocks::<TestBlock>(&legacy_blocks, &peer, None),
 			Err(BadPeer(peer, rep::BAD_BLOCK))
 		);
 	}
