@@ -395,6 +395,20 @@ where
 	}
 }
 
+/// Maps runtime API errors from `TaggedTransactionQueue::validate_transaction` that indicate
+/// caller-supplied malformed or overly nested SCALE input to `InvalidTransaction::Call` so the
+/// pool bans the transaction hash and P2P gossip penalises the sending peer rather than treating
+/// it as a node-internal fault.
+fn map_validate_api_error(error: sp_api::ApiError) -> error::Result<TransactionValidity> {
+	let message = error.to_string();
+	if message.contains("Bad input data provided to validate_transaction") ||
+		message.contains("call stack exhausted")
+	{
+		return Ok(Err(sp_runtime::transaction_validity::InvalidTransaction::Call.into()));
+	}
+	Err(Error::RuntimeApi(message))
+}
+
 /// Helper function to validate a transaction using a full chain API.
 /// This method will call into the runtime to perform the validation.
 fn validate_transaction_blocking<Client, Block>(
@@ -434,8 +448,9 @@ where
 			sp_tracing::Level::TRACE, "runtime::validate_transaction";
 		{
 			if api_version >= 3 {
-				runtime_api.validate_transaction(at, source, (*uxt).clone(), at)
-					.map_err(|e| Error::RuntimeApi(e.to_string()))
+				runtime_api
+					.validate_transaction(at, source, (*uxt).clone(), at)
+					.or_else(map_validate_api_error)
 			} else {
 				let block_number = client.to_number(&BlockId::Hash(at))
 					.map_err(|e| Error::RuntimeApi(e.to_string()))?
@@ -454,12 +469,14 @@ where
 
 				if api_version == 2 {
 					#[allow(deprecated)] // old validate_transaction
-					runtime_api.validate_transaction_before_version_3(at, source, (*uxt).clone())
-						.map_err(|e| Error::RuntimeApi(e.to_string()))
+					runtime_api
+						.validate_transaction_before_version_3(at, source, (*uxt).clone())
+						.or_else(map_validate_api_error)
 				} else {
 					#[allow(deprecated)] // old validate_transaction
-					runtime_api.validate_transaction_before_version_2(at, (*uxt).clone())
-						.map_err(|e| Error::RuntimeApi(e.to_string()))
+					runtime_api
+						.validate_transaction_before_version_2(at, (*uxt).clone())
+						.or_else(map_validate_api_error)
 				}
 			}
 		})
@@ -752,5 +769,27 @@ mod validation_lane_tests {
 				validity.expect("the workers are running").expect("the transaction is valid");
 			}
 		});
+	}
+
+	#[test]
+	fn validate_transaction_decode_and_stack_errors_map_to_invalid_call() {
+		let depth_err = sp_api::ApiError::Application(Box::new(std::io::Error::other(
+			"Execution aborted due to panic: Bad input data provided to validate_transaction: Maximum recursion depth exceeded.",
+		)));
+		assert_eq!(
+			map_validate_api_error(depth_err).expect("mapped to validity"),
+			Err(InvalidTransaction::Call.into())
+		);
+
+		let trap_err = sp_api::ApiError::Application(Box::new(std::io::Error::other(
+			"Execution aborted due to trap: wasm trap: call stack exhausted",
+		)));
+		assert_eq!(
+			map_validate_api_error(trap_err).expect("mapped to validity"),
+			Err(InvalidTransaction::Call.into())
+		);
+
+		let internal_err = sp_api::ApiError::UnknownBlock("missing state".into());
+		assert!(matches!(map_validate_api_error(internal_err), Err(Error::RuntimeApi(_))));
 	}
 }

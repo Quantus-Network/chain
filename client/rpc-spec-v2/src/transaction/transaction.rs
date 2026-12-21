@@ -27,14 +27,11 @@ use crate::{
 	SubscriptionTaskExecutor,
 };
 
-use codec::DecodeLimit;
+use codec::Decode;
 use futures::{StreamExt, TryFutureExt};
 use jsonrpsee::{core::async_trait, PendingSubscriptionSink};
 
-use super::{
-	metrics::{InstanceMetrics, Metrics},
-	MAX_EXTRINSIC_DEPTH,
-};
+use super::metrics::{InstanceMetrics, Metrics};
 
 use sc_rpc::utils::{RingBuffer, Subscription};
 use sc_transaction_pool_api::{
@@ -95,10 +92,7 @@ where
 		let mut metrics = InstanceMetrics::new(self.metrics.clone());
 
 		let fut = async move {
-			let decoded_extrinsic = match TransactionFor::<Pool>::decode_with_depth_limit(
-				MAX_EXTRINSIC_DEPTH,
-				&mut &xt[..],
-			) {
+			let decoded_extrinsic = match TransactionFor::<Pool>::decode(&mut &xt[..]) {
 				Ok(decoded_extrinsic) => decoded_extrinsic,
 				Err(e) => {
 					log::debug!(target: LOG_TARGET, "Extrinsic bytes cannot be decoded: {:?}", e);

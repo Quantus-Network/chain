@@ -36,11 +36,11 @@ const MAX_DECODE_DEPTH: u32 = 32;
 const MAX_ENCODED_EXTRINSIC_LEN: usize = pallet_transaction_payment_rpc::MAX_ENCODED_EXTRINSIC_LEN;
 const BROADCAST_CAPACITY: usize = 256;
 
-fn decode_ready_extrinsic(encoded: &[u8]) -> Option<UncheckedExtrinsic> {
+fn decode_ready_extrinsic(encoded: &[u8]) -> Result<UncheckedExtrinsic, codec::Error> {
 	if encoded.len() > MAX_ENCODED_EXTRINSIC_LEN {
-		return None;
+		return Err("encoded extrinsic exceeds maximum length".into());
 	}
-	UncheckedExtrinsic::decode_all_with_depth_limit(MAX_DECODE_DEPTH, &mut &encoded[..]).ok()
+	UncheckedExtrinsic::decode_all_with_depth_limit(MAX_DECODE_DEPTH, &mut &encoded[..])
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,9 +99,17 @@ impl TxWatch {
 					continue;
 				}
 				let encoded = Encode::encode(data);
-				let Some(uxt) = decode_ready_extrinsic(&encoded) else {
-					log::warn!(target: LOG_TARGET, "Failed to decode ready-queue tx {:?} as UncheckedExtrinsic", tx_hash);
-					continue;
+				let uxt = match decode_ready_extrinsic(&encoded) {
+					Ok(uxt) => uxt,
+					Err(err) => {
+						log::warn!(
+							target: LOG_TARGET,
+							"Failed to decode ready-queue tx {:?} as UncheckedExtrinsic: {}",
+							tx_hash,
+							err
+						);
+						continue;
+					},
 				};
 
 				let from_account = match &uxt.preamble {
@@ -455,6 +463,53 @@ mod tests {
 	}
 
 	#[test]
+	fn decode_ready_extrinsic_accepts_signed_nested_batch_within_limit() {
+		use qp_dilithium_crypto::Dilithium87Pair;
+		use quantus_runtime::{
+			transaction_extensions::{
+				ReversibleTransactionExtension, WormholeProofRecorderExtension,
+			},
+			Runtime, Signature, TxExtension,
+		};
+		use sp_core::Pair;
+		use sp_runtime::generic::Era;
+
+		fn nest(depth: usize, inner: RuntimeCall) -> RuntimeCall {
+			if depth == 0 {
+				return inner;
+			}
+			batch_all(vec![nest(depth - 1, inner)])
+		}
+
+		let call = nest(MAX_BATCH_DEPTH, native_transfer(&merchant(), UNIT));
+		let tx_ext: TxExtension = (
+			frame_system::CheckNonZeroSender::<Runtime>::new(),
+			frame_system::CheckSpecVersion::<Runtime>::new(),
+			frame_system::CheckTxVersion::<Runtime>::new(),
+			frame_system::CheckGenesis::<Runtime>::new(),
+			frame_system::CheckEra::<Runtime>::from(Era::immortal()),
+			frame_system::CheckNonce::<Runtime>::from(0),
+			frame_system::CheckWeight::<Runtime>::new(),
+			ReversibleTransactionExtension::<Runtime>::new(),
+			WormholeProofRecorderExtension::<Runtime>::new(),
+			pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::from(0),
+			frame_metadata_hash_extension::CheckMetadataHash::<Runtime>::new(false),
+			frame_system::WeightReclaim::<Runtime>::new(),
+		);
+		let pair = Dilithium87Pair::from_seed_slice(&[0u8; 32]).expect("test pair");
+		let signature = Signature::Dilithium87(pair.sign(b"txwatch"));
+		let signed = UncheckedExtrinsic::new_signed(call, addr(&customer()), signature, tx_ext);
+		let encoded = Encode::encode(&OpaqueExtrinsic::from(signed));
+
+		let decoded = decode_ready_extrinsic(&encoded).expect("valid signed nested batch_all");
+		assert!(matches!(
+			decoded.preamble,
+			Preamble::Signed(MultiAddress::Id(ref sender), _, _) if sender == &customer()
+		));
+		assert_eq!(extract_transfers_to(&decoded.function, &merchant()), vec![(UNIT, None)]);
+	}
+
+	#[test]
 	fn decode_ready_extrinsic_rejects_deeply_nested_batch_all() {
 		let shallow = nested_batch_all_encoded(1);
 		let decoded = decode_ready_extrinsic(&shallow).expect("shallow nested batch_all decodes");
@@ -471,13 +526,13 @@ mod tests {
 				.stack_size(2 * 1024 * 1024)
 				.spawn(move || decode_ready_extrinsic(&encoded))
 				.expect("spawn bounded-stack worker");
-			assert!(handle.join().expect("no stack overflow").is_none());
+			assert!(handle.join().expect("no stack overflow").is_err());
 		}
 	}
 
 	#[test]
 	fn decode_ready_extrinsic_rejects_oversized_input() {
 		let oversized = vec![0u8; MAX_ENCODED_EXTRINSIC_LEN + 1];
-		assert!(decode_ready_extrinsic(&oversized).is_none());
+		assert!(decode_ready_extrinsic(&oversized).is_err());
 	}
 }

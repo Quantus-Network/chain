@@ -77,6 +77,7 @@ fn generate_impl_call(
 	let pnames2 = params.iter().map(|v| &v.0);
 	let ptypes = params.iter().map(|v| &v.1);
 	let pborrow = params.iter().map(|v| &v.2);
+	let max_decode_depth: u32 = 256;
 
 	let decode_params = if params.is_empty() {
 		quote!(
@@ -100,7 +101,8 @@ fn generate_impl_call(
 
 		quote!(
 			#let_binding =
-				match #c::Decode::decode(
+				match #c::DecodeLimit::decode_with_depth_limit(
+					#max_decode_depth,
 					&mut #input,
 				) {
 					Ok(res) => res,

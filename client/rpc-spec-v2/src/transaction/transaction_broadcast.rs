@@ -22,7 +22,7 @@ use crate::{
 	common::connections::RpcConnections, transaction::api::TransactionBroadcastApiServer,
 	SubscriptionTaskExecutor,
 };
-use codec::DecodeLimit;
+use codec::Decode;
 use futures::{FutureExt, Stream, StreamExt};
 use futures_util::stream::AbortHandle;
 use jsonrpsee::{
@@ -40,7 +40,7 @@ use sp_core::Bytes;
 use sp_runtime::traits::Block as BlockT;
 use std::{collections::HashMap, sync::Arc};
 
-use super::{error::ErrorBroadcast, MAX_EXTRINSIC_DEPTH};
+use super::error::ErrorBroadcast;
 
 /// An API for transaction RPC calls.
 pub struct TransactionBroadcast<Pool: TransactionPool, Client> {
@@ -144,9 +144,7 @@ where
 		// If it does so and if the transaction is invalid, the server should silently do nothing
 		// and the JSON-RPC client is not informed of the problem. Invalid transactions should still
 		// count towards the limit to the number of simultaneously broadcasted transactions.
-		let Ok(decoded_extrinsic) =
-			TransactionFor::<Pool>::decode_with_depth_limit(MAX_EXTRINSIC_DEPTH, &mut &bytes[..])
-		else {
+		let Ok(decoded_extrinsic) = TransactionFor::<Pool>::decode(&mut &bytes[..]) else {
 			return Ok(Some(id));
 		};
 		// Save the tx hash to remove it later.

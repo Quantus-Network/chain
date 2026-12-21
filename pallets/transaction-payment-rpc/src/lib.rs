@@ -48,6 +48,15 @@ pub const MAX_ENCODED_EXTRINSIC_LEN: usize = 5 * 1024 * 1024;
 /// Maximum SCALE nesting depth accepted when decoding an extrinsic for fee queries.
 const MAX_EXTRINSIC_DEPTH: u32 = 256;
 
+/// Decodes a fee-query extrinsic with bounded SCALE nesting depth and rejects trailing bytes.
+fn decode_query_extrinsic<Ex: DecodeLimit>(
+	mut encoded_xt: &[u8],
+	desc: &'static str,
+) -> RpcResult<Ex> {
+	Ex::decode_all_with_depth_limit(MAX_EXTRINSIC_DEPTH, &mut encoded_xt)
+		.map_err(|e| ErrorObject::owned(Error::DecodeError.into(), desc, Some(format!("{:?}", e))))
+}
+
 /// Rejects fee-query inputs that exceed `max_len` before any extrinsic decode work.
 fn ensure_query_extrinsic_size(encoded_xt: &[u8], max_len: usize) -> RpcResult<()> {
 	if encoded_xt.len() > max_len {
@@ -142,15 +151,7 @@ where
 		let encoded_len = encoded_xt.len() as u32;
 
 		let uxt: Block::Extrinsic =
-			DecodeLimit::decode_with_depth_limit(MAX_EXTRINSIC_DEPTH, &mut &*encoded_xt).map_err(
-				|e| {
-					ErrorObject::owned(
-						Error::DecodeError.into(),
-						"Unable to query dispatch info.",
-						Some(format!("{:?}", e)),
-					)
-				},
-			)?;
+			decode_query_extrinsic(&encoded_xt, "Unable to query dispatch info.")?;
 
 		fn map_err(error: impl ToString, desc: &'static str) -> ErrorObjectOwned {
 			ErrorObject::owned(Error::RuntimeError.into(), desc, Some(error.to_string()))
@@ -180,15 +181,7 @@ where
 		let encoded_len = encoded_xt.len() as u32;
 
 		let uxt: Block::Extrinsic =
-			DecodeLimit::decode_with_depth_limit(MAX_EXTRINSIC_DEPTH, &mut &*encoded_xt).map_err(
-				|e| {
-					ErrorObject::owned(
-						Error::DecodeError.into(),
-						"Unable to query fee details.",
-						Some(format!("{:?}", e)),
-					)
-				},
-			)?;
+			decode_query_extrinsic(&encoded_xt, "Unable to query fee details.")?;
 		let fee_details = api.query_fee_details(at_hash, uxt, encoded_len).map_err(|e| {
 			ErrorObject::owned(
 				Error::RuntimeError.into(),
@@ -245,5 +238,47 @@ mod tests {
 	fn default_cap_matches_chain_max_block_length() {
 		// Must stay aligned with `RuntimeBlockLength` in runtime/src/configs/mod.rs.
 		assert_eq!(MAX_ENCODED_EXTRINSIC_LEN, 5 * 1024 * 1024);
+	}
+
+	#[test]
+	fn decode_query_extrinsic_enforces_depth_and_rejects_trailing_bytes() {
+		#[derive(Debug)]
+		enum Nested {
+			Leaf,
+			Wrap(Box<Nested>),
+		}
+
+		impl codec::Decode for Nested {
+			fn decode<I: codec::Input>(input: &mut I) -> Result<Self, codec::Error> {
+				input.descend_ref()?;
+				match input.read_byte()? {
+					0 => Ok(Self::Leaf),
+					1 => Ok(Self::Wrap(Box::new(Self::decode(input)?))),
+					_ => Err("invalid Nested variant".into()),
+				}
+			}
+		}
+
+		fn depth(node: &Nested) -> usize {
+			match node {
+				Nested::Leaf => 0,
+				Nested::Wrap(inner) => 1 + depth(inner),
+			}
+		}
+
+		let mut shallow = vec![1u8; 10];
+		shallow.push(0u8);
+		let decoded: Nested = decode_query_extrinsic(&shallow, "test").unwrap();
+		assert_eq!(depth(&decoded), 10);
+
+		let mut with_trailing = shallow.clone();
+		with_trailing.push(0xff);
+		let trailing_err = decode_query_extrinsic::<Nested>(&with_trailing, "test").unwrap_err();
+		assert_eq!(trailing_err.code(), Error::DecodeError.into());
+
+		let mut too_deep = vec![1u8; MAX_EXTRINSIC_DEPTH as usize + 1];
+		too_deep.push(0u8);
+		let depth_err = decode_query_extrinsic::<Nested>(&too_deep, "test").unwrap_err();
+		assert_eq!(depth_err.code(), Error::DecodeError.into());
 	}
 }
