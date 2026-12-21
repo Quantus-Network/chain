@@ -68,7 +68,7 @@ use sp_runtime::{
 	generic::{BlockId, SignedBlock},
 	traits::{
 		Block as BlockT, BlockIdTo, CheckedAdd, HashingFor, Header as HeaderT, NumberFor, One,
-		SaturatedConversion, Zero,
+		SaturatedConversion, Saturating, Zero,
 	},
 	Justification, Justifications, StateVersion,
 };
@@ -578,9 +578,13 @@ where
 		// the block is lower than our last finalized block so it must revert
 		// finality, refusing import.
 		if status == blockchain::BlockStatus::Unknown &&
-			*import_headers.post().number() <= info.finalized_number &&
-			!gap_block
-		{
+			!gap_block &&
+			!parent_extends_finalized_chain(
+				self.backend.blockchain(),
+				*import_headers.post().number(),
+				parent_hash,
+				self.backend.blockchain().number(parent_hash)?,
+			)? {
 			return Err(sp_blockchain::Error::NotInFinalizedChain);
 		}
 
@@ -797,10 +801,14 @@ where
 		Self: ProvideRuntimeApi<Block>,
 		<Self as ProvideRuntimeApi<Block>>::Api: CoreApi<Block> + ApiExt<Block>,
 	{
-		let parent_hash = import_block.header.parent_hash();
+		let own_status = self.backend.blockchain().status(import_block.post_hash())?;
+		if !import_block.import_existing && own_status == blockchain::BlockStatus::InChain {
+			return Ok(PrepareStorageChangesResult::Discard(ImportResult::AlreadyInChain));
+		}
+
+		let parent_hash = *import_block.header.parent_hash();
 		let state_action = std::mem::replace(&mut import_block.state_action, StateAction::Skip);
-		let (enact_state, storage_changes) = match (self.block_status(*parent_hash)?, state_action)
-		{
+		let (enact_state, storage_changes) = match (self.block_status(parent_hash)?, state_action) {
 			(BlockStatus::KnownBad, _) =>
 				return Ok(PrepareStorageChangesResult::Discard(ImportResult::KnownBad)),
 			(
@@ -817,6 +825,24 @@ where
 			(_, StateAction::Execute) => (true, None),
 			(_, StateAction::ExecuteIfPossible) => (true, None),
 		};
+
+		let number = *import_block.header.number();
+		let parent_number = self.backend.blockchain().number(parent_hash)?;
+		if parent_number
+			.is_some_and(|parent_number| parent_number.checked_add(&One::one()) != Some(number))
+		{
+			return Ok(PrepareStorageChangesResult::Discard(ImportResult::KnownBad));
+		}
+
+		if own_status == blockchain::BlockStatus::Unknown &&
+			!parent_extends_finalized_chain(
+				self.backend.blockchain(),
+				number,
+				parent_hash,
+				parent_number,
+			)? {
+			return Err(sp_blockchain::Error::NotInFinalizedChain);
+		}
 
 		let storage_changes = match (enact_state, storage_changes, &import_block.body) {
 			// We have storage changes and should enact the state, so we don't need to do anything
@@ -837,13 +863,13 @@ where
 				}
 
 				runtime_api.execute_block(
-					*parent_hash,
+					parent_hash,
 					Block::new(import_block.header.clone(), body.clone()).into(),
 				)?;
 
-				let state = self.backend.state_at(*parent_hash, call_context.into())?;
+				let state = self.backend.state_at(parent_hash, call_context.into())?;
 				let gen_storage_changes = runtime_api
-					.into_storage_changes(&state, *parent_hash)
+					.into_storage_changes(&state, parent_hash)
 					.map_err(sp_blockchain::Error::Storage)?;
 
 				if import_block.header.state_root() != &gen_storage_changes.transaction_storage_root
@@ -1778,10 +1804,10 @@ where
 
 		// Own status must be checked first. If the block and ancestry is pruned
 		// this function must return `AlreadyInChain` rather than `MissingState`
-		match self
+		let own_status = self
 			.block_status(hash)
-			.map_err(|e| ConsensusError::ClientImport(e.to_string()))?
-		{
+			.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
+		match own_status {
 			BlockStatus::InChainWithState | BlockStatus::Queued =>
 				return Ok(ImportResult::AlreadyInChain),
 			BlockStatus::InChainPruned if !import_existing =>
@@ -1806,12 +1832,12 @@ where
 		// A header whose number does not follow its parent would only fail once the runtime
 		// starts executing it. Reject it here, before proof-of-work verification, where the
 		// import queue still names the peer that sent it.
-		if let Some(parent_number) = self
+		let parent_number = self
 			.backend
 			.blockchain()
 			.number(parent_hash)
-			.map_err(|e| ConsensusError::ClientImport(e.to_string()))?
-		{
+			.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
+		if let Some(parent_number) = parent_number {
 			if parent_number.checked_add(&One::one()) != Some(number) {
 				trace!(
 					"Rejecting block #{} {:?} because its number does not follow parent #{}",
@@ -1823,8 +1849,68 @@ where
 			}
 		}
 
+		if own_status == BlockStatus::Unknown &&
+			!parent_extends_finalized_chain(
+				self.backend.blockchain(),
+				number,
+				parent_hash,
+				parent_number,
+			)
+			.map_err(|e| ConsensusError::ClientImport(e.to_string()))?
+		{
+			trace!(
+				"Rejecting block #{} {:?} with parent {:?} that cannot extend finalized chain",
+				number,
+				hash,
+				parent_hash,
+			);
+			return Ok(ImportResult::KnownBad);
+		}
+
 		Ok(ImportResult::imported(false))
 	}
+}
+
+fn parent_extends_finalized_chain<Block, B>(
+	blockchain: &B,
+	number: NumberFor<Block>,
+	parent_hash: Block::Hash,
+	parent_number: Option<NumberFor<Block>>,
+) -> sp_blockchain::Result<bool>
+where
+	Block: BlockT,
+	B: ChainHeaderBackend<Block> + HeaderMetadata<Block, Error = sp_blockchain::Error>,
+{
+	let info = blockchain.info();
+	if info.block_gap.is_some_and(|gap| number == gap.start) {
+		return Ok(true);
+	}
+	if number <= info.finalized_number {
+		return Ok(false);
+	}
+	let Some(parent_number) = parent_number else {
+		return Ok(true);
+	};
+	if parent_number < info.finalized_number {
+		return Ok(false);
+	}
+	if parent_number == info.finalized_number {
+		return Ok(parent_hash == info.finalized_hash);
+	}
+	if parent_hash == info.best_hash {
+		return Ok(true);
+	}
+	let mut current_hash = parent_hash;
+	let mut current_number = parent_number;
+	while current_number > info.finalized_number {
+		if blockchain.hash(current_number)? == Some(current_hash) {
+			return Ok(true);
+		}
+		let metadata = blockchain.header_metadata(current_hash)?;
+		current_hash = metadata.parent;
+		current_number = current_number.saturating_sub(One::one());
+	}
+	Ok(current_hash == info.finalized_hash)
 }
 
 /// A block that makes the runtime abort, or whose state root does not match its header, is
@@ -2192,5 +2278,183 @@ mod prepare_error_classification {
 	fn backend_failure_is_not_an_invalid_block() {
 		assert!(!reported_as_invalid_block(Error::Backend("database read failed".into())));
 		assert!(!reported_as_invalid_block(Error::Storage("commit failed".into())));
+	}
+}
+
+#[cfg(test)]
+mod finalized_parent_check {
+	use super::parent_extends_finalized_chain;
+	use sp_blockchain::{
+		BlockGap, BlockGapType, BlockStatus as ChainBlockStatus, CachedHeaderMetadata,
+		HeaderBackend, HeaderMetadata, Info,
+	};
+	use sp_core::H256;
+	use sp_runtime::{
+		generic::{Block, Digest, Header},
+		traits::{BlakeTwo256, Header as HeaderT},
+		OpaqueExtrinsic,
+	};
+	use std::collections::HashMap;
+
+	type TestHeader = Header<u32, BlakeTwo256>;
+	type TestBlock = Block<TestHeader, OpaqueExtrinsic>;
+
+	struct MockBlockchain {
+		info: Info<TestBlock>,
+		headers: HashMap<H256, TestHeader>,
+		canonical: HashMap<u32, H256>,
+	}
+
+	impl MockBlockchain {
+		fn with_chain(best: u32, finalized: u32) -> Self {
+			let mut headers = HashMap::new();
+			let mut canonical = HashMap::new();
+			let mut parent_hash = H256::zero();
+			let mut genesis_hash = H256::zero();
+
+			for number in 0..=best {
+				let header = TestHeader::new(
+					number,
+					H256::zero(),
+					H256::zero(),
+					parent_hash,
+					Digest::default(),
+				);
+				let hash = header.hash();
+				if number == 0 {
+					genesis_hash = hash;
+				}
+				headers.insert(hash, header);
+				canonical.insert(number, hash);
+				parent_hash = hash;
+			}
+
+			let finalized_hash = canonical[&finalized];
+			let best_hash = canonical[&best];
+			Self {
+				info: Info {
+					best_hash,
+					best_number: best,
+					genesis_hash,
+					finalized_hash,
+					finalized_number: finalized,
+					finalized_state: None,
+					number_leaves: 1,
+					block_gap: None,
+				},
+				headers,
+				canonical,
+			}
+		}
+
+		fn add_fork_block(&mut self, number: u32, parent_hash: H256, tag: u8) -> H256 {
+			let header = TestHeader::new(
+				number,
+				H256::repeat_byte(tag),
+				H256::zero(),
+				parent_hash,
+				Digest::default(),
+			);
+			let hash = header.hash();
+			self.headers.insert(hash, header);
+			hash
+		}
+	}
+
+	impl HeaderBackend<TestBlock> for MockBlockchain {
+		fn header(&self, hash: H256) -> sp_blockchain::Result<Option<TestHeader>> {
+			Ok(self.headers.get(&hash).cloned())
+		}
+
+		fn info(&self) -> Info<TestBlock> {
+			self.info.clone()
+		}
+
+		fn status(&self, hash: H256) -> sp_blockchain::Result<ChainBlockStatus> {
+			Ok(if self.headers.contains_key(&hash) {
+				ChainBlockStatus::InChain
+			} else {
+				ChainBlockStatus::Unknown
+			})
+		}
+
+		fn number(&self, hash: H256) -> sp_blockchain::Result<Option<u32>> {
+			Ok(self.headers.get(&hash).map(|header| *header.number()))
+		}
+
+		fn hash(&self, number: u32) -> sp_blockchain::Result<Option<H256>> {
+			Ok(self.canonical.get(&number).copied())
+		}
+	}
+
+	impl HeaderMetadata<TestBlock> for MockBlockchain {
+		type Error = sp_blockchain::Error;
+
+		fn header_metadata(
+			&self,
+			hash: H256,
+		) -> sp_blockchain::Result<CachedHeaderMetadata<TestBlock>> {
+			self.headers
+				.get(&hash)
+				.map(CachedHeaderMetadata::from)
+				.ok_or_else(|| sp_blockchain::Error::UnknownBlock(format!("{hash:?}")))
+		}
+
+		fn insert_header_metadata(
+			&self,
+			_hash: H256,
+			_header_metadata: CachedHeaderMetadata<TestBlock>,
+		) {
+		}
+
+		fn remove_header_metadata(&self, _hash: H256) {}
+	}
+
+	#[test]
+	fn rejects_old_finalized_parent_and_forged_height() {
+		let chain = MockBlockchain::with_chain(10, 5);
+		let old_parent = chain.canonical[&2];
+
+		assert!(!parent_extends_finalized_chain(&chain, 3, old_parent, Some(2)).unwrap());
+		assert!(!parent_extends_finalized_chain(&chain, 11, old_parent, Some(2)).unwrap());
+	}
+
+	#[test]
+	fn rejects_non_finalized_sibling_and_dead_fork_above_finality() {
+		let mut chain = MockBlockchain::with_chain(10, 5);
+		let pre_finalized = chain.canonical[&4];
+		let sibling_at_finalized = chain.add_fork_block(5, pre_finalized, 1);
+		let dead_fork_above_finalized = chain.add_fork_block(6, sibling_at_finalized, 2);
+
+		assert!(!parent_extends_finalized_chain(&chain, 6, sibling_at_finalized, Some(5)).unwrap());
+		assert!(
+			!parent_extends_finalized_chain(&chain, 7, dead_fork_above_finalized, Some(6)).unwrap()
+		);
+	}
+
+	#[test]
+	fn accepts_finalized_canonical_and_live_fork_parents() {
+		let mut chain = MockBlockchain::with_chain(10, 5);
+		let finalized_hash = chain.canonical[&5];
+		let canonical_above = chain.canonical[&8];
+		let best_hash = chain.canonical[&10];
+		let live_fork = chain.add_fork_block(9, canonical_above, 3);
+
+		assert!(parent_extends_finalized_chain(&chain, 6, finalized_hash, Some(5)).unwrap());
+		assert!(parent_extends_finalized_chain(&chain, 9, canonical_above, Some(8)).unwrap());
+		assert!(parent_extends_finalized_chain(&chain, 11, best_hash, Some(10)).unwrap());
+		assert!(parent_extends_finalized_chain(&chain, 10, live_fork, Some(9)).unwrap());
+		assert!(parent_extends_finalized_chain(&chain, 11, H256::repeat_byte(9), None).unwrap());
+	}
+
+	#[test]
+	fn allows_gap_sync_block_below_finality() {
+		let mut chain = MockBlockchain::with_chain(10, 10);
+		chain.info.block_gap =
+			Some(BlockGap { start: 3, end: 9, gap_type: BlockGapType::MissingHeaderAndBody });
+		let parent_hash = chain.canonical[&2];
+
+		assert!(parent_extends_finalized_chain(&chain, 3, parent_hash, Some(2)).unwrap());
+		assert!(!parent_extends_finalized_chain(&chain, 4, chain.canonical[&3], Some(3)).unwrap());
 	}
 }

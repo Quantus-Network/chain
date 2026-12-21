@@ -508,7 +508,8 @@ where
 		let parent_status =
 			self.block_status(announce.header.parent_hash()).unwrap_or(BlockStatus::Unknown);
 		let known_parent = parent_status != BlockStatus::Unknown;
-		let ancient_parent = parent_status == BlockStatus::InChainPruned;
+		let ancient_parent = parent_status == BlockStatus::InChainPruned ||
+			number <= self.client.info().finalized_number;
 
 		let known = self.is_known(&hash);
 		let is_major_syncing = self.is_major_syncing();
@@ -4117,6 +4118,21 @@ pub(crate) mod security_tests {
 		assert_eq!(requested_block_counts(&requests), vec![64]);
 		assert_eq!(requests[0].1.from, FromBlock::Hash(fork[163].hash));
 		assert!(requests[0].1.fields.contains(BlockAttributes::BODY));
+	}
+
+	#[test]
+	fn block_announce_at_or_below_finalized_height_is_ignored() {
+		let mut sync = sync_at(200);
+		Arc::get_mut(&mut sync.client).unwrap().finalized_number = 100;
+		let peer = PeerId::random();
+		sync.add_peer(peer, sync.client.genesis.hash(), 0);
+
+		let fork = chained_blocks(sync.client.genesis.hash(), 100, 100);
+		announce_fork(&mut sync, peer, &fork[49]);
+		announce_fork(&mut sync, peer, &fork[99]);
+
+		assert!(sync.fork_targets.is_empty());
+		assert!(sync.block_requests().is_empty());
 	}
 
 	/// Answers `request` like a peer that can fit only `cap` blocks with bodies in one

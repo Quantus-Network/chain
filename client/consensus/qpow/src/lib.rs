@@ -35,7 +35,7 @@ use sp_consensus_qpow::POW_ENGINE_ID;
 use sp_inherents::{CreateInherentDataProviders, InherentDataProvider};
 use sp_runtime::{
 	generic::{Digest, DigestItem},
-	traits::{Header as HeaderT, NumberFor, One},
+	traits::{CheckedAdd, Header as HeaderT, NumberFor, One, Saturating},
 };
 
 const LOG_TARGET: &str = "pow";
@@ -75,6 +75,10 @@ pub enum Error<B: BlockT> {
 	MultiplePreRuntimeDigests,
 	#[error("Header has an encoded digest of {0} bytes; expected {1}-byte commitment window")]
 	DigestWindowMismatch(usize, usize),
+	#[error("Block number does not follow its parent")]
+	ParentNumberMismatch,
+	#[error("Block parent does not extend the finalized chain")]
+	NotInFinalizedChain,
 	#[error(transparent)]
 	Client(sp_blockchain::Error),
 	#[error(transparent)]
@@ -103,7 +107,9 @@ impl<B: BlockT> Error<B> {
 				Self::InvalidSeal |
 				Self::CheckInherents(_) |
 				Self::CheckInherentsExecution(_) |
-				Self::DigestWindowMismatch(..)
+				Self::DigestWindowMismatch(..) |
+				Self::ParentNumberMismatch |
+				Self::NotInFinalizedChain
 		)
 	}
 }
@@ -326,25 +332,16 @@ where
 			);
 		}
 
-		let parent_hash = *block_import_params.header.parent_hash();
-
-		if let Some(inner_body) = block_import_params.body.take() {
-			let check_block = B::new(block_import_params.header.clone(), inner_body);
-
-			if !block_import_params.state_action.skip_execution_checks() {
-				self.check_inherents(
-					check_block.clone(),
-					parent_hash,
-					self.create_inherent_data_providers
-						.create_inherent_data_providers(parent_hash, ())
-						.await?,
-				)
-				.await
-				.map_err(|error| runtime_verdict(error, self.local_wasm_overrides))?;
-			}
-
-			block_import_params.body = Some(check_block.deconstruct().1);
+		match check_extendable_parent(&*self.client, &block_import_params)
+			.map_err(Error::<B>::Client)?
+		{
+			ParentCheck::Extendable => {},
+			ParentCheck::AlreadyInChain => return Ok(ImportResult::AlreadyInChain),
+			ParentCheck::NumberMismatch => return Err(Error::<B>::ParentNumberMismatch.into()),
+			ParentCheck::NotInFinalizedChain => return Err(Error::<B>::NotInFinalizedChain.into()),
 		}
+
+		let parent_hash = *block_import_params.header.parent_hash();
 
 		let inner_seal = fetch_seal::<B>(
 			block_import_params.post_digests.last(),
@@ -376,6 +373,24 @@ where
 		if !verified {
 			log::error!("Invalid Seal {:?} for parent hash {:?}", inner_seal, parent_hash);
 			return Err(runtime_verdict(Error::<B>::InvalidSeal, self.local_wasm_overrides));
+		}
+
+		if let Some(inner_body) = block_import_params.body.take() {
+			let check_block = B::new(block_import_params.header.clone(), inner_body);
+
+			if !block_import_params.state_action.skip_execution_checks() {
+				self.check_inherents(
+					check_block.clone(),
+					parent_hash,
+					self.create_inherent_data_providers
+						.create_inherent_data_providers(parent_hash, ())
+						.await?,
+				)
+				.await
+				.map_err(|error| runtime_verdict(error, self.local_wasm_overrides))?;
+			}
+
+			block_import_params.body = Some(check_block.deconstruct().1);
 		}
 
 		// Get parent's cumulative achieved work from aux storage. A backend/decode
@@ -561,11 +576,98 @@ impl<C> PowVerifier<C> {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParentCheck {
+	Extendable,
+	AlreadyInChain,
+	NumberMismatch,
+	NotInFinalizedChain,
+}
+
+fn parent_extends_finalized_chain<B, C>(
+	client: &C,
+	number: NumberFor<B>,
+	parent_hash: B::Hash,
+	parent_number: Option<NumberFor<B>>,
+) -> sp_blockchain::Result<bool>
+where
+	B: BlockT,
+	C: HeaderBackend<B> + sp_blockchain::HeaderMetadata<B, Error = sp_blockchain::Error>,
+{
+	let info = client.info();
+	if info.block_gap.is_some_and(|gap| number == gap.start) {
+		return Ok(true);
+	}
+	if number <= info.finalized_number {
+		return Ok(false);
+	}
+	let Some(parent_number) = parent_number else {
+		return Ok(true);
+	};
+	if parent_number < info.finalized_number {
+		return Ok(false);
+	}
+	if parent_number == info.finalized_number {
+		return Ok(parent_hash == info.finalized_hash);
+	}
+	if parent_hash == info.best_hash {
+		return Ok(true);
+	}
+	let mut current_hash = parent_hash;
+	let mut current_number = parent_number;
+	while current_number > info.finalized_number {
+		if client.hash(current_number)? == Some(current_hash) {
+			return Ok(true);
+		}
+		let metadata = client.header_metadata(current_hash)?;
+		current_hash = metadata.parent;
+		current_number = current_number.saturating_sub(One::one());
+	}
+	Ok(current_hash == info.finalized_hash)
+}
+
+fn check_extendable_parent<B, C>(
+	client: &C,
+	block: &BlockImportParams<B>,
+) -> sp_blockchain::Result<ParentCheck>
+where
+	B: BlockT,
+	C: HeaderBackend<B> + sp_blockchain::HeaderMetadata<B, Error = sp_blockchain::Error>,
+{
+	let own_status = client.status(block.post_hash())?;
+	if own_status == sp_blockchain::BlockStatus::InChain {
+		return Ok(if block.import_existing {
+			ParentCheck::Extendable
+		} else {
+			ParentCheck::AlreadyInChain
+		});
+	}
+
+	let number = *block.header.number();
+	let parent_hash = *block.header.parent_hash();
+	let parent_number = client.number(parent_hash)?;
+	if parent_number
+		.is_some_and(|parent_number| parent_number.checked_add(&One::one()) != Some(number))
+	{
+		return Ok(ParentCheck::NumberMismatch);
+	}
+
+	if !parent_extends_finalized_chain(client, number, parent_hash, parent_number)? {
+		return Ok(ParentCheck::NotInFinalizedChain);
+	}
+
+	Ok(ParentCheck::Extendable)
+}
+
 #[async_trait::async_trait]
 impl<B, C> Verifier<B> for PowVerifier<C>
 where
 	B: BlockT<Hash = H256>,
-	C: ProvideRuntimeApi<B> + Send + Sync,
+	C: ProvideRuntimeApi<B>
+		+ HeaderBackend<B>
+		+ sp_blockchain::HeaderMetadata<B, Error = sp_blockchain::Error>
+		+ Send
+		+ Sync,
 	C::Api: QPoWApi<B>,
 {
 	async fn verify(&self, block: BlockImportParams<B>) -> Result<BlockImportParams<B>, String> {
@@ -583,6 +685,23 @@ where
 			.as_slice()
 			.try_into()
 			.map_err(|_| Error::<B>::Runtime("Seal does not have exactly 64 bytes".to_string()))?;
+
+		// Reject unextendable parents before calling into the runtime at `parent_hash`,
+		// which would compile a historical Wasm runtime for an uncached finalized block.
+		match check_extendable_parent(&*self.client, &block) {
+			Ok(ParentCheck::Extendable) => {},
+			Ok(ParentCheck::AlreadyInChain) => return Ok(block),
+			Ok(ParentCheck::NumberMismatch) => return Err(Error::<B>::ParentNumberMismatch.into()),
+			Ok(ParentCheck::NotInFinalizedChain) =>
+				return Err(Error::<B>::NotInFinalizedChain.into()),
+			Err(error) => {
+				log::warn!(
+					target: LOG_TARGET,
+					"Could not check finalized parent for {pre_hash:?}, leaving it to import: {error}",
+				);
+				return Ok(block);
+			},
+		}
 
 		let verified = match self.client.runtime_api().verify_and_get_achieved_difficulty(
 			parent_hash,
@@ -625,7 +744,13 @@ pub fn import_queue<B, C>(
 ) -> Result<PowImportQueue<B>, sp_consensus::Error>
 where
 	B: BlockT<Hash = H256>,
-	C: ProvideRuntimeApi<B> + BlockBackend<B> + Send + Sync + 'static,
+	C: ProvideRuntimeApi<B>
+		+ BlockBackend<B>
+		+ HeaderBackend<B>
+		+ sp_blockchain::HeaderMetadata<B, Error = sp_blockchain::Error>
+		+ Send
+		+ Sync
+		+ 'static,
 	C::Api: QPoWApi<B>,
 {
 	let verifier = PowVerifier::new(client, local_wasm_overrides);
@@ -1053,6 +1178,108 @@ mod tests {
 	struct MockRuntimeApi {
 		/// `None` makes the call fail, as it does on a node that cannot run the runtime.
 		seal_valid: Option<bool>,
+		runtime_calls: Arc<std::sync::atomic::AtomicUsize>,
+		info: sp_blockchain::Info<Block>,
+		headers: std::collections::HashMap<H256, TestHeader>,
+		canonical: std::collections::HashMap<u32, H256>,
+		header_query_error: bool,
+	}
+
+	impl MockRuntimeApi {
+		fn new(seal_valid: Option<bool>) -> Self {
+			let mut headers = std::collections::HashMap::new();
+			let mut canonical = std::collections::HashMap::new();
+			headers.insert(H256::zero(), sealed_header_at(0, Digest::default()));
+			canonical.insert(0, H256::zero());
+			Self {
+				seal_valid,
+				runtime_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+				info: sp_blockchain::Info {
+					best_hash: H256::zero(),
+					best_number: 0,
+					genesis_hash: H256::zero(),
+					finalized_hash: H256::zero(),
+					finalized_number: 0,
+					finalized_state: None,
+					number_leaves: 1,
+					block_gap: None,
+				},
+				headers,
+				canonical,
+				header_query_error: false,
+			}
+		}
+
+		fn with_chain(best: u32, finalized: u32, seal_valid: Option<bool>) -> Self {
+			let mut headers = std::collections::HashMap::new();
+			let mut canonical = std::collections::HashMap::new();
+			let mut parent_hash = H256::zero();
+			let mut genesis_hash = H256::zero();
+
+			for number in 0..=best {
+				let header = <TestHeader as HeaderT>::new(
+					number,
+					Default::default(),
+					Default::default(),
+					parent_hash,
+					canonical_digest(),
+				);
+				let hash = header.hash();
+				if number == 0 {
+					genesis_hash = hash;
+				}
+				headers.insert(hash, header);
+				canonical.insert(number, hash);
+				parent_hash = hash;
+			}
+
+			let best_hash = canonical[&best];
+			let finalized_hash = canonical[&finalized];
+			Self {
+				seal_valid,
+				runtime_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+				info: sp_blockchain::Info {
+					best_hash,
+					best_number: best,
+					genesis_hash,
+					finalized_hash,
+					finalized_number: finalized,
+					finalized_state: None,
+					number_leaves: 1,
+					block_gap: None,
+				},
+				headers,
+				canonical,
+				header_query_error: false,
+			}
+		}
+
+		fn add_fork_block(&mut self, number: u32, parent_hash: H256, tag: u8) -> H256 {
+			let header = <TestHeader as HeaderT>::new(
+				number,
+				H256::repeat_byte(tag),
+				Default::default(),
+				parent_hash,
+				canonical_digest(),
+			);
+			let hash = header.hash();
+			self.headers.insert(hash, header);
+			hash
+		}
+
+		fn runtime_calls(&self) -> usize {
+			self.runtime_calls.load(std::sync::atomic::Ordering::SeqCst)
+		}
+	}
+
+	fn sealed_header_with_parent(number: u32, parent_hash: H256, digest: Digest) -> TestHeader {
+		<TestHeader as HeaderT>::new(
+			number,
+			Default::default(),
+			Default::default(),
+			parent_hash,
+			digest,
+		)
 	}
 
 	sp_api::mock_impl_runtime_apis! {
@@ -1076,6 +1303,7 @@ mod tests {
 				_block_hash: [u8; 32],
 				_nonce: [u8; 64],
 			) -> Result<(bool, U512), sp_api::ApiError> {
+				self.runtime_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 				self.seal_valid
 					.map(|valid| (valid, U512::one()))
 					.ok_or_else(|| sp_api::ApiError::UnknownBlock("no state".into()))
@@ -1093,6 +1321,70 @@ mod tests {
 		}
 	}
 
+	impl HeaderBackend<Block> for MockRuntimeApi {
+		fn header(&self, hash: H256) -> sp_blockchain::Result<Option<TestHeader>> {
+			if self.header_query_error {
+				return Err(sp_blockchain::Error::Backend("header read failed".into()));
+			}
+			Ok(self.headers.get(&hash).cloned())
+		}
+
+		fn info(&self) -> sp_blockchain::Info<Block> {
+			self.info.clone()
+		}
+
+		fn status(&self, hash: H256) -> sp_blockchain::Result<sp_blockchain::BlockStatus> {
+			if self.header_query_error {
+				return Err(sp_blockchain::Error::Backend("status read failed".into()));
+			}
+			Ok(if self.headers.contains_key(&hash) {
+				sp_blockchain::BlockStatus::InChain
+			} else {
+				sp_blockchain::BlockStatus::Unknown
+			})
+		}
+
+		fn number(&self, hash: H256) -> sp_blockchain::Result<Option<u32>> {
+			if self.header_query_error {
+				return Err(sp_blockchain::Error::Backend("number read failed".into()));
+			}
+			Ok(self.headers.get(&hash).map(|header| *header.number()))
+		}
+
+		fn hash(&self, number: u32) -> sp_blockchain::Result<Option<H256>> {
+			if self.header_query_error {
+				return Err(sp_blockchain::Error::Backend("hash read failed".into()));
+			}
+			Ok(self.canonical.get(&number).copied())
+		}
+	}
+
+	impl sp_blockchain::HeaderMetadata<Block> for MockRuntimeApi {
+		type Error = sp_blockchain::Error;
+
+		fn header_metadata(
+			&self,
+			hash: H256,
+		) -> sp_blockchain::Result<sp_blockchain::CachedHeaderMetadata<Block>> {
+			if self.header_query_error {
+				return Err(sp_blockchain::Error::Backend("metadata read failed".into()));
+			}
+			self.headers
+				.get(&hash)
+				.map(sp_blockchain::CachedHeaderMetadata::from)
+				.ok_or_else(|| sp_blockchain::Error::UnknownBlock(format!("{hash:?}")))
+		}
+
+		fn insert_header_metadata(
+			&self,
+			_hash: H256,
+			_header_metadata: sp_blockchain::CachedHeaderMetadata<Block>,
+		) {
+		}
+
+		fn remove_header_metadata(&self, _hash: H256) {}
+	}
+
 	fn verify_canonical(
 		seal_valid: Option<bool>,
 		local_wasm_overrides: bool,
@@ -1102,7 +1394,7 @@ mod tests {
 			sealed_header(canonical_digest()),
 		);
 		let verifier =
-			PowVerifier::new(Arc::new(MockRuntimeApi { seal_valid }), local_wasm_overrides);
+			PowVerifier::new(Arc::new(MockRuntimeApi::new(seal_valid)), local_wasm_overrides);
 		futures::executor::block_on(verifier.verify(params))
 	}
 
@@ -1173,11 +1465,158 @@ mod tests {
 			BlockOrigin::NetworkBroadcast,
 			sealed_header(digest),
 		);
-		let verifier = PowVerifier::new(Arc::new(MockRuntimeApi { seal_valid: Some(true) }), false);
+		let verifier = PowVerifier::new(Arc::new(MockRuntimeApi::new(Some(true))), false);
 		let err = futures::executor::block_on(verifier.verify(params))
 			.err()
 			.expect("a wrong-length seal must be rejected");
 		assert!(err.contains("64 bytes"), "expected the length rejection, got: {err}");
+	}
+
+	#[test]
+	fn verifier_rejects_old_finalized_parent_without_calling_runtime() {
+		let client = Arc::new(MockRuntimeApi::with_chain(10, 5, Some(true)));
+		let old_parent = client.canonical[&2];
+		let header = <TestHeader as HeaderT>::new(
+			3,
+			H256::repeat_byte(7),
+			Default::default(),
+			old_parent,
+			canonical_digest(),
+		);
+		let params = BlockImportParams::<TestBlock>::new(BlockOrigin::NetworkBroadcast, header);
+		let verifier = PowVerifier::new(Arc::clone(&client), false);
+
+		let err = futures::executor::block_on(verifier.verify(params))
+			.err()
+			.expect("block on old finalized parent must be rejected");
+		assert!(err.contains("finalized chain"), "unexpected error: {err}");
+		assert_eq!(client.runtime_calls(), 0);
+	}
+
+	#[test]
+	fn verifier_rejects_forged_height_on_finalized_parent_without_calling_runtime() {
+		let client = Arc::new(MockRuntimeApi::with_chain(10, 5, Some(true)));
+		let old_parent = client.canonical[&2];
+		let params = BlockImportParams::<TestBlock>::new(
+			BlockOrigin::NetworkBroadcast,
+			sealed_header_with_parent(11, old_parent, canonical_digest()),
+		);
+		let verifier = PowVerifier::new(Arc::clone(&client), false);
+
+		let err = futures::executor::block_on(verifier.verify(params))
+			.err()
+			.expect("block whose number skips past parent must be rejected");
+		assert!(err.contains("follow its parent"), "unexpected error: {err}");
+		assert_eq!(client.runtime_calls(), 0);
+	}
+
+	#[test]
+	fn verifier_rejects_non_finalized_sibling_and_dead_fork_without_calling_runtime() {
+		let mut mock = MockRuntimeApi::with_chain(10, 5, Some(true));
+		let pre_finalized = mock.canonical[&4];
+		let sibling = mock.add_fork_block(5, pre_finalized, 1);
+		let dead_fork = mock.add_fork_block(6, sibling, 2);
+		let client = Arc::new(mock);
+		let verifier = PowVerifier::new(Arc::clone(&client), false);
+
+		for (number, parent) in [(6, sibling), (7, dead_fork)] {
+			let params = BlockImportParams::<TestBlock>::new(
+				BlockOrigin::NetworkBroadcast,
+				sealed_header_with_parent(number, parent, canonical_digest()),
+			);
+			let err = futures::executor::block_on(verifier.verify(params))
+				.err()
+				.expect("block on non-finalized fork must be rejected");
+			assert!(err.contains("finalized chain"), "unexpected error: {err}");
+		}
+		assert_eq!(client.runtime_calls(), 0);
+	}
+
+	#[test]
+	fn verifier_accepts_finalized_canonical_and_live_fork_parents() {
+		let mut mock = MockRuntimeApi::with_chain(10, 5, Some(true));
+		let finalized = mock.canonical[&5];
+		let canonical_above = mock.canonical[&8];
+		let best = mock.canonical[&10];
+		let live_fork = mock.add_fork_block(9, canonical_above, 3);
+		let client = Arc::new(mock);
+		let verifier = PowVerifier::new(Arc::clone(&client), false);
+
+		for (number, parent) in [(6, finalized), (9, canonical_above), (11, best), (10, live_fork)]
+		{
+			let header = <TestHeader as HeaderT>::new(
+				number,
+				H256::repeat_byte(9),
+				Default::default(),
+				parent,
+				canonical_digest(),
+			);
+			let params = BlockImportParams::<TestBlock>::new(BlockOrigin::NetworkBroadcast, header);
+			futures::executor::block_on(verifier.verify(params))
+				.expect("block extending finalized chain must pass");
+		}
+		assert_eq!(client.runtime_calls(), 4);
+	}
+
+	#[test]
+	fn verifier_allows_gap_block_below_finality() {
+		let mut mock = MockRuntimeApi::with_chain(10, 10, Some(true));
+		mock.info.block_gap = Some(sp_blockchain::BlockGap {
+			start: 3,
+			end: 9,
+			gap_type: sp_blockchain::BlockGapType::MissingHeaderAndBody,
+		});
+		let parent = mock.canonical[&2];
+		let client = Arc::new(mock);
+		let verifier = PowVerifier::new(Arc::clone(&client), false);
+
+		let header = <TestHeader as HeaderT>::new(
+			3,
+			H256::repeat_byte(4),
+			Default::default(),
+			parent,
+			canonical_digest(),
+		);
+		let params = BlockImportParams::<TestBlock>::new(BlockOrigin::NetworkInitialSync, header);
+		futures::executor::block_on(verifier.verify(params))
+			.expect("gap-sync block must be allowed");
+		assert_eq!(client.runtime_calls(), 1);
+	}
+
+	#[test]
+	fn verifier_skips_runtime_call_when_block_already_in_chain() {
+		let client = Arc::new(MockRuntimeApi::with_chain(10, 5, Some(true)));
+		let existing_header = client.headers[&client.canonical[&3]].clone();
+		let params =
+			BlockImportParams::<TestBlock>::new(BlockOrigin::NetworkBroadcast, existing_header);
+		let verifier = PowVerifier::new(Arc::clone(&client), false);
+
+		futures::executor::block_on(verifier.verify(params))
+			.expect("already-imported block must not be rejected as bad");
+		assert_eq!(client.runtime_calls(), 0);
+	}
+
+	#[test]
+	fn verifier_leaves_header_query_failure_to_import_without_calling_runtime() {
+		let mut mock = MockRuntimeApi::with_chain(10, 5, Some(true));
+		let old_parent = mock.canonical[&2];
+		mock.header_query_error = true;
+		let client = Arc::new(mock);
+		let verifier = PowVerifier::new(Arc::clone(&client), false);
+
+		let params = BlockImportParams::<TestBlock>::new(
+			BlockOrigin::NetworkBroadcast,
+			sealed_header_with_parent(3, old_parent, canonical_digest()),
+		);
+		futures::executor::block_on(verifier.verify(params))
+			.expect("local header lookup error must not disconnect the peer");
+		assert_eq!(client.runtime_calls(), 0);
+	}
+
+	#[test]
+	fn unextendable_parent_errors_are_reported_as_invalid_block() {
+		assert!(reported_as_invalid_block(Error::NotInFinalizedChain));
+		assert!(reported_as_invalid_block(Error::ParentNumberMismatch));
 	}
 
 	fn is_invalid_block(error: &ConsensusError) -> bool {
