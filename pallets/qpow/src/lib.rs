@@ -16,6 +16,53 @@ mod benchmarking;
 pub mod weights;
 use weights::*;
 
+/// Damping constant `K` in `next = parent * exp((target - block_time) / (K * target))`.
+/// Matches Homestead's 1/2048 per-target step size.
+const DIFFICULTY_ADJUSTMENT_DIVISOR: u64 = 2048;
+
+/// Caps the per-block decrease exponent at `-MAX_DECREASE_STEPS / DIFFICULTY_ADJUSTMENT_DIVISOR`
+/// (~4.72%), matching Homestead's -99/2048 floor so long pauses cannot collapse difficulty in one
+/// block.
+const MAX_DECREASE_STEPS: u64 = 99;
+
+/// Fixed-point fractional scale (Q64) for evaluating `exp(x) - 1`.
+const FIXED_POINT_SHIFT: u32 = 64;
+const FIXED_POINT_ONE: u128 = 1u128 << FIXED_POINT_SHIFT;
+
+/// Upper bound on the truncation error (in Q64 ULPs) of `exp_minus_one_q64`.
+const EXP_SERIES_ERROR_ULPS: u128 = 16;
+
+/// Evaluates a lower bound on `(exp(x) - 1) * 2^64` for `x = exponent_q64 / 2^64`
+/// with `exponent_q64 < 2^60` (`x < 0.0625`).
+///
+/// Each Taylor term is truncated down and the series stops at order 12 (where `x^13 / 13! <
+/// 2^-88`), so the result undershoots the exact value by fewer than `EXP_SERIES_ERROR_ULPS` ULPs.
+fn exp_minus_one_q64(exponent_q64: u128) -> u128 {
+	let mut sum = exponent_q64;
+	let mut term = exponent_q64;
+	for order in 2u128..=12 {
+		term = ((term * exponent_q64) >> FIXED_POINT_SHIFT) / order;
+		if term == 0 {
+			break;
+		}
+		sum += term;
+	}
+	sum
+}
+
+/// Computes `floor(value * fraction_q64 / 2^64)` (or `ceil` when `round_up` is true)
+/// without overflowing `U512` for any `fraction_q64 < 2^60`.
+fn scale_q64(value: sp_core::U512, fraction_q64: u128, round_up: bool) -> sp_core::U512 {
+	let high_words = value >> FIXED_POINT_SHIFT;
+	let low_word = u128::from(value.low_u64());
+	let low_product = low_word * fraction_q64;
+	let has_remainder = (low_product & u128::from(u64::MAX)) != 0;
+	let low_scaled = (low_product >> FIXED_POINT_SHIFT) + u128::from(round_up && has_remainder);
+	high_words
+		.saturating_mul(sp_core::U512::from(fraction_q64))
+		.saturating_add(sp_core::U512::from(low_scaled))
+}
+
 #[frame_support::pallet]
 pub mod pallet {
 	use super::*;
@@ -34,10 +81,6 @@ pub mod pallet {
 	pub type WorkValue = U512;
 	pub type Timestamp = u64;
 	pub type BlockDuration = u64;
-
-	/// Lower bound (ms) on the author-controlled block time fed into the difficulty
-	/// retarget. Flooring can only lower the adjustment, so it can never stall the chain.
-	const MIN_RETARGET_BLOCK_TIME_MS: u64 = 500;
 
 	#[pallet::pallet]
 	pub struct Pallet<T>(_);
@@ -226,17 +269,14 @@ pub mod pallet {
 		}
 
 		/// Calculate new difficulty based on block time.
-		/// Uses the same formula as Ethereum PoW:
-		/// diff = parent_diff + (parent_diff / 2048) * max(1 - block_time / divisor, -99)
 		///
-		/// Homestead used 10s buckets (`Δt // 10`) with Geth's 15s future slack.
-		/// Scaling 10/12 keeps those buckets at a 12s target so a max-drift inflate
-		/// is a single -1 that forced +1 catch-up blocks repay (or overshoot).
-		/// Zones at a 12s target (10s divisor):
-		/// - < 10s: difficulty increases by 1/2048 (~0.05%)
-		/// - 10s to 20s: no change
-		/// - 20s to 30s: difficulty decreases by 1/2048
-		/// - etc, up to max decrease of 99/2048 (~4.8%)
+		/// Uses a continuous exponential retarget:
+		/// `next = parent * exp((target - block_time) / (2048 * target))`,
+		/// with the per-block decrease capped at `-99 / 2048` (~4.72%).
+		///
+		/// Because `exp(a) * exp(b) = exp(a + b)` and block intervals telescope across blocks,
+		/// total difficulty movement over any sequence depends only on elapsed time and block
+		/// count, preventing timestamp-shifting and bucket-rounding downward bias.
 		pub fn calculate_difficulty(
 			parent_difficulty: U512,
 			block_time_ms: u64,
@@ -244,29 +284,34 @@ pub mod pallet {
 		) -> U512 {
 			log::debug!(target: "qpow", "📊 Calculating new difficulty ---------------------------------------------");
 
-			// Floor the author-controlled block time so an implausibly small timestamp
-			// delta cannot steer the retarget.
-			let block_time_ms = block_time_ms.max(MIN_RETARGET_BLOCK_TIME_MS);
-
-			// Homestead divisor was 10s on a ~12-15s target. Keep that ratio:
-			// divisor = target * 10 / 12.
-			let divisor_ms = (target_time_ms * 10 / 12).max(1);
-			let time_factor = (block_time_ms / divisor_ms) as i64;
-			let adjustment = core::cmp::max(1i64 - time_factor, -99i64);
-
-			log::debug!(target: "qpow", "Block time: {}ms, divisor: {}ms, time_factor: {}, adjustment: {}", 
-				block_time_ms, divisor_ms, time_factor, adjustment);
-
-			// Difficulty increment = parent_diff / 2048
-			let increment = parent_difficulty / U512::from(2048u64);
-
-			// Calculate new difficulty
-			let new_difficulty = if adjustment >= 0 {
+			let new_difficulty = if target_time_ms == 0 || block_time_ms == target_time_ms {
 				parent_difficulty
-					.saturating_add(increment.saturating_mul(U512::from(adjustment as u64)))
 			} else {
-				let decrease = increment.saturating_mul(U512::from((-adjustment) as u64));
-				parent_difficulty.saturating_sub(decrease)
+				let denominator =
+					U512::from(target_time_ms) * U512::from(DIFFICULTY_ADJUSTMENT_DIVISOR);
+
+				if block_time_ms < target_time_ms {
+					let delta_ms = target_time_ms - block_time_ms;
+					let numerator = U512::from(delta_ms) << FIXED_POINT_SHIFT;
+					let exponent_q64 =
+						((numerator + denominator - U512::one()) / denominator).low_u128();
+					let increase_fraction_q64 =
+						exp_minus_one_q64(exponent_q64) + EXP_SERIES_ERROR_ULPS;
+					let increase = scale_q64(parent_difficulty, increase_fraction_q64, true);
+					parent_difficulty.saturating_add(increase)
+				} else {
+					let max_decrease_delta_ms =
+						U512::from(target_time_ms) * U512::from(MAX_DECREASE_STEPS);
+					let delta_ms =
+						U512::from(block_time_ms - target_time_ms).min(max_decrease_delta_ms);
+					let exponent_q64 = ((delta_ms << FIXED_POINT_SHIFT) / denominator).low_u128();
+					let expm1_q64 = exp_minus_one_q64(exponent_q64);
+					let drop_fraction_q64 = ((U512::from(expm1_q64) << FIXED_POINT_SHIFT) /
+						U512::from(FIXED_POINT_ONE + expm1_q64))
+					.low_u128();
+					let decrease = scale_q64(parent_difficulty, drop_fraction_q64, false);
+					parent_difficulty.saturating_sub(decrease)
+				}
 			};
 
 			// Apply min/max bounds

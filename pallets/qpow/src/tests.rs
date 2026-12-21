@@ -349,30 +349,24 @@ fn test_genesis_rejects_out_of_range_difficulty() {
 		.unwrap();
 }
 
-/// V12 audit fix (181438): the retarget floors the author-controlled block time,
-/// so an implausibly small timestamp delta cannot steer difficulty. The floor
-/// stays below the divisor at the production-scale target, so genuinely fast
-/// blocks still raise difficulty (the floor is a no-op there).
 #[test]
-fn test_retarget_floors_small_block_time() {
+fn test_small_block_time_adjustment_is_bounded_and_monotonic() {
 	new_test_ext().execute_with(|| {
+		const TARGET: u64 = 12_000;
 		let difficulty = U512::from(1_000_000u64);
 
-		// target 600ms -> divisor 500ms, equal to the 500ms floor: a sub-floor
-		// delta is clamped to the floor and yields no increase.
-		let target = 600u64;
-		let floored = QPow::calculate_difficulty(difficulty, 1, target);
-		let at_floor = QPow::calculate_difficulty(difficulty, 500, target);
-		assert_eq!(floored, at_floor, "sub-floor block time must be clamped to the floor");
-		assert_eq!(floored, difficulty, "floored delta must not raise difficulty");
+		let at_zero = QPow::calculate_difficulty(difficulty, 0, TARGET);
+		let at_100 = QPow::calculate_difficulty(difficulty, 100, TARGET);
+		let at_500 = QPow::calculate_difficulty(difficulty, 500, TARGET);
+		let at_target = QPow::calculate_difficulty(difficulty, TARGET, TARGET);
+		let at_slow = QPow::calculate_difficulty(difficulty, 2 * TARGET, TARGET);
 
-		// production-scale target: floor stays below the divisor, so fast blocks
-		// still increase difficulty.
-		let fast = QPow::calculate_difficulty(difficulty, 100, 12_000);
-		assert!(
-			fast > difficulty,
-			"fast blocks must still increase difficulty at production target"
-		);
+		assert!(at_zero <= difficulty + difficulty / U512::from(2000u64));
+		assert!(at_zero > at_100);
+		assert!(at_100 > at_500);
+		assert!(at_500 > at_target);
+		assert_eq!(at_target, difficulty);
+		assert!(at_target > at_slow);
 	});
 }
 
@@ -514,4 +508,190 @@ fn max_timestamp_drift_does_not_bias_difficulty_down() {
 			attacked
 		);
 	});
+}
+
+#[test]
+fn deltas_of_30s_and_above_do_not_bias_difficulty_down() {
+	new_test_ext().execute_with(|| {
+		const TARGET: u64 = 12_000;
+		let start = U512::from(100_000_000_000u64);
+		let run = |mut difficulty: U512, deltas: &[u64]| {
+			for &delta in deltas {
+				difficulty = QPow::calculate_difficulty(difficulty, delta, TARGET);
+			}
+			difficulty
+		};
+
+		// 30s delta followed by forced MinimumPeriod catch-up and wall-clock return.
+		let honest_30s = run(start, &[TARGET, TARGET, TARGET]);
+		let attacked_30s = run(start, &[30_000, 100, 5_900]);
+		assert!(
+			attacked_30s >= honest_30s,
+			"30s delta cycle must not book a deficit: honest {}, attacked {}",
+			honest_30s,
+			attacked_30s
+		);
+
+		// 100 repeated cycles of a 60s delta repaid over forced 100ms catch-up blocks.
+		let mut attacked_60s = start;
+		for _ in 0..100 {
+			attacked_60s = run(attacked_60s, &[60_000, 100, 100, 100, 100, 11_600]);
+		}
+		assert!(
+			attacked_60s >= start,
+			"repeated 60s cycles must not walk difficulty down: start {}, attacked {}",
+			start,
+			attacked_60s
+		);
+
+		// Real 15s wait + 15s drift (30s) vs honest [15s, 12s, 12s] (same 39s total).
+		let honest_wait_15 = run(start, &[15_000, 12_000, 12_000]);
+		let attacked_wait_15 = run(start, &[30_000, 100, 8_900]);
+		assert!(attacked_wait_15 + U512::from(3u64) >= honest_wait_15);
+		assert!(honest_wait_15 + U512::from(3u64) >= attacked_wait_15);
+
+		// Real 45s wait + 15s drift (60s) vs honest [45s, 16s, 12s] (same 73s total).
+		let honest_wait_45 = run(start, &[45_000, 16_000, 12_000]);
+		let attacked_wait_45 = run(start, &[60_000, 1_000, 12_000]);
+		assert!(attacked_wait_45 + U512::from(3u64) >= honest_wait_45);
+		assert!(honest_wait_45 + U512::from(3u64) >= attacked_wait_45);
+	});
+}
+
+#[test]
+fn backdated_and_mixed_timestamps_do_not_bias_difficulty_down() {
+	new_test_ext().execute_with(|| {
+		const TARGET: u64 = 12_000;
+		let start = U512::from(100_000_000_000u64);
+		let run = |mut difficulty: U512, deltas: &[u64]| {
+			for &delta in deltas {
+				difficulty = QPow::calculate_difficulty(difficulty, delta, TARGET);
+			}
+			difficulty
+		};
+
+		// Backdating an attacker block to MinimumPeriod (100ms) forces the next honest
+		// block to book the combined elapsed time without creating a downward deficit.
+		let honest_pair = run(start, &[16_000, 15_000]);
+		let backdated_pair = run(start, &[100, 30_900]);
+		assert!(backdated_pair + U512::from(2u64) >= honest_pair);
+		assert!(honest_pair + U512::from(2u64) >= backdated_pair);
+
+		let honest_quad = run(start, &[18_000, 18_000, 18_000, 18_000]);
+		let backdated_quad = run(start, &[100, 100, 100, 71_700]);
+		assert!(backdated_quad + U512::from(4u64) >= honest_quad);
+		assert!(honest_quad + U512::from(4u64) >= backdated_quad);
+
+		// Mixed backdating + future drift summing to 4 * TARGET.
+		let mixed = run(start, &[100, 38_900, 100, 8_900]);
+		assert!(
+			mixed >= start,
+			"mixed backdate and future drift must not walk difficulty down: start {}, mixed {}",
+			start,
+			mixed
+		);
+	});
+}
+
+#[test]
+fn sustained_future_drift_has_no_cumulative_downward_bias() {
+	new_test_ext().execute_with(|| {
+		const TARGET: u64 = 12_000;
+		const DRIFT: u64 = 15_000;
+		const MIN_PERIOD: u64 = 100;
+		// Ten varied block intervals whose average equals TARGET (12_000ms).
+		const PATTERN: [u64; 10] =
+			[11_000, 9_000, 18_000, 5_000, 22_000, 7_000, 15_000, 3_000, 19_000, 11_000];
+
+		let start = U512::from(100_000_000_000u64);
+		let mut honest_difficulty = start;
+		let mut attacked_difficulty = start;
+		let mut wall_clock = 1_000_000u64;
+		let mut honest_timestamp = wall_clock;
+		let mut attacked_timestamp = wall_clock;
+
+		// 120 blocks with 1/3 attacker blocks stamping +15s, plus 2 trailing honest blocks
+		// so wall clock catches up to any remaining future drift.
+		let total_blocks = 122usize;
+		for index in 0..total_blocks {
+			let gap = if index < 120 { PATTERN[index % PATTERN.len()] } else { TARGET };
+			wall_clock += gap;
+
+			let next_honest = wall_clock.max(honest_timestamp + MIN_PERIOD);
+			honest_difficulty = QPow::calculate_difficulty(
+				honest_difficulty,
+				next_honest - honest_timestamp,
+				TARGET,
+			);
+			honest_timestamp = next_honest;
+
+			let is_attacker = index < 120 && index.is_multiple_of(3);
+			let next_attacked = if is_attacker {
+				(wall_clock + DRIFT).max(attacked_timestamp + MIN_PERIOD)
+			} else {
+				wall_clock.max(attacked_timestamp + MIN_PERIOD)
+			};
+			attacked_difficulty = QPow::calculate_difficulty(
+				attacked_difficulty,
+				next_attacked - attacked_timestamp,
+				TARGET,
+			);
+			attacked_timestamp = next_attacked;
+		}
+
+		assert_eq!(attacked_timestamp, honest_timestamp);
+		assert!(honest_difficulty >= start);
+		assert!(attacked_difficulty >= start);
+		assert!(attacked_difficulty + U512::from(total_blocks as u64) >= honest_difficulty);
+		assert!(honest_difficulty + U512::from(total_blocks as u64) >= attacked_difficulty);
+	});
+}
+
+#[test]
+fn single_block_decrease_is_capped_and_extremes_do_not_overflow() {
+	new_test_ext().execute_with(|| {
+		const TARGET: u64 = 12_000;
+		let start = U512::from(100_000_000u64);
+
+		let at_cap = QPow::calculate_difficulty(start, 100 * TARGET, TARGET);
+		let beyond_cap = QPow::calculate_difficulty(start, 1_000_000_000, TARGET);
+		assert_eq!(at_cap, beyond_cap, "single-block decrease must cap at 99 target periods");
+		assert!(at_cap > start * U512::from(95u64) / U512::from(100u64));
+		assert!(at_cap < start * U512::from(96u64) / U512::from(100u64));
+
+		assert_eq!(QPow::calculate_difficulty(U512::MAX, 0, TARGET), U512::MAX);
+		assert!(QPow::calculate_difficulty(U512::MAX, 100 * TARGET, TARGET) < U512::MAX);
+		assert_eq!(QPow::calculate_difficulty(start, 100, 0), start);
+	});
+}
+
+#[test]
+fn on_finalize_timestamp_retarget_is_unbiased() {
+	let target = <Test as Config>::TargetBlockTime::get();
+
+	let honest = new_test_ext().execute_with(|| {
+		run_block(1, target);
+		run_block(2, 2 * target);
+		run_block(3, 3 * target);
+		run_block(4, 4 * target);
+		QPow::get_difficulty()
+	});
+
+	let attacked = new_test_ext().execute_with(|| {
+		run_block(1, target);
+		// 2.5 * target delta (equivalent to 30s at a 12s target), then MinimumPeriod
+		// catch-up (100ms), then wall-clock return with identical total elapsed time.
+		run_block(2, target + 2_500);
+		run_block(3, target + 2_600);
+		run_block(4, 4 * target);
+		QPow::get_difficulty()
+	});
+
+	assert_eq!(honest, U512::from(1_000_000u64));
+	assert!(
+		attacked >= honest,
+		"on_finalize retarget must not book a deficit: honest {}, attacked {}",
+		honest,
+		attacked
+	);
 }
