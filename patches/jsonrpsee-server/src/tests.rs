@@ -295,6 +295,78 @@ async fn ws_inactivity_timeout_fires_while_all_call_permits_are_occupied() {
 }
 
 #[tokio::test]
+async fn ws_inactivity_timeout_fires_with_full_ingress_queue() {
+	let entered = Arc::new(AtomicUsize::new(0));
+	let release = Arc::new(Notify::new());
+
+	let mut module = RpcModule::new(());
+	let entered_clone = entered.clone();
+	let release_clone = release.clone();
+	module
+		.register_async_method("hold", move |_, _, _| {
+			let entered = entered_clone.clone();
+			let release = release_clone.clone();
+			async move {
+				entered.fetch_add(1, Ordering::SeqCst);
+				release.notified().await;
+				"ok"
+			}
+		})
+		.unwrap();
+
+	const INGRESS_CAP: usize = 4;
+	let server = ServerBuilder::default()
+		.max_connections(1)
+		.set_message_buffer_capacity(INGRESS_CAP as u32)
+		.enable_ws_ping(
+			PingConfig::new()
+				.ping_interval(Duration::from_millis(50))
+				.inactive_limit(Duration::from_millis(100))
+				.max_failures(1),
+		)
+		.build("127.0.0.1:0")
+		.await
+		.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let (mut tx1, rx1) = connect_ws(addr).await;
+	// Occupy all in-flight permits, fill the bounded ingress queue, and leave extra requests behind it.
+	for id in 0..(MAX_IN_FLIGHT_CALLS_PER_CONN + INGRESS_CAP + 2) {
+		let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"hold"}}"#);
+		tx1.send_text(req).await.unwrap();
+	}
+	tx1.flush().await.unwrap();
+
+	tokio::time::timeout(Duration::from_secs(2), async {
+		while entered.load(Ordering::SeqCst) < MAX_IN_FLIGHT_CALLS_PER_CONN {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("all call permits should be occupied");
+
+	// Even with ingress reads suppressed at queue capacity, the read-pause deadline must expire the
+	// blocked session and free its connection slot.
+	let client2 = tokio::time::timeout(Duration::from_secs(2), async {
+		loop {
+			if let Some(conn) = try_connect_ws(addr).await {
+				break conn;
+			}
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+	})
+	.await
+	.expect("full-ingress-queue blocked session should expire and release its slot");
+
+	release.notify_waiters();
+	drop(client2);
+	drop((tx1, rx1));
+	handle.stop().unwrap();
+	handle.stopped().await;
+}
+
+#[tokio::test]
 async fn ws_disconnect_releases_slot_while_all_call_permits_are_occupied() {
 	let entered = Arc::new(AtomicUsize::new(0));
 	let release = Arc::new(Notify::new());
@@ -353,8 +425,7 @@ async fn ws_disconnect_releases_slot_while_all_call_permits_are_occupied() {
 	handle.stopped().await;
 }
 
-#[tokio::test]
-async fn ws_inactivity_timeout_fires_during_outbound_backpressure() {
+async fn assert_silent_backpressured_client_expires(message_buffer_capacity: u32) {
 	let payload = Arc::new("c".repeat(512 * 1024));
 	let mut module = RpcModule::new(());
 	module.register_method("big_reply", move |_, _, _| (*payload).clone()).unwrap();
@@ -362,7 +433,7 @@ async fn ws_inactivity_timeout_fires_during_outbound_backpressure() {
 	let server = ServerBuilder::default()
 		.max_connections(1)
 		.max_response_body_size(1024 * 1024)
-		.set_message_buffer_capacity(64)
+		.set_message_buffer_capacity(message_buffer_capacity)
 		.enable_ws_ping(
 			PingConfig::new()
 				.ping_interval(Duration::from_millis(50))
@@ -399,6 +470,12 @@ async fn ws_inactivity_timeout_fires_during_outbound_backpressure() {
 	drop((tx1, rx1));
 	handle.stop().unwrap();
 	handle.stopped().await;
+}
+
+#[tokio::test]
+async fn ws_inactivity_timeout_fires_during_outbound_backpressure() {
+	assert_silent_backpressured_client_expires(64).await;
+	assert_silent_backpressured_client_expires(4).await;
 }
 
 #[tokio::test]

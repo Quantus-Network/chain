@@ -251,7 +251,7 @@ struct ReadMonitor<T> {
 	pending_bytes: usize,
 	max_pending_frames: usize,
 	max_pending_bytes: usize,
-	read_paused: bool,
+	read_paused_since: Option<tokio::time::Instant>,
 }
 
 impl<T> ReadMonitor<T> {
@@ -280,7 +280,7 @@ impl<T> ReadMonitor<T> {
 			pending_bytes: 0,
 			max_pending_frames: max_pending_frames.max(1),
 			max_pending_bytes: max_pending_bytes.max(1),
-			read_paused: false,
+			read_paused_since: None,
 		}
 	}
 
@@ -288,15 +288,17 @@ impl<T> ReadMonitor<T> {
 		self.pending_frames.len() < self.max_pending_frames && self.pending_bytes < self.max_pending_bytes
 	}
 
-	fn sync_read_pause(&mut self) -> bool {
-		let can_read = self.can_read_more();
-		if can_read && self.read_paused {
-			self.read_paused = false;
-			self.last_active = Instant::now();
-		} else if !can_read {
-			self.read_paused = true;
+	fn sync_read_pause(&mut self) -> (bool, Option<tokio::time::Instant>) {
+		if self.can_read_more() {
+			if self.read_paused_since.take().is_some() {
+				self.last_active = Instant::now();
+			}
+			(true, None)
+		} else {
+			let paused_since = *self.read_paused_since.get_or_insert_with(tokio::time::Instant::now);
+			let deadline = self.ping_config.map(|p| paused_since + p.inactive_limit.max(p.ping_interval));
+			(false, deadline)
 		}
-		can_read
 	}
 
 	fn push_pending(&mut self, frame: Result<Vec<u8>, SokettoError>) {
@@ -311,9 +313,13 @@ impl<T> ReadMonitor<T> {
 		if let Ok(data) = &frame {
 			self.pending_bytes = self.pending_bytes.saturating_sub(data.len());
 		}
-		if self.read_paused && self.can_read_more() {
-			self.read_paused = false;
-			self.last_active = Instant::now();
+		if self.read_paused_since.is_some() {
+			if self.can_read_more() {
+				self.read_paused_since = None;
+				self.last_active = Instant::now();
+			} else {
+				self.read_paused_since = Some(tokio::time::Instant::now());
+			}
 		}
 		Some(frame)
 	}
@@ -389,7 +395,13 @@ where
 	tokio::pin!(capacity_fut);
 
 	loop {
-		let can_read = monitor.sync_read_pause();
+		let (can_read, pause_deadline) = monitor.sync_read_pause();
+		let pause_sleep = async {
+			match pause_deadline {
+				Some(deadline) => tokio::time::sleep_until(deadline).await,
+				None => std::future::pending().await,
+			}
+		};
 
 		tokio::select! {
 			biased;
@@ -398,6 +410,13 @@ where
 				Some(permit) => return ReadCapacity::Ready(permit),
 				None => return ReadCapacity::ConnectionClosed,
 			},
+			_ = pause_sleep, if pause_deadline.is_some() => {
+				tracing::debug!(
+					target: LOG_TARGET,
+					"WS ingress queue stayed full past read-pause deadline; closing connection",
+				);
+				return ReadCapacity::ConnectionClosed;
+			}
 			item = monitor.ws_stream.next(), if can_read => match item {
 				None | Some(Err(SokettoError::Closed)) => return ReadCapacity::ConnectionClosed,
 				Some(Ok(Incoming::Pong)) => {
@@ -760,7 +779,7 @@ where
 		};
 	}
 
-	monitor.sync_read_pause();
+	let _ = monitor.sync_read_pause();
 
 	loop {
 		tokio::select! {
