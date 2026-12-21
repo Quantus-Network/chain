@@ -437,7 +437,7 @@ fn append_pending_wormhole_transfer(from: &AccountId, to: &AccountId, amount: Ba
 }
 
 /// [`frame_system::OnEvent`] observer that captures native balance credits into
-/// [`PENDING_WORMHOLE_TRANSFERS_KEY`] synchronously as events are deposited,
+/// an ephemeral per-extrinsic overlay buffer synchronously as events are deposited,
 /// eliminating any post-dispatch scan of `frame_system::Events`.
 pub struct WormholeTransferEventObserver;
 
