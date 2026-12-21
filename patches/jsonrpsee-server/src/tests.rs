@@ -42,6 +42,23 @@ async fn connect_ws(
 	try_connect_ws(addr).await.expect("expected accepted WebSocket handshake")
 }
 
+/// Drains a `soketto::Receiver` from a single task so tests can apply negative timeouts
+/// via cancellation-safe channel receives without dropping `receive_data` mid-frame.
+fn spawn_ws_reader(
+	mut rx: soketto::Receiver<BufReader<BufWriter<tokio_util::compat::Compat<TcpStream>>>>,
+) -> tokio::sync::mpsc::UnboundedReceiver<Vec<u8>> {
+	let (tx, msg_rx) = tokio::sync::mpsc::unbounded_channel();
+	tokio::spawn(async move {
+		let mut buf = Vec::new();
+		while rx.receive_data(&mut buf).await.is_ok() {
+			if tx.send(std::mem::take(&mut buf)).is_err() {
+				break;
+			}
+		}
+	});
+	msg_rx
+}
+
 #[tokio::test]
 async fn ws_in_flight_calls_are_capped_per_connection() {
 	let active = Arc::new(AtomicUsize::new(0));
@@ -954,14 +971,13 @@ async fn ws_batched_unsubscribe_admission_respects_batch_config_and_rejects_mixe
 	let addr = server.local_addr().unwrap();
 	let handle = server.start(module);
 
-	let (mut tx, mut rx) = connect_ws(addr).await;
-	let mut buf = Vec::new();
+	let (mut tx, rx) = connect_ws(addr).await;
+	let mut rx = spawn_ws_reader(rx);
 	let mut sub_ids = Vec::new();
 	for id in 1..=4 {
 		tx.send_text(format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"sub_hold"}}"#)).await.unwrap();
 		tx.flush().await.unwrap();
-		buf.clear();
-		rx.receive_data(&mut buf).await.unwrap();
+		let buf = rx.recv().await.unwrap();
 		let accept: serde_json::Value = serde_json::from_slice(&buf).unwrap();
 		sub_ids.push(accept["result"].clone());
 	}
@@ -985,8 +1001,7 @@ async fn ws_batched_unsubscribe_admission_respects_batch_config_and_rejects_mixe
 	tx.send_text(single_batch).await.unwrap();
 	tx.flush().await.unwrap();
 
-	buf.clear();
-	tokio::time::timeout(Duration::from_secs(2), rx.receive_data(&mut buf))
+	let buf = tokio::time::timeout(Duration::from_secs(2), rx.recv())
 		.await
 		.expect("1-element unsubscribe batch should not be blocked by occupied call permits")
 		.unwrap();
@@ -1001,8 +1016,7 @@ async fn ws_batched_unsubscribe_admission_respects_batch_config_and_rejects_mixe
 	tx.send_text(pair_batch).await.unwrap();
 	tx.flush().await.unwrap();
 
-	buf.clear();
-	tokio::time::timeout(Duration::from_secs(2), rx.receive_data(&mut buf))
+	let buf = tokio::time::timeout(Duration::from_secs(2), rx.recv())
 		.await
 		.expect("2-element unsubscribe batch within Limit(2) should not be blocked")
 		.unwrap();
@@ -1036,8 +1050,7 @@ async fn ws_batched_unsubscribe_admission_respects_batch_config_and_rejects_mixe
 	tx.send_text(oversized_batch).await.unwrap();
 	tx.flush().await.unwrap();
 
-	buf.clear();
-	let unexpected = tokio::time::timeout(Duration::from_millis(150), rx.receive_data(&mut buf)).await;
+	let unexpected = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await;
 	assert!(unexpected.is_err(), "mixed and oversized batches must wait for ordinary call permits");
 
 	// Releasing blocked calls allows the queued mixed and oversized batches to complete normally.
@@ -1047,8 +1060,7 @@ async fn ws_batched_unsubscribe_admission_respects_batch_config_and_rejects_mixe
 	let mut saw_oversized_err = false;
 	tokio::time::timeout(Duration::from_secs(2), async {
 		while saw_holds < IN_FLIGHT_CAP as usize || !saw_mixed || !saw_oversized_err {
-			buf.clear();
-			rx.receive_data(&mut buf).await.unwrap();
+			let buf = rx.recv().await.unwrap();
 			let val: serde_json::Value = serde_json::from_slice(&buf).unwrap();
 			if val.is_array() {
 				assert_eq!(
@@ -1110,11 +1122,11 @@ async fn ws_batched_unsubscribe_does_not_bypass_when_batching_disabled() {
 	let addr = server.local_addr().unwrap();
 	let handle = server.start(module);
 
-	let (mut tx, mut rx) = connect_ws(addr).await;
+	let (mut tx, rx) = connect_ws(addr).await;
+	let mut rx = spawn_ws_reader(rx);
 	tx.send_text(r#"{"jsonrpc":"2.0","id":1,"method":"sub_hold"}"#).await.unwrap();
 	tx.flush().await.unwrap();
-	let mut buf = Vec::new();
-	rx.receive_data(&mut buf).await.unwrap();
+	let buf = rx.recv().await.unwrap();
 	let sub_id = serde_json::from_slice::<serde_json::Value>(&buf).unwrap()["result"].clone();
 
 	for id in 10..(10 + IN_FLIGHT_CAP) {
@@ -1135,8 +1147,7 @@ async fn ws_batched_unsubscribe_does_not_bypass_when_batching_disabled() {
 	tx.send_text(disabled_batch).await.unwrap();
 	tx.flush().await.unwrap();
 
-	buf.clear();
-	let unexpected = tokio::time::timeout(Duration::from_millis(150), rx.receive_data(&mut buf)).await;
+	let unexpected = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await;
 	assert!(unexpected.is_err(), "disabled batch must not bypass call permits");
 
 	// Single-request unsubscribe still bypasses normally.
@@ -1144,8 +1155,7 @@ async fn ws_batched_unsubscribe_does_not_bypass_when_batching_disabled() {
 	tx.send_text(single_unsub).await.unwrap();
 	tx.flush().await.unwrap();
 
-	buf.clear();
-	tokio::time::timeout(Duration::from_secs(2), rx.receive_data(&mut buf))
+	let buf = tokio::time::timeout(Duration::from_secs(2), rx.recv())
 		.await
 		.expect("single unsubscribe should still bypass when batching is disabled")
 		.unwrap();
@@ -1157,8 +1167,7 @@ async fn ws_batched_unsubscribe_does_not_bypass_when_batching_disabled() {
 	let mut saw_disabled_err = false;
 	tokio::time::timeout(Duration::from_secs(2), async {
 		while saw_holds < IN_FLIGHT_CAP as usize || !saw_disabled_err {
-			buf.clear();
-			rx.receive_data(&mut buf).await.unwrap();
+			let buf = rx.recv().await.unwrap();
 			let val: serde_json::Value = serde_json::from_slice(&buf).unwrap();
 			if val.get("result") == Some(&serde_json::json!("held")) {
 				saw_holds += 1;
