@@ -14,8 +14,9 @@
 #   enforce `PingConfig` write-stall and drain deadlines in `send_task`.
 # - src/transport/http.rs, src/server.rs, src/utils.rs: keep the HTTP
 #   `ConnectionState` permit alive across chunked response streaming, enforce
-#   HTTP/1.1 header/body/write-stall timeouts and bounded graceful shutdown
-#   drains, and configure HTTP/2 `max_concurrent_streams` (default 100,
+#   HTTP/1.1 header/body/write-stall timeouts, HTTP/2 per-response progress
+#   deadlines across all HTTP serving entry points, and bounded graceful
+#   shutdown drains, and configure HTTP/2 `max_concurrent_streams` (default 100,
 #   configurable) and keep-alive timeouts on `hyper_util::server::conn::auto::Builder`.
 [package]
 authors = [

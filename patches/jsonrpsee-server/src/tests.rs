@@ -1054,3 +1054,293 @@ async fn http1_stalled_reader_releases_connection_permit_and_does_not_hang_shutd
 
 	drop((stalled_stream, stalled_stream2));
 }
+
+fn h2_encode_frame(frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+	let len = payload.len();
+	let mut frame = Vec::with_capacity(9 + len);
+	frame.push(((len >> 16) & 0xff) as u8);
+	frame.push(((len >> 8) & 0xff) as u8);
+	frame.push((len & 0xff) as u8);
+	frame.push(frame_type);
+	frame.push(flags);
+	frame.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+	frame.extend_from_slice(payload);
+	frame
+}
+
+async fn h2_read_frame(stream: &mut TcpStream) -> std::io::Result<(u8, u8, u32, Vec<u8>)> {
+	let mut header = [0u8; 9];
+	stream.read_exact(&mut header).await?;
+	let payload_len = ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | (header[2] as usize);
+	let frame_type = header[3];
+	let flags = header[4];
+	let stream_id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+	let mut payload = vec![0u8; payload_len];
+	stream.read_exact(&mut payload).await?;
+	Ok((frame_type, flags, stream_id, payload))
+}
+
+fn h2_post_json_rpc_headers() -> Vec<u8> {
+	let mut hpack = Vec::new();
+	hpack.push(0x83); // :method: POST
+	hpack.push(0x86); // :scheme: http
+	hpack.push(0x84); // :path: /
+	hpack.push(0x01); // :authority (static index 1, literal without indexing)
+	hpack.push(9);
+	hpack.extend_from_slice(b"localhost");
+	hpack.push(0x00); // literal without indexing, new name
+	hpack.push(12);
+	hpack.extend_from_slice(b"content-type");
+	hpack.push(16);
+	hpack.extend_from_slice(b"application/json");
+	hpack
+}
+
+async fn h2_send_post_request(stream: &mut TcpStream, initial_window_size: Option<u32>, body: &[u8]) {
+	stream.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+	let mut settings_payload = Vec::new();
+	if let Some(window) = initial_window_size {
+		settings_payload.extend_from_slice(&0x0004u16.to_be_bytes());
+		settings_payload.extend_from_slice(&window.to_be_bytes());
+	}
+	stream.write_all(&h2_encode_frame(0x04, 0x00, 0, &settings_payload)).await.unwrap();
+	let headers = h2_post_json_rpc_headers();
+	stream.write_all(&h2_encode_frame(0x01, 0x04, 1, &headers)).await.unwrap();
+	stream.write_all(&h2_encode_frame(0x00, 0x01, 1, body)).await.unwrap();
+	stream.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn http2_normal_request_completes_under_response_progress_tracker() {
+	let mut module = RpcModule::new(());
+	module.register_method("h2_reply", |_, _, _| "h2-payload").unwrap();
+
+	let server = ServerBuilder::default()
+		.set_http_write_timeout(Duration::from_millis(500))
+		.build("127.0.0.1:0")
+		.await
+		.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let mut stream = TcpStream::connect(addr).await.unwrap();
+	h2_send_post_request(&mut stream, None, br#"{"jsonrpc":"2.0","id":1,"method":"h2_reply"}"#).await;
+
+	let mut saw_headers = false;
+	let mut response_body = Vec::new();
+	tokio::time::timeout(Duration::from_secs(2), async {
+		loop {
+			let (frame_type, flags, stream_id, payload) = h2_read_frame(&mut stream).await.unwrap();
+			match frame_type {
+				0x04 if flags & 0x01 == 0 => {
+					stream.write_all(&h2_encode_frame(0x04, 0x01, 0, &[])).await.unwrap();
+					stream.flush().await.unwrap();
+				}
+				0x06 if flags & 0x01 == 0 => {
+					stream.write_all(&h2_encode_frame(0x06, 0x01, 0, &payload)).await.unwrap();
+					stream.flush().await.unwrap();
+				}
+				0x01 if stream_id == 1 => {
+					saw_headers = true;
+				}
+				0x00 if stream_id == 1 => {
+					response_body.extend_from_slice(&payload);
+					if flags & 0x01 != 0 {
+						break;
+					}
+				}
+				_ => {}
+			}
+		}
+	})
+	.await
+	.expect("normal HTTP/2 JSON-RPC request should complete");
+
+	assert!(saw_headers, "expected HTTP/2 HEADERS on stream 1");
+	let text = String::from_utf8(response_body).unwrap();
+	assert!(text.contains(r#""result":"h2-payload""#), "unexpected HTTP/2 body: {text}");
+
+	drop(stream);
+	handle.stop().unwrap();
+	handle.stopped().await;
+}
+
+#[tokio::test]
+async fn http2_stalled_flow_control_expires_and_releases_connection_permit() {
+	let mut module = RpcModule::new(());
+	module.register_method("h2_reply", |_, _, _| "h2-payload").unwrap();
+	module.register_method("small_http", |_, _, _| "ok").unwrap();
+
+	let server = ServerBuilder::default()
+		.max_connections(1)
+		.set_http_write_timeout(Duration::from_millis(200))
+		.build("127.0.0.1:0")
+		.await
+		.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	// Advertise SETTINGS_INITIAL_WINDOW_SIZE = 0 so Hyper's H2Stream parks in
+	// `SendStream::poll_capacity` while holding `ChunkedGuardBody` and its sole permit.
+	let mut h2_stream = TcpStream::connect(addr).await.unwrap();
+	h2_send_post_request(&mut h2_stream, Some(0), br#"{"jsonrpc":"2.0","id":1,"method":"h2_reply"}"#).await;
+
+	// Wait for HEADERS on stream 1 while keeping the socket drained and answering PINGs.
+	tokio::time::timeout(Duration::from_secs(2), async {
+		loop {
+			let (frame_type, flags, stream_id, payload) = h2_read_frame(&mut h2_stream).await.unwrap();
+			match frame_type {
+				0x04 if flags & 0x01 == 0 => {
+					h2_stream.write_all(&h2_encode_frame(0x04, 0x01, 0, &[])).await.unwrap();
+					h2_stream.flush().await.unwrap();
+				}
+				0x06 if flags & 0x01 == 0 => {
+					h2_stream.write_all(&h2_encode_frame(0x06, 0x01, 0, &payload)).await.unwrap();
+					h2_stream.flush().await.unwrap();
+				}
+				0x01 if stream_id == 1 => break,
+				_ => {}
+			}
+		}
+	})
+	.await
+	.expect("server should send HTTP/2 HEADERS before stalling on flow control");
+
+	// Never send WINDOW_UPDATE; exchange a live PING while continuing to answer any
+	// PING/SETTINGS frames until the response-progress deadline expires and closes
+	// the stalled HTTP/2 connection.
+	let _ = h2_stream.write_all(&h2_encode_frame(0x06, 0x00, 0, b"keepaliv")).await;
+	let _ = h2_stream.flush().await;
+	tokio::time::timeout(Duration::from_secs(2), async {
+		loop {
+			match h2_read_frame(&mut h2_stream).await {
+				Ok((0x04, flags, _, _)) if flags & 0x01 == 0 => {
+					let _ = h2_stream.write_all(&h2_encode_frame(0x04, 0x01, 0, &[])).await;
+					let _ = h2_stream.flush().await;
+				}
+				Ok((0x06, flags, _, payload)) if flags & 0x01 == 0 => {
+					let _ = h2_stream.write_all(&h2_encode_frame(0x06, 0x01, 0, &payload)).await;
+					let _ = h2_stream.flush().await;
+				}
+				Ok((0x00, _, 1, payload)) => {
+					assert!(payload.is_empty(), "unexpected non-empty DATA frame under zero flow-control window");
+				}
+				Ok(_) => {}
+				Err(_) => break,
+			}
+		}
+	})
+	.await
+	.expect("stalled HTTP/2 connection should close once the response-progress deadline expires");
+
+	// Verify the shared `max_connections(1)` permit was released for unrelated requests.
+	let small_body = r#"{"jsonrpc":"2.0","id":2,"method":"small_http"}"#;
+	let small_req = format!(
+		"POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{small_body}",
+		small_body.len()
+	);
+	let ok_response = tokio::time::timeout(Duration::from_secs(2), async {
+		loop {
+			let mut stream = TcpStream::connect(addr).await.unwrap();
+			stream.write_all(small_req.as_bytes()).await.unwrap();
+			let mut resp = Vec::new();
+			if stream.read_to_end(&mut resp).await.is_ok() {
+				let text = String::from_utf8_lossy(&resp);
+				if text.starts_with("HTTP/1.1 200") && text.contains(r#""result":"ok""#) {
+					break text.into_owned();
+				}
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("shared connection permit must be released after HTTP/2 response stall expiry");
+	assert!(ok_response.contains(r#""result":"ok""#));
+
+	drop(h2_stream);
+	handle.stop().unwrap();
+	handle.stopped().await;
+}
+
+#[derive(Clone)]
+struct GuardedResponseService {
+	conn: Arc<std::sync::Mutex<Option<ConnectionState>>>,
+}
+
+impl hyper::service::Service<crate::HttpRequest<hyper::body::Incoming>> for GuardedResponseService {
+	type Response = HttpResponse;
+	type Error = std::convert::Infallible;
+	type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+	fn call(&self, _req: crate::HttpRequest<hyper::body::Incoming>) -> Self::Future {
+		let conn = self.conn.lock().unwrap().take().expect("single test request");
+		let rp = HttpResponse::new(HttpBody::from("x".repeat(4096)));
+		std::future::ready(Ok(attach_connection_guard(rp, conn)))
+	}
+}
+
+#[tokio::test]
+async fn serve_hyper_connection_cancels_stalled_http2_response_and_releases_guard() {
+	let guard = ConnectionGuard::new(1);
+	let permit = guard.try_acquire().unwrap();
+	let (stop_handle, _server_handle) = crate::stop_channel();
+	let conn_state = ConnectionState::new(stop_handle.clone(), 1, permit);
+	let service = GuardedResponseService { conn: Arc::new(std::sync::Mutex::new(Some(conn_state))) };
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+
+	let serve_task = tokio::spawn(async move {
+		let (socket, _) = listener.accept().await.unwrap();
+		crate::utils::serve_hyper_connection_with_graceful_shutdown(
+			socket,
+			service,
+			DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS,
+			Duration::from_millis(200),
+			stop_handle.shutdown(),
+		)
+		.await
+	});
+
+	let mut h2_stream = TcpStream::connect(addr).await.unwrap();
+	h2_send_post_request(&mut h2_stream, Some(0), b"{}").await;
+
+	// Wait until response HEADERS arrive on stream 1; the body is now parked in poll_capacity
+	// holding the sole ConnectionPermit.
+	tokio::time::timeout(Duration::from_secs(2), async {
+		loop {
+			let (frame_type, flags, stream_id, payload) = h2_read_frame(&mut h2_stream).await.unwrap();
+			match frame_type {
+				0x04 if flags & 0x01 == 0 => {
+					h2_stream.write_all(&h2_encode_frame(0x04, 0x01, 0, &[])).await.unwrap();
+					h2_stream.flush().await.unwrap();
+				}
+				0x06 if flags & 0x01 == 0 => {
+					h2_stream.write_all(&h2_encode_frame(0x06, 0x01, 0, &payload)).await.unwrap();
+					h2_stream.flush().await.unwrap();
+				}
+				0x01 if stream_id == 1 => break,
+				_ => {}
+			}
+		}
+	})
+	.await
+	.expect("expected HTTP/2 HEADERS before flow-control stall");
+	assert_eq!(guard.available_connections(), 0, "permit must be held while HTTP/2 response is stalled");
+
+	let serve_res = tokio::time::timeout(Duration::from_secs(2), serve_task)
+		.await
+		.expect("serve_hyper_connection_with_graceful_shutdown should time out stalled HTTP/2 response")
+		.unwrap();
+	assert!(serve_res.is_err(), "expected timeout error from stalled HTTP/2 response");
+
+	tokio::time::timeout(Duration::from_secs(2), async {
+		while guard.available_connections() != 1 {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("dropping timed-out HTTP/2 connection must drop response body and release permit");
+
+	drop(h2_stream);
+}

@@ -38,17 +38,15 @@ use crate::middleware::rpc::{RpcService, RpcServiceBuilder, RpcServiceCfg, RpcSe
 use crate::transport::ws::BackgroundTaskParams;
 use crate::transport::{http, ws};
 use crate::utils::{
-	deserialize, DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS, DEFAULT_HTTP_WRITE_TIMEOUT,
-	DEFAULT_MAX_IN_FLIGHT_WS_CALLS_PER_CONN, HTTP_GRACEFUL_SHUTDOWN_TIMEOUT, TimeoutWriteIo,
-	UpgradeAwareHyperService,
+	deserialize, serve_hyper_connection_with_graceful_shutdown, DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS,
+	DEFAULT_HTTP_WRITE_TIMEOUT, DEFAULT_MAX_IN_FLIGHT_WS_CALLS_PER_CONN,
 };
 use crate::{Extensions, HttpBody, HttpRequest, HttpResponse, LOG_TARGET};
 
-use futures_util::future::{self, Either, FutureExt};
+use futures_util::future::{Either, FutureExt};
 use futures_util::io::{BufReader, BufWriter};
 
 use hyper::body::Bytes;
-use hyper_util::rt::TokioIo;
 use jsonrpsee_core::id_providers::RandomIntegerIdProvider;
 use jsonrpsee_core::server::helpers::prepare_error;
 use jsonrpsee_core::server::{
@@ -1289,39 +1287,14 @@ where
 	let service = http_middleware.service(tower_service);
 
 	tokio::spawn(async move {
-		let (io, write_timeout_enabled) = TimeoutWriteIo::new(socket, http_write_timeout);
-		// this requires Clone.
-		let service = UpgradeAwareHyperService::new(
+		let res = serve_hyper_connection_with_graceful_shutdown(
+			socket,
 			crate::utils::TowerToHyperService::new(service),
-			write_timeout_enabled,
-		);
-		let io = TokioIo::new(io);
-		let builder = crate::utils::http_connection_builder(http2_max_concurrent_streams);
-
-		let conn = builder.serve_connection_with_upgrades(io, service);
-		let stopped = stop_handle.shutdown();
-
-		tokio::pin!(stopped, conn);
-
-		let res = match future::select(conn, stopped).await {
-			Either::Left((conn, _)) => conn,
-			Either::Right((_, mut conn)) => {
-				// NOTE: the connection should continue to be polled until shutdown can finish.
-				// Thus, both lines below are needed and not a nit.
-				conn.as_mut().graceful_shutdown();
-				match tokio::time::timeout(HTTP_GRACEFUL_SHUTDOWN_TIMEOUT, conn).await {
-					Ok(res) => res,
-					Err(_) => {
-						tracing::debug!(
-							target: LOG_TARGET,
-							"HTTP graceful shutdown drain timed out after {:?}",
-							HTTP_GRACEFUL_SHUTDOWN_TIMEOUT,
-						);
-						Ok(())
-					}
-				}
-			}
-		};
+			http2_max_concurrent_streams,
+			http_write_timeout,
+			stop_handle.shutdown(),
+		)
+		.await;
 
 		if let Err(e) = res {
 			tracing::debug!(target: LOG_TARGET, "HTTP serve connection failed {:?}", e);

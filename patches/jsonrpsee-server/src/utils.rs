@@ -24,20 +24,21 @@
 // IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::{HttpBody, HttpRequest, LOG_TARGET};
 
-use futures_util::future::{self, Either};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use jsonrpsee_core::BoxError;
 use pin_project::pin_project;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::Notify;
 use tower::util::Oneshot;
 use tower::ServiceExt;
 
@@ -53,11 +54,9 @@ pub(crate) const DEFAULT_HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(60);
-pub(crate) const HTTP_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) fn http_connection_builder(
-	http2_max_concurrent_streams: u32,
-) -> hyper_util::server::conn::auto::Builder<TokioExecutor> {
+fn http_connection_builder(http2_max_concurrent_streams: u32) -> hyper_util::server::conn::auto::Builder<TokioExecutor> {
 	let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
 	builder.http1().timer(TokioTimer::new()).header_read_timeout(HTTP1_HEADER_READ_TIMEOUT);
 	builder
@@ -73,7 +72,7 @@ pub(crate) fn http_connection_builder(
 ///
 /// Disabled automatically upon HTTP 101 WebSocket upgrade so WebSocket write timeouts remain
 /// governed solely by `PingConfig`.
-pub(crate) struct TimeoutWriteIo<I> {
+struct TimeoutWriteIo<I> {
 	inner: I,
 	write_timeout: Duration,
 	enabled: Arc<AtomicBool>,
@@ -81,7 +80,7 @@ pub(crate) struct TimeoutWriteIo<I> {
 }
 
 impl<I> TimeoutWriteIo<I> {
-	pub(crate) fn new(inner: I, write_timeout: Duration) -> (Self, Arc<AtomicBool>) {
+	fn new(inner: I, write_timeout: Duration) -> (Self, Arc<AtomicBool>) {
 		let enabled = Arc::new(AtomicBool::new(true));
 		(Self { inner, write_timeout, enabled: enabled.clone(), write_deadline: None }, enabled)
 	}
@@ -165,41 +164,235 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for TimeoutWriteIo<I> {
 	}
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct UpgradeAwareHyperService<S> {
-	service: S,
-	write_timeout_enabled: Arc<AtomicBool>,
+struct ResponseTrackerInner {
+	next_id: u64,
+	deadlines: HashMap<u64, tokio::time::Instant>,
 }
 
-impl<S> UpgradeAwareHyperService<S> {
-	pub(crate) fn new(service: S, write_timeout_enabled: Arc<AtomicBool>) -> Self {
-		Self { service, write_timeout_enabled }
+/// Tracks per-response body-drain deadlines across an HTTP connection so
+/// responses stalled on HTTP/2 flow control (`SendStream::poll_capacity`) still
+/// time out even when the TCP socket is writable and keep-alive pings succeed.
+#[derive(Clone)]
+struct ConnectionResponseTracker {
+	timeout: Duration,
+	enabled: Arc<AtomicBool>,
+	inner: Arc<Mutex<ResponseTrackerInner>>,
+	notify: Arc<Notify>,
+}
+
+struct ActiveResponseGuard {
+	id: u64,
+	tracker: ConnectionResponseTracker,
+}
+
+impl ActiveResponseGuard {
+	fn refresh(&self) {
+		self.tracker.refresh(self.id);
+	}
+}
+
+impl Drop for ActiveResponseGuard {
+	fn drop(&mut self) {
+		self.tracker.unregister(self.id);
+	}
+}
+
+impl ConnectionResponseTracker {
+	fn new(timeout: Duration, enabled: Arc<AtomicBool>) -> Self {
+		Self {
+			timeout,
+			enabled,
+			inner: Arc::new(Mutex::new(ResponseTrackerInner { next_id: 0, deadlines: HashMap::new() })),
+			notify: Arc::new(Notify::new()),
+		}
+	}
+
+	fn register(&self) -> Option<ActiveResponseGuard> {
+		if !self.enabled.load(Ordering::Relaxed) {
+			return None;
+		}
+		let deadline = tokio::time::Instant::now() + self.timeout;
+		let id = {
+			let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+			if !self.enabled.load(Ordering::Relaxed) {
+				return None;
+			}
+			let id = inner.next_id;
+			inner.next_id = inner.next_id.wrapping_add(1);
+			let was_earlier = inner.deadlines.values().min().map_or(true, |&min| deadline < min);
+			inner.deadlines.insert(id, deadline);
+			if was_earlier {
+				self.notify.notify_one();
+			}
+			id
+		};
+		Some(ActiveResponseGuard { id, tracker: self.clone() })
+	}
+
+	fn refresh(&self, id: u64) {
+		if !self.enabled.load(Ordering::Relaxed) {
+			return;
+		}
+		let deadline = tokio::time::Instant::now() + self.timeout;
+		let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(entry) = inner.deadlines.get_mut(&id) {
+			*entry = deadline;
+		}
+	}
+
+	fn unregister(&self, id: u64) {
+		let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+		inner.deadlines.remove(&id);
+	}
+
+	fn disable(&self) {
+		self.enabled.store(false, Ordering::Relaxed);
+		let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+		inner.deadlines.clear();
+		self.notify.notify_one();
+	}
+
+	async fn wait_for_expired_response(&self) {
+		loop {
+			if !self.enabled.load(Ordering::Relaxed) {
+				std::future::pending::<()>().await;
+			}
+
+			let notified = self.notify.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable();
+
+			let earliest = {
+				let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+				inner.deadlines.values().copied().min()
+			};
+
+			match earliest {
+				None => {
+					notified.await;
+				}
+				Some(deadline) => {
+					if tokio::time::Instant::now() >= deadline {
+						if self.enabled.load(Ordering::Relaxed) {
+							return;
+						}
+						continue;
+					}
+					tokio::select! {
+						_ = tokio::time::sleep_until(deadline) => {
+							if !self.enabled.load(Ordering::Relaxed) {
+								continue;
+							}
+							let now = tokio::time::Instant::now();
+							let still_expired = {
+								let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+								inner.deadlines.values().any(|&d| now >= d)
+							};
+							if still_expired {
+								return;
+							}
+						}
+						_ = notified => {}
+					}
+				}
+			}
+		}
 	}
 }
 
 #[pin_project]
-pub(crate) struct UpgradeAwareHyperServiceFuture<F> {
+struct DeadlineTrackedBody<B> {
+	#[pin]
+	inner: B,
+	guard: Option<ActiveResponseGuard>,
+}
+
+impl<B> DeadlineTrackedBody<B> {
+	fn untracked(inner: B) -> Self {
+		Self { inner, guard: None }
+	}
+
+	fn tracked(inner: B, tracker: &ConnectionResponseTracker) -> Self {
+		Self { inner, guard: tracker.register() }
+	}
+}
+
+impl<B: http_body::Body> http_body::Body for DeadlineTrackedBody<B> {
+	type Data = B::Data;
+	type Error = B::Error;
+
+	fn poll_frame(
+		self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+	) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+		let this = self.project();
+		match this.inner.poll_frame(cx) {
+			Poll::Ready(Some(Ok(frame))) => {
+				if let Some(guard) = this.guard.as_ref() {
+					if frame.data_ref().map_or(true, hyper::body::Buf::has_remaining) {
+						guard.refresh();
+					}
+				}
+				Poll::Ready(Some(Ok(frame)))
+			}
+			other => other,
+		}
+	}
+
+	fn is_end_stream(&self) -> bool {
+		self.inner.is_end_stream()
+	}
+
+	fn size_hint(&self) -> http_body::SizeHint {
+		self.inner.size_hint()
+	}
+}
+
+#[derive(Clone)]
+struct UpgradeAwareHyperService<S> {
+	service: S,
+	response_tracker: ConnectionResponseTracker,
+}
+
+impl<S> UpgradeAwareHyperService<S> {
+	fn new(service: S, response_tracker: ConnectionResponseTracker) -> Self {
+		Self { service, response_tracker }
+	}
+}
+
+#[pin_project]
+struct UpgradeAwareHyperServiceFuture<F> {
 	#[pin]
 	future: F,
-	write_timeout_enabled: Arc<AtomicBool>,
+	response_tracker: ConnectionResponseTracker,
 }
 
 impl<F, B, E> Future for UpgradeAwareHyperServiceFuture<F>
 where
 	F: Future<Output = Result<http::Response<B>, E>>,
+	B: http_body::Body,
 {
-	type Output = Result<http::Response<B>, E>;
+	type Output = Result<http::Response<DeadlineTrackedBody<B>>, E>;
 
 	fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 		let this = self.project();
 		match this.future.poll(cx) {
 			Poll::Ready(Ok(resp)) => {
 				if resp.status() == http::StatusCode::SWITCHING_PROTOCOLS {
-					this.write_timeout_enabled.store(false, Ordering::Relaxed);
+					this.response_tracker.disable();
+					return Poll::Ready(Ok(resp.map(DeadlineTrackedBody::untracked)));
 				}
-				Poll::Ready(Ok(resp))
+				let tracker = this.response_tracker;
+				Poll::Ready(Ok(resp.map(|body| {
+					if body.is_end_stream() {
+						DeadlineTrackedBody::untracked(body)
+					} else {
+						DeadlineTrackedBody::tracked(body, tracker)
+					}
+				})))
 			}
-			other => other,
+			Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+			Poll::Pending => Poll::Pending,
 		}
 	}
 }
@@ -207,15 +400,16 @@ where
 impl<S, Req, B> hyper::service::Service<Req> for UpgradeAwareHyperService<S>
 where
 	S: hyper::service::Service<Req, Response = http::Response<B>>,
+	B: http_body::Body,
 {
-	type Response = http::Response<B>;
+	type Response = http::Response<DeadlineTrackedBody<B>>;
 	type Error = S::Error;
 	type Future = UpgradeAwareHyperServiceFuture<S::Future>;
 
 	fn call(&self, req: Req) -> Self::Future {
 		UpgradeAwareHyperServiceFuture {
 			future: self.service.call(req),
-			write_timeout_enabled: self.write_timeout_enabled.clone(),
+			response_tracker: self.response_tracker.clone(),
 		}
 	}
 }
@@ -266,6 +460,62 @@ where
 	}
 }
 
+pub(crate) async fn serve_hyper_connection_with_graceful_shutdown<S, B, I>(
+	io: I,
+	service: S,
+	http2_max_concurrent_streams: u32,
+	write_timeout: Duration,
+	stopped: impl Future<Output = ()>,
+) -> Result<(), BoxError>
+where
+	S: hyper::service::Service<HttpRequest<hyper::body::Incoming>, Response = http::Response<B>> + Clone + Send + 'static,
+	S::Future: Send + 'static,
+	S::Error: Into<BoxError>,
+	B: http_body::Body<Data = hyper::body::Bytes> + Send + 'static,
+	B::Error: Into<BoxError>,
+	I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+	let (io, write_timeout_enabled) = TimeoutWriteIo::new(io, write_timeout);
+	let response_tracker = ConnectionResponseTracker::new(write_timeout, write_timeout_enabled);
+	let service = UpgradeAwareHyperService::new(service, response_tracker.clone());
+	let io = TokioIo::new(io);
+
+	let builder = http_connection_builder(http2_max_concurrent_streams);
+	let conn = builder.serve_connection_with_upgrades(io, service);
+
+	tokio::pin!(stopped, conn);
+
+	tokio::select! {
+		res = &mut conn => res,
+		_ = response_tracker.wait_for_expired_response() => {
+			Err(Box::new(std::io::Error::new(
+				std::io::ErrorKind::TimedOut,
+				"HTTP response stalled past timeout",
+			)))
+		}
+		_ = stopped => {
+			conn.as_mut().graceful_shutdown();
+			tokio::select! {
+				res = &mut conn => res,
+				_ = response_tracker.wait_for_expired_response() => {
+					Err(Box::new(std::io::Error::new(
+						std::io::ErrorKind::TimedOut,
+						"HTTP response stalled past timeout during shutdown",
+					)))
+				}
+				_ = tokio::time::sleep(HTTP_GRACEFUL_SHUTDOWN_TIMEOUT) => {
+					tracing::debug!(
+						target: LOG_TARGET,
+						"HTTP graceful shutdown drain timed out after {:?}",
+						HTTP_GRACEFUL_SHUTDOWN_TIMEOUT,
+					);
+					Ok(())
+				}
+			}
+		}
+	}
+}
+
 /// Serve a service over a TCP connection without graceful shutdown.
 /// This means that pending requests will be dropped when the server is stopped.
 ///
@@ -280,16 +530,14 @@ where
 	B::Error: Into<BoxError>,
 	I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-	let (io, write_timeout_enabled) = TimeoutWriteIo::new(io, DEFAULT_HTTP_WRITE_TIMEOUT);
-	let service = UpgradeAwareHyperService::new(
+	serve_hyper_connection_with_graceful_shutdown(
+		io,
 		hyper_util::service::TowerToHyperService::new(service),
-		write_timeout_enabled,
-	);
-	let io = TokioIo::new(io);
-
-	let builder = http_connection_builder(DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS);
-	let conn = builder.serve_connection_with_upgrades(io, service);
-	conn.await
+		DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS,
+		DEFAULT_HTTP_WRITE_TIMEOUT,
+		std::future::pending(),
+	)
+	.await
 }
 
 /// Serve a service over a TCP connection with graceful shutdown.
@@ -308,38 +556,14 @@ where
 	B::Error: Into<BoxError>,
 	I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-	let (io, write_timeout_enabled) = TimeoutWriteIo::new(io, DEFAULT_HTTP_WRITE_TIMEOUT);
-	let service = UpgradeAwareHyperService::new(
+	serve_hyper_connection_with_graceful_shutdown(
+		io,
 		hyper_util::service::TowerToHyperService::new(service),
-		write_timeout_enabled,
-	);
-	let io = TokioIo::new(io);
-
-	let builder = http_connection_builder(DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS);
-	let conn = builder.serve_connection_with_upgrades(io, service);
-
-	tokio::pin!(stopped, conn);
-
-	match future::select(conn, stopped).await {
-		// Return if the connection was completed.
-		Either::Left((conn, _)) => conn,
-		// If the server is stopped, we should gracefully shutdown
-		// the connection and poll it until it finishes (bounded by a drain timeout).
-		Either::Right((_, mut conn)) => {
-			conn.as_mut().graceful_shutdown();
-			match tokio::time::timeout(HTTP_GRACEFUL_SHUTDOWN_TIMEOUT, conn).await {
-				Ok(res) => res,
-				Err(_) => {
-					tracing::debug!(
-						target: LOG_TARGET,
-						"HTTP graceful shutdown drain timed out after {:?}",
-						HTTP_GRACEFUL_SHUTDOWN_TIMEOUT,
-					);
-					Ok(())
-				}
-			}
-		}
-	}
+		DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS,
+		DEFAULT_HTTP_WRITE_TIMEOUT,
+		stopped,
+	)
+	.await
 }
 
 /// Helpers to deserialize a request with extensions.
