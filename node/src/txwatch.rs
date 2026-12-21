@@ -17,7 +17,10 @@
 use std::sync::Arc;
 
 use codec::{Decode, Encode};
-use futures::StreamExt;
+use futures::{
+	future::{select, Either},
+	StreamExt,
+};
 use jsonrpsee::{
 	core::{async_trait, SubscriptionResult},
 	proc_macros::rpc,
@@ -153,7 +156,17 @@ impl TxWatchApiServer for TxWatch {
 
 		jsonrpsee::tokio::spawn(async move {
 			loop {
-				match listener_rx.recv().await {
+				let received = {
+					let closed = sink.closed();
+					let recv = listener_rx.recv();
+					futures::pin_mut!(closed, recv);
+					match select(closed, recv).await {
+						Either::Left(_) => break,
+						Either::Right((item, _)) => item,
+					}
+				};
+
+				match received {
 					Ok(decoded) => {
 						if sink.is_closed() {
 							break;
@@ -409,5 +422,105 @@ mod tests {
 		assert_eq!(all[0], (merchant(), 10 * UNIT, None));
 		assert_eq!(all[1], (other(), 20 * UNIT, None));
 		assert_eq!(all[2], (customer(), 300, None));
+	}
+
+	async fn wait_for_receiver_count(
+		broadcast: &broadcast::Sender<Arc<DecodedPoolTx>>,
+		expected: usize,
+	) {
+		tokio::time::timeout(std::time::Duration::from_secs(2), async {
+			while broadcast.receiver_count() != expected {
+				tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.unwrap_or_else(|_| {
+			panic!(
+				"timed out waiting for receiver_count == {expected} (still {})",
+				broadcast.receiver_count()
+			)
+		});
+	}
+
+	#[tokio::test]
+	async fn abandoned_subscriptions_exit_on_quiet_pool() {
+		let (broadcast, _) = broadcast::channel(BROADCAST_CAPACITY);
+		let module = TxWatch { broadcast: broadcast.clone() }.into_rpc();
+		let address = merchant().to_ss58check();
+
+		let mut subscriptions = Vec::new();
+		for _ in 0..32 {
+			let subscription = module
+				.subscribe_unbounded("txWatch_watchAddress", jsonrpsee::rpc_params![&address])
+				.await
+				.expect("valid address subscription should succeed");
+			subscriptions.push(subscription);
+		}
+		assert_eq!(broadcast.receiver_count(), 32);
+
+		drop(subscriptions);
+		wait_for_receiver_count(&broadcast, 0).await;
+	}
+
+	#[tokio::test]
+	async fn active_subscription_receives_matching_transfers_and_exits_on_drop() {
+		let (broadcast, _) = broadcast::channel(BROADCAST_CAPACITY);
+		let module = TxWatch { broadcast: broadcast.clone() }.into_rpc();
+		let address = merchant().to_ss58check();
+
+		let mut subscription = module
+			.subscribe_unbounded("txWatch_watchAddress", jsonrpsee::rpc_params![address])
+			.await
+			.expect("valid address subscription should succeed");
+		assert_eq!(broadcast.receiver_count(), 1);
+
+		broadcast
+			.send(Arc::new(DecodedPoolTx {
+				tx_hash: "0x1111".into(),
+				from: Some(customer()),
+				transfers: vec![(other(), 10 * UNIT, None), (merchant(), 42 * UNIT, None)],
+			}))
+			.expect("active listener should receive broadcast");
+
+		let (notification, _) = tokio::time::timeout(
+			std::time::Duration::from_secs(2),
+			subscription.next::<TransferNotification>(),
+		)
+		.await
+		.expect("timed out waiting for transfer notification")
+		.expect("subscription should stay open")
+		.expect("notification should deserialize");
+
+		assert_eq!(notification.tx_hash, "0x1111");
+		assert_eq!(notification.from, customer().to_ss58check());
+		assert_eq!(notification.amount, (42 * UNIT).to_string());
+		assert_eq!(notification.asset_id, None);
+
+		drop(subscription);
+		wait_for_receiver_count(&broadcast, 0).await;
+	}
+
+	#[tokio::test]
+	async fn broadcast_close_ends_active_subscription() {
+		let (broadcast, _) = broadcast::channel(BROADCAST_CAPACITY);
+		let module = TxWatch { broadcast: broadcast.clone() }.into_rpc();
+		let address = merchant().to_ss58check();
+
+		let mut subscription = module
+			.subscribe_unbounded("txWatch_watchAddress", jsonrpsee::rpc_params![address])
+			.await
+			.expect("valid address subscription should succeed");
+		assert_eq!(broadcast.receiver_count(), 1);
+
+		drop(module);
+		drop(broadcast);
+
+		let next = tokio::time::timeout(
+			std::time::Duration::from_secs(2),
+			subscription.next::<TransferNotification>(),
+		)
+		.await
+		.expect("timed out waiting for subscription to close");
+		assert!(next.is_none());
 	}
 }
