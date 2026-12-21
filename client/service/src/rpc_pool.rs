@@ -54,7 +54,7 @@ use jsonrpsee::{
 	},
 	RpcModule,
 };
-use sc_rpc_server::{ConnectionClosed, MaxResponseSize};
+use sc_rpc_server::{ConnectionLifecycle, MaxResponseSize};
 use sc_transaction_pool::{rpc_submission, ValidationBudget};
 use sc_transaction_pool_api::{
 	error::{Error as PoolError, IntoPoolError},
@@ -460,10 +460,15 @@ where
 				},
 			};
 
-			let connection_closed = extensions.get::<ConnectionClosed>().cloned();
-			if connection_closed.as_ref().is_some_and(ConnectionClosed::is_closed) {
-				return;
-			}
+			let connection_closed = match extensions.get::<ConnectionLifecycle>().cloned() {
+				Some(ConnectionLifecycle::WebSocket(closed)) => {
+					if closed.is_closed() {
+						return;
+					}
+					Some(closed)
+				},
+				Some(ConnectionLifecycle::Http) | None => None,
+			};
 
 			let best_block_hash = client.info().best_hash;
 			let pool = Arc::clone(&pool);
@@ -1677,6 +1682,52 @@ mod tests {
 			assert_eq!(live_tasks.load(Ordering::SeqCst), 0);
 			assert_eq!(client_mock.active_import_sinks(), 0);
 		}
+	}
+
+	#[tokio::test]
+	async fn http_broadcast_not_starved_by_full_websocket_global_slots() {
+		let client_mock = Arc::new(MockClient::default());
+		let inner = Arc::new(CountingPool::new());
+		let budget = Arc::new(ValidationBudget::new(16, Duration::from_secs(60)));
+		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
+		let (spawner, live_tasks) = CountingSpawner::new();
+
+		let mut module = RpcModule::new(());
+		module
+			.merge(
+				RpcTransactionBroadcast::new(
+					Arc::clone(&client_mock),
+					rpc_pool,
+					Arc::new(CallerSpawner(spawner)),
+					4,
+				)
+				.with_max_total_transactions(2)
+				.into_rpc(),
+			)
+			.unwrap();
+		let server = serve(module).await;
+		let addr = server.listen_addrs()[0];
+		let url = format!("ws://{addr}");
+
+		// Fill all global WebSocket broadcast slots.
+		let ws_client = WsClientBuilder::default().build(&url).await.unwrap();
+		for tag in [1u8, 2] {
+			let xt = Bytes::from(signed_opaque_xt(tag).encode());
+			let id: Option<String> =
+				ws_client.request("transaction_v1_broadcast", rpc_params![xt]).await.unwrap();
+			assert!(id.is_some());
+		}
+		wait_until(|| inner.total_submissions() == 2, "WS broadcasts fill global slots").await;
+		assert_eq!(live_tasks.load(Ordering::SeqCst), 2);
+
+		// Inline HTTP submission must still succeed without being starved by WS slots.
+		let json = post_http_broadcast(addr, Bytes::from(signed_opaque_xt(3).encode())).await;
+		assert!(
+			json["result"].is_string(),
+			"HTTP broadcast must not be starved by full WS global slots: {json}"
+		);
+		assert_eq!(inner.total_submissions(), 3);
+		assert_eq!(live_tasks.load(Ordering::SeqCst), 2);
 	}
 
 	#[tokio::test]

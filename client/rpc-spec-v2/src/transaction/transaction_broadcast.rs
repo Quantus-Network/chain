@@ -32,7 +32,7 @@ use jsonrpsee::{
 use parking_lot::RwLock;
 use rand::{distributions::Alphanumeric, Rng};
 use sc_client_api::BlockchainEvents;
-use sc_rpc_server::ConnectionClosed;
+use sc_rpc_server::ConnectionLifecycle;
 use sc_transaction_pool_api::{
 	error::{Error as PoolError, IntoPoolError},
 	TransactionFor, TransactionPool, TransactionSource,
@@ -144,13 +144,34 @@ where
 			.get::<ConnectionId>()
 			.copied()
 			.expect("ConnectionId is always set by jsonrpsee; qed");
-		let connection_closed = ext.get::<ConnectionClosed>().cloned();
-		if connection_closed.as_ref().is_some_and(ConnectionClosed::is_closed) {
-			return Ok(None);
-		}
 
 		// The unique ID of this operation.
 		let id = self.generate_unique_id();
+
+		let connection_closed = match ext.get::<ConnectionLifecycle>().cloned() {
+			Some(ConnectionLifecycle::Http) => {
+				// HTTP requests have no persistent session, so run a single inline submission
+				// without consuming long-lived WebSocket broadcast slots.
+				if let Ok(decoded_extrinsic) = TransactionFor::<Pool>::decode(&mut &bytes[..]) {
+					let best_hash = self.client.info().best_hash;
+					if let Err(err) = pool.submit_one(best_hash, TX_SOURCE, decoded_extrinsic).await
+					{
+						log::debug!(
+							target: super::transaction::LOG_TARGET,
+							"HTTP transaction_v1_broadcast submission rejected: {err:?}",
+						);
+					}
+				}
+				return Ok(Some(id));
+			},
+			Some(ConnectionLifecycle::WebSocket(closed)) => {
+				if closed.is_closed() {
+					return Ok(None);
+				}
+				Some(closed)
+			},
+			None => None,
+		};
 
 		// Ensure that neither the per-connection nor the global limit has been reached.
 		let Some(reserved_connection) = self.rpc_connections.reserve_space(conn_id) else {
@@ -182,11 +203,6 @@ where
 		// Providing the best hash immediately is important for chains that are configured with
 		// `InstantSeal`.
 		let best_hash = self.client.info().best_hash;
-
-		if connection_closed.as_ref().is_some_and(ConnectionClosed::is_http) {
-			let _ = pool.submit_one(best_hash, TX_SOURCE, decoded_extrinsic).await;
-			return Ok(Some(id));
-		}
 
 		// The compiler can no longer deduce the type of the stream and complains
 		// about `one type is more general than the other`.

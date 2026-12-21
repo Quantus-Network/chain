@@ -55,56 +55,36 @@ const MEGABYTE: u32 = 1024 * 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct MaxResponseSize(pub u32);
 
+/// Signals when a persistent RPC connection closes.
 #[derive(Debug, Clone)]
-enum ConnectionLifecycle {
-	WebSocket(tokio::sync::watch::Receiver<bool>),
-	Http,
-}
-
-/// Signals when the RPC connection serving a call closes, and identifies single-request HTTP
-/// calls that have no persistent connection.
-///
-/// The server sets this as a request extension so RPC methods can tie background work to the
-/// caller's connection lifecycle.
-#[derive(Debug, Clone)]
-pub struct ConnectionClosed(ConnectionLifecycle);
+pub struct ConnectionClosed(tokio::sync::watch::Receiver<bool>);
 
 impl ConnectionClosed {
-	/// Creates a `(sender, handle)` pair for a persistent connection that resolves once the sender
-	/// sends `true` or drops.
+	/// Creates a `(sender, handle)` pair that resolves once the sender sends `true` or drops.
 	pub fn channel() -> (tokio::sync::watch::Sender<bool>, Self) {
 		let (sender, receiver) = tokio::sync::watch::channel(false);
-		(sender, Self(ConnectionLifecycle::WebSocket(receiver)))
-	}
-
-	/// Creates a handle for a single-request HTTP call with no persistent connection.
-	pub fn http() -> Self {
-		Self(ConnectionLifecycle::Http)
-	}
-
-	/// Returns `true` if this request arrived over HTTP rather than a persistent connection.
-	pub fn is_http(&self) -> bool {
-		matches!(self.0, ConnectionLifecycle::Http)
+		(sender, Self(receiver))
 	}
 
 	/// Returns `true` if the connection has already closed.
 	pub fn is_closed(&self) -> bool {
-		match &self.0 {
-			ConnectionLifecycle::WebSocket(receiver) =>
-				*receiver.borrow() || receiver.has_changed().is_err(),
-			ConnectionLifecycle::Http => false,
-		}
+		*self.0.borrow() || self.0.has_changed().is_err()
 	}
 
 	/// Waits until the connection closes.
-	pub async fn closed(self) {
-		match self.0 {
-			ConnectionLifecycle::WebSocket(mut receiver) => {
-				let _ = receiver.wait_for(|closed| *closed).await;
-			},
-			ConnectionLifecycle::Http => std::future::pending().await,
-		}
+	pub async fn closed(mut self) {
+		let _ = self.0.wait_for(|closed| *closed).await;
 	}
+}
+
+/// Connection lifecycle extension attached to every RPC request served by [`start_server`].
+#[derive(Debug, Clone)]
+pub enum ConnectionLifecycle {
+	/// Persistent WebSocket session whose disconnect is signaled through [`ConnectionClosed`].
+	WebSocket(ConnectionClosed),
+	/// Single-request HTTP call with no persistent session; handlers must not spawn background
+	/// tasks that outlive the request future.
+	Http,
 }
 
 /// Type to encapsulate the server handle and listening address.
@@ -332,10 +312,11 @@ where
 
 						let connection_closed_tx = if is_websocket {
 							let (tx, connection_closed) = ConnectionClosed::channel();
-							req.extensions_mut().insert(connection_closed);
+							req.extensions_mut()
+								.insert(ConnectionLifecycle::WebSocket(connection_closed));
 							Some(tx)
 						} else {
-							req.extensions_mut().insert(ConnectionClosed::http());
+							req.extensions_mut().insert(ConnectionLifecycle::Http);
 							None
 						};
 

@@ -309,8 +309,8 @@ async fn tx_broadcast_resubmits_invalid_tx() {
 		ready: limits.clone(),
 		future: limits,
 		reject_future_transactions: false,
-		// This ensures that a transaction is not banned.
-		ban_time: std::time::Duration::ZERO,
+		// Keep the ban active until block 2 arrives so the broadcast observes `TemporarilyBanned`.
+		ban_time: std::time::Duration::from_secs(60),
 	};
 
 	let (api, pool, client_mock, tx_api, mut exec_middleware, mut pool_middleware) =
