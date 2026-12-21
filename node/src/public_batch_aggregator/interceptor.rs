@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use codec::{Decode, Encode};
+use codec::{DecodeLimit, Encode};
 use jsonrpsee::tokio;
 use plonky2::field::types::PrimeField64;
 use qp_wormhole_inputs::PrivateBatchPublicInputs;
@@ -37,9 +37,27 @@ impl PrivateBatchInterceptor {
 	}
 }
 
+/// Maximum SCALE nesting depth accepted when inspecting a submitted extrinsic for a bare
+/// `Wormhole::verify_private_batch` call.
+const MAX_PRIVATE_BATCH_DECODE_DEPTH: u32 = 8;
+
+/// Maximum encoded size of a bare `Wormhole::verify_private_batch` extrinsic (length prefixes,
+/// preamble byte, pallet/call indices, and `proof_bytes`).
+const MAX_PRIVATE_BATCH_EXTRINSIC_LEN: usize = pallet_wormhole::MAX_PROOF_BYTES + 64;
+
 /// `Some(proof_bytes)` iff `xt` is a bare `Wormhole::verify_private_batch`.
 fn private_batch_proof_bytes(xt: &<Block as BlockT>::Extrinsic) -> Option<Vec<u8>> {
-	let uxt = UncheckedExtrinsic::decode(&mut &xt.encode()[..]).ok()?;
+	if xt.encoded_size() > MAX_PRIVATE_BATCH_EXTRINSIC_LEN ||
+		!sc_service::rpc_pool::is_bare_extrinsic(xt)
+	{
+		return None;
+	}
+	let encoded = xt.encode();
+	let uxt = UncheckedExtrinsic::decode_all_with_depth_limit(
+		MAX_PRIVATE_BATCH_DECODE_DEPTH,
+		&mut &encoded[..],
+	)
+	.ok()?;
 	if !matches!(uxt.preamble, Preamble::Bare(_)) {
 		return None;
 	}
@@ -188,6 +206,84 @@ mod tests {
 		let xt =
 			OpaqueExtrinsic::try_from_encoded_extrinsic(&codec::Encode::encode(&vec![0xffu8; 4]))
 				.expect("opaque");
+		assert_eq!(private_batch_proof_bytes(&xt), None);
+	}
+
+	/// Build a bare v4 extrinsic wrapping `levels` nested `Utility::batch_all` calls around
+	/// `System::remark`, using the runtime's actual pallet and call indices.
+	fn nested_batch_all_extrinsic(levels: usize) -> OpaqueExtrinsic {
+		let empty_batch =
+			codec::Encode::encode(&RuntimeCall::Utility(pallet_utility::Call::batch_all {
+				calls: vec![],
+			}));
+		let batch_prefix = &empty_batch[..empty_batch.len() - 1];
+		let leaf = codec::Encode::encode(&RuntimeCall::System(frame_system::Call::remark {
+			remark: vec![],
+		}));
+
+		let mut body = Vec::with_capacity(1 + levels * (batch_prefix.len() + 1) + leaf.len());
+		body.push(0x04u8);
+		for _ in 0..levels {
+			body.extend_from_slice(batch_prefix);
+			body.push(0x04u8);
+		}
+		body.extend_from_slice(&leaf);
+
+		OpaqueExtrinsic::try_from_encoded_extrinsic(&codec::Encode::encode(&body)).expect("opaque")
+	}
+
+	#[test]
+	fn deeply_nested_batch_all_is_rejected_without_stack_overflow() {
+		let shallow = nested_batch_all_extrinsic(1);
+		let decoded =
+			UncheckedExtrinsic::decode_all_with_depth_limit(32, &mut &shallow.encode()[..])
+				.expect("shallow nested batch_all must be valid SCALE");
+		assert!(matches!(
+			decoded.function,
+			RuntimeCall::Utility(pallet_utility::Call::batch_all { .. })
+		));
+
+		for levels in [5_000usize, 20_000] {
+			let xt = nested_batch_all_extrinsic(levels);
+			assert!(sc_service::rpc_pool::is_bare_extrinsic(&xt));
+			assert!(xt.encoded_size() <= MAX_PRIVATE_BATCH_EXTRINSIC_LEN);
+
+			let handle = std::thread::Builder::new()
+				.stack_size(2 * 1024 * 1024)
+				.spawn(move || private_batch_proof_bytes(&xt))
+				.expect("spawn bounded-stack worker");
+			assert_eq!(handle.join().expect("no stack overflow"), None);
+		}
+	}
+
+	#[test]
+	fn private_batch_size_bound_is_enforced() {
+		let at_limit = RuntimeCall::Wormhole(pallet_wormhole::Call::verify_private_batch {
+			proof_bytes: vec![0u8; pallet_wormhole::MAX_PROOF_BYTES],
+		});
+		let at_limit_xt = OpaqueExtrinsic::from(UncheckedExtrinsic::new_bare(at_limit));
+		assert_eq!(
+			private_batch_proof_bytes(&at_limit_xt).map(|proof| proof.len()),
+			Some(pallet_wormhole::MAX_PROOF_BYTES)
+		);
+
+		let oversized = RuntimeCall::Wormhole(pallet_wormhole::Call::verify_private_batch {
+			proof_bytes: vec![0u8; MAX_PRIVATE_BATCH_EXTRINSIC_LEN],
+		});
+		let oversized_xt = OpaqueExtrinsic::from(UncheckedExtrinsic::new_bare(oversized));
+		assert_eq!(private_batch_proof_bytes(&oversized_xt), None);
+	}
+
+	#[test]
+	fn bare_private_batch_with_trailing_bytes_passes_through() {
+		let call = RuntimeCall::Wormhole(pallet_wormhole::Call::verify_private_batch {
+			proof_bytes: vec![1, 2, 3],
+		});
+		let mut body = vec![0x04u8];
+		body.extend(codec::Encode::encode(&call));
+		body.push(0x00u8);
+		let xt = OpaqueExtrinsic::try_from_encoded_extrinsic(&codec::Encode::encode(&body))
+			.expect("opaque");
 		assert_eq!(private_batch_proof_bytes(&xt), None);
 	}
 }

@@ -30,7 +30,7 @@ use crate::{
 	LOG_TARGET,
 };
 
-use codec::{Decode, DecodeAll, Encode};
+use codec::{Decode, DecodeAll, DecodeLimit, Encode};
 use futures::{channel::oneshot, stream::StreamExt};
 use log::debug;
 use prost::Message;
@@ -503,6 +503,9 @@ pub struct FullBlockDownloader {
 	network: NetworkServiceHandle,
 }
 
+/// Maximum SCALE nesting depth accepted when decoding block extrinsics from a peer response.
+const MAX_EXTRINSIC_DEPTH: u32 = 256;
+
 impl FullBlockDownloader {
 	fn new(protocol_name: ProtocolName, network: NetworkServiceHandle) -> Self {
 		Self { protocol_name, network }
@@ -530,7 +533,12 @@ impl FullBlockDownloader {
 							block_data
 								.body
 								.iter()
-								.map(|body| Decode::decode(&mut body.as_ref()))
+								.map(|body| {
+									DecodeLimit::decode_with_depth_limit(
+										MAX_EXTRINSIC_DEPTH,
+										&mut body.as_ref(),
+									)
+								})
 								.collect::<Result<Vec<_>, _>>()?,
 						)
 					} else {

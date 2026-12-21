@@ -28,7 +28,7 @@
 
 use crate::config::*;
 
-use codec::{Decode, Encode};
+use codec::{Decode, DecodeLimit, Encode};
 use futures::{prelude::*, stream::FuturesUnordered};
 use log::{debug, trace, warn};
 
@@ -66,20 +66,24 @@ pub mod config;
 /// A set of transactions.
 pub type Transactions<E> = Vec<E>;
 
+/// Maximum SCALE nesting depth accepted when decoding a transaction from a peer notification.
+const MAX_EXTRINSIC_DEPTH: u32 = 256;
+
 /// Decode a transaction notification that carries exactly one transaction.
 ///
 /// RFC 56 fixes the wire format at a SCALE-encoded `Vec` of length one (encoded
 /// identically to `(Compact(1), Transaction)`). The compact length is read and
 /// required to be one *before* any element is decoded, so a peer cannot make us
 /// allocate and iterate an arbitrarily long collection from a single
-/// notification. Exactly one transaction is then decoded and trailing bytes are
-/// rejected, pinning one canonical encoding per notification.
+/// notification. Exactly one transaction is then decoded with a bounded nesting
+/// depth and trailing bytes are rejected, pinning one canonical encoding per
+/// notification.
 fn decode_single_transaction<E: Decode>(mut input: &[u8]) -> Result<E, codec::Error> {
 	let count = codec::Compact::<u32>::decode(&mut input)?.0;
 	if count != 1 {
 		return Err("transaction notification must contain exactly one transaction".into());
 	}
-	let transaction = E::decode(&mut input)?;
+	let transaction = E::decode_with_depth_limit(MAX_EXTRINSIC_DEPTH, &mut input)?;
 	if !input.is_empty() {
 		return Err("trailing bytes after the transaction".into());
 	}
@@ -1034,6 +1038,36 @@ mod tests {
 		// than by attempting to decode that many elements.
 		let encoded = codec::Compact(1_000_000u32).encode();
 		assert!(decode_single_transaction::<u32>(&encoded).is_err());
+	}
+
+	#[test]
+	fn deeply_nested_transaction_is_rejected() {
+		#[derive(Debug, PartialEq, codec::Decode)]
+		enum Nested {
+			Leaf,
+			Wrap(Box<Nested>),
+		}
+
+		fn encode_nested(levels: usize) -> Vec<u8> {
+			let mut encoded = codec::Compact(1u32).encode();
+			encoded.resize(encoded.len() + levels, 1u8);
+			encoded.push(0u8);
+			encoded
+		}
+
+		fn depth(node: &Nested) -> usize {
+			match node {
+				Nested::Leaf => 0,
+				Nested::Wrap(inner) => 1 + depth(inner),
+			}
+		}
+
+		let decoded = decode_single_transaction::<Nested>(&encode_nested(10)).unwrap();
+		assert_eq!(depth(&decoded), 10);
+		assert!(decode_single_transaction::<Nested>(&encode_nested(
+			MAX_EXTRINSIC_DEPTH as usize + 1
+		))
+		.is_err());
 	}
 
 	#[test]

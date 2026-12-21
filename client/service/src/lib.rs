@@ -39,7 +39,7 @@ use std::{
 	net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
 };
 
-use codec::{Decode, Encode};
+use codec::{DecodeLimit, Encode};
 use futures::{pin_mut, FutureExt, StreamExt};
 use jsonrpsee::RpcModule;
 use log::{debug, error, trace, warn};
@@ -515,6 +515,9 @@ fn rejected_import<E: IntoPoolError>(error: E) -> TransactionImport {
 	}
 }
 
+/// Maximum SCALE nesting depth accepted when decoding a gossipped transaction for pool import.
+const MAX_EXTRINSIC_DEPTH: u32 = 256;
+
 impl<B, H, C, Pool, E> sc_network_transactions::config::TransactionPool<H, B>
 	for TransactionPoolAdapter<C, Pool>
 where
@@ -540,7 +543,10 @@ where
 
 	fn import(&self, transaction: B::Extrinsic) -> TransactionImportFuture {
 		let encoded = transaction.encode();
-		let uxt = match Decode::decode(&mut &encoded[..]) {
+		let uxt = match DecodeLimit::decode_all_with_depth_limit(
+			MAX_EXTRINSIC_DEPTH,
+			&mut &encoded[..],
+		) {
 			Ok(uxt) => uxt,
 			Err(e) => {
 				debug!(target: sc_transaction_pool::LOG_TARGET, "Transaction invalid: {:?}", e);

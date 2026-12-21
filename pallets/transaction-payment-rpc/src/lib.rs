@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use codec::{Codec, Decode};
+use codec::{Codec, DecodeLimit};
 use jsonrpsee::{
 	core::RpcResult,
 	proc_macros::rpc,
@@ -44,6 +44,9 @@ pub use pallet_transaction_payment_rpc_runtime_api::TransactionPaymentApi as Tra
 /// handler would still decode them into a full `Block::Extrinsic` (e.g. a huge
 /// `remark` payload) and burn RPC worker CPU/heap for free.
 pub const MAX_ENCODED_EXTRINSIC_LEN: usize = 5 * 1024 * 1024;
+
+/// Maximum SCALE nesting depth accepted when decoding an extrinsic for fee queries.
+const MAX_EXTRINSIC_DEPTH: u32 = 256;
 
 /// Rejects fee-query inputs that exceed `max_len` before any extrinsic decode work.
 fn ensure_query_extrinsic_size(encoded_xt: &[u8], max_len: usize) -> RpcResult<()> {
@@ -138,13 +141,16 @@ where
 
 		let encoded_len = encoded_xt.len() as u32;
 
-		let uxt: Block::Extrinsic = Decode::decode(&mut &*encoded_xt).map_err(|e| {
-			ErrorObject::owned(
-				Error::DecodeError.into(),
-				"Unable to query dispatch info.",
-				Some(format!("{:?}", e)),
-			)
-		})?;
+		let uxt: Block::Extrinsic =
+			DecodeLimit::decode_with_depth_limit(MAX_EXTRINSIC_DEPTH, &mut &*encoded_xt).map_err(
+				|e| {
+					ErrorObject::owned(
+						Error::DecodeError.into(),
+						"Unable to query dispatch info.",
+						Some(format!("{:?}", e)),
+					)
+				},
+			)?;
 
 		fn map_err(error: impl ToString, desc: &'static str) -> ErrorObjectOwned {
 			ErrorObject::owned(Error::RuntimeError.into(), desc, Some(error.to_string()))
@@ -173,13 +179,16 @@ where
 
 		let encoded_len = encoded_xt.len() as u32;
 
-		let uxt: Block::Extrinsic = Decode::decode(&mut &*encoded_xt).map_err(|e| {
-			ErrorObject::owned(
-				Error::DecodeError.into(),
-				"Unable to query fee details.",
-				Some(format!("{:?}", e)),
-			)
-		})?;
+		let uxt: Block::Extrinsic =
+			DecodeLimit::decode_with_depth_limit(MAX_EXTRINSIC_DEPTH, &mut &*encoded_xt).map_err(
+				|e| {
+					ErrorObject::owned(
+						Error::DecodeError.into(),
+						"Unable to query fee details.",
+						Some(format!("{:?}", e)),
+					)
+				},
+			)?;
 		let fee_details = api.query_fee_details(at_hash, uxt, encoded_len).map_err(|e| {
 			ErrorObject::owned(
 				Error::RuntimeError.into(),

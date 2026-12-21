@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use codec::{Decode, Encode};
+use codec::{DecodeLimit, Encode};
 use futures::StreamExt;
 use jsonrpsee::{
 	core::{async_trait, SubscriptionResult},
@@ -28,11 +28,20 @@ use quantus_runtime::{opaque::Block, AccountId, Balance, RuntimeCall, UncheckedE
 use sc_transaction_pool_api::{InPoolTransaction, TransactionPool};
 use serde::{Deserialize, Serialize};
 use sp_core::crypto::Ss58Codec;
-use sp_runtime::{generic::Preamble, traits::LazyExtrinsic, MultiAddress};
+use sp_runtime::{generic::Preamble, MultiAddress};
 
 const LOG_TARGET: &str = "txwatch";
 const MAX_BATCH_DEPTH: usize = 4;
+const MAX_DECODE_DEPTH: u32 = 32;
+const MAX_ENCODED_EXTRINSIC_LEN: usize = pallet_transaction_payment_rpc::MAX_ENCODED_EXTRINSIC_LEN;
 const BROADCAST_CAPACITY: usize = 256;
+
+fn decode_ready_extrinsic(encoded: &[u8]) -> Option<UncheckedExtrinsic> {
+	if encoded.len() > MAX_ENCODED_EXTRINSIC_LEN {
+		return None;
+	}
+	UncheckedExtrinsic::decode_all_with_depth_limit(MAX_DECODE_DEPTH, &mut &encoded[..]).ok()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferNotification {
@@ -84,13 +93,13 @@ impl TxWatch {
 					log::trace!(target: LOG_TARGET, "Tx {:?} not in ready queue (future or already finalized)", tx_hash);
 					continue;
 				};
-				let encoded = Encode::encode(in_pool.data());
-
-				let Ok(inner_bytes) = Vec::<u8>::decode(&mut &encoded[..]) else {
-					log::warn!(target: LOG_TARGET, "Failed to strip length prefix from ready-queue tx {:?}", tx_hash);
+				let data = in_pool.data();
+				if data.encoded_size() > MAX_ENCODED_EXTRINSIC_LEN {
+					log::warn!(target: LOG_TARGET, "Skipping oversized ready-queue tx {:?}", tx_hash);
 					continue;
-				};
-				let Ok(uxt) = UncheckedExtrinsic::decode_unprefixed(&inner_bytes) else {
+				}
+				let encoded = Encode::encode(data);
+				let Some(uxt) = decode_ready_extrinsic(&encoded) else {
 					log::warn!(target: LOG_TARGET, "Failed to decode ready-queue tx {:?} as UncheckedExtrinsic", tx_hash);
 					continue;
 				};
@@ -243,7 +252,7 @@ pub(crate) fn extract_transfers_to(
 mod tests {
 	use super::*;
 	use quantus_runtime::UNIT;
-	use sp_runtime::AccountId32;
+	use sp_runtime::{AccountId32, OpaqueExtrinsic};
 
 	fn merchant() -> AccountId {
 		AccountId32::from([1; 32])
@@ -409,5 +418,66 @@ mod tests {
 		assert_eq!(all[0], (merchant(), 10 * UNIT, None));
 		assert_eq!(all[1], (other(), 20 * UNIT, None));
 		assert_eq!(all[2], (customer(), 300, None));
+	}
+
+	fn nested_batch_all_encoded(levels: usize) -> Vec<u8> {
+		let empty_batch = Encode::encode(&batch_all(vec![]));
+		let batch_prefix = &empty_batch[..empty_batch.len() - 1];
+		let leaf =
+			Encode::encode(&RuntimeCall::System(frame_system::Call::remark { remark: vec![] }));
+
+		let mut body = Vec::with_capacity(1 + levels * (batch_prefix.len() + 1) + leaf.len());
+		body.push(0x04u8);
+		for _ in 0..levels {
+			body.extend_from_slice(batch_prefix);
+			body.push(0x04u8);
+		}
+		body.extend_from_slice(&leaf);
+
+		let xt =
+			OpaqueExtrinsic::try_from_encoded_extrinsic(&Encode::encode(&body)).expect("opaque");
+		Encode::encode(&xt)
+	}
+
+	#[test]
+	fn decode_ready_extrinsic_accepts_nested_batch_within_limit() {
+		fn nest(depth: usize, inner: RuntimeCall) -> RuntimeCall {
+			if depth == 0 {
+				return inner;
+			}
+			batch_all(vec![nest(depth - 1, inner)])
+		}
+		let call = nest(MAX_BATCH_DEPTH, native_transfer(&merchant(), UNIT));
+		let xt = OpaqueExtrinsic::from(UncheckedExtrinsic::new_bare(call));
+		let encoded = Encode::encode(&xt);
+		let decoded = decode_ready_extrinsic(&encoded).expect("valid nested batch_all");
+		assert_eq!(extract_transfers_to(&decoded.function, &merchant()), vec![(UNIT, None)]);
+	}
+
+	#[test]
+	fn decode_ready_extrinsic_rejects_deeply_nested_batch_all() {
+		let shallow = nested_batch_all_encoded(1);
+		let decoded = decode_ready_extrinsic(&shallow).expect("shallow nested batch_all decodes");
+		assert!(matches!(
+			decoded.function,
+			RuntimeCall::Utility(pallet_utility::Call::batch_all { .. })
+		));
+
+		for levels in [5_000usize, 20_000] {
+			let encoded = nested_batch_all_encoded(levels);
+			assert!(encoded.len() <= MAX_ENCODED_EXTRINSIC_LEN);
+
+			let handle = std::thread::Builder::new()
+				.stack_size(2 * 1024 * 1024)
+				.spawn(move || decode_ready_extrinsic(&encoded))
+				.expect("spawn bounded-stack worker");
+			assert!(handle.join().expect("no stack overflow").is_none());
+		}
+	}
+
+	#[test]
+	fn decode_ready_extrinsic_rejects_oversized_input() {
+		let oversized = vec![0u8; MAX_ENCODED_EXTRINSIC_LEN + 1];
+		assert!(decode_ready_extrinsic(&oversized).is_none());
 	}
 }

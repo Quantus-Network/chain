@@ -36,6 +36,9 @@ pub mod event;
 pub mod transaction;
 pub mod transaction_broadcast;
 
+/// Maximum SCALE nesting depth accepted when decoding an extrinsic submitted over RPC.
+pub(crate) const MAX_EXTRINSIC_DEPTH: u32 = 256;
+
 pub use api::{TransactionApiServer, TransactionBroadcastApiServer};
 pub use event::{TransactionBlock, TransactionDropped, TransactionError, TransactionEvent};
 pub use metrics::Metrics as TransactionMetrics;
