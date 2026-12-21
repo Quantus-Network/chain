@@ -816,6 +816,11 @@ impl<B: ChainApi, L: EventHandler<B>> ValidatedPool<B, L> {
 		self.pool.read().ready()
 	}
 
+	/// Returns the hashes of all ready transactions without cloning or sorting the priority queue.
+	pub fn ready_hashes(&self) -> Vec<ExtrinsicHash<B>> {
+		self.pool.read().ready_hashes()
+	}
+
 	/// Returns a Vec of hashes and extrinsics in the future pool.
 	pub fn futures(&self) -> Vec<(ExtrinsicHash<B>, ExtrinsicFor<B>)> {
 		self.pool.read().futures().map(|tx| (tx.hash, tx.data.clone())).collect()

@@ -169,6 +169,11 @@ impl<Hash: hash::Hash + Member + Serialize, Ex> ReadyTransactions<Hash, Ex> {
 		}
 	}
 
+	/// Returns the hashes of all ready transactions without cloning or sorting the priority queue.
+	pub fn hashes(&self) -> Vec<Hash> {
+		self.ready.read().keys().cloned().collect()
+	}
+
 	/// Imports transactions to the pool of ready transactions.
 	///
 	/// The transaction needs to have all tags satisfied (be ready) by transactions

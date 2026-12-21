@@ -19,8 +19,8 @@
 //! Pool periodic revalidation.
 
 use crate::graph::{
-	BlockHash, ChainApi, ExtrinsicHash, ValidateTransactionPriority, ValidatedTransaction,
-	ValidatedTransactionFor,
+	BlockHash, ChainApi, ExtrinsicHash, TransactionFor, ValidateTransactionPriority,
+	ValidatedTransaction, ValidatedTransactionFor,
 };
 use futures::prelude::*;
 use indexmap::IndexMap;
@@ -28,7 +28,9 @@ use parking_lot::Mutex;
 use sc_utils::mpsc::{tracing_unbounded, TracingUnboundedReceiver, TracingUnboundedSender};
 use sp_blockchain::HashAndNumber;
 use sp_runtime::{
-	generic::BlockId, traits::SaturatedConversion, transaction_validity::TransactionValidityError,
+	generic::BlockId,
+	traits::SaturatedConversion,
+	transaction_validity::{TransactionValidity, TransactionValidityError},
 };
 use std::{
 	collections::{BTreeMap, HashMap, HashSet},
@@ -40,7 +42,7 @@ use tracing::{debug, trace, warn};
 
 const BACKGROUND_REVALIDATION_INTERVAL: Duration = Duration::from_millis(200);
 
-const MIN_BACKGROUND_REVALIDATION_BATCH_SIZE: usize = 20;
+const BACKGROUND_REVALIDATION_BATCH_SIZE: usize = 20;
 
 const LOG_TARGET: &str = "txpool::revalidation";
 
@@ -69,8 +71,72 @@ struct RevalidationWorker<Api: ChainApi> {
 
 impl<Api: ChainApi> Unpin for RevalidationWorker<Api> {}
 
+fn record_revalidation_result<Api: ChainApi>(
+	api: &Api,
+	at: &HashAndNumber<Api::Block>,
+	tx_hash: ExtrinsicHash<Api>,
+	ext: TransactionFor<Api>,
+	validation_result: Result<TransactionValidity, Api::Error>,
+	invalid_hashes: &mut Vec<ExtrinsicHash<Api>>,
+	revalidated: &mut IndexMap<ExtrinsicHash<Api>, ValidatedTransactionFor<Api>>,
+) {
+	match validation_result {
+		Ok(Err(TransactionValidityError::Invalid(error))) => {
+			trace!(
+				target: LOG_TARGET,
+				?tx_hash,
+				?error,
+				"Revalidation: invalid."
+			);
+			invalid_hashes.push(tx_hash);
+		},
+		Ok(Err(TransactionValidityError::Unknown(error))) => {
+			// skipping unknown, they might be pushed by valid or invalid transaction
+			// when latter resubmitted.
+			trace!(
+				target: LOG_TARGET,
+				?tx_hash,
+				?error,
+				"Unknown during revalidation."
+			);
+		},
+		Ok(Ok(validity)) => {
+			let at_number = at.number.saturated_into::<u64>();
+			let valid_till = at_number.saturating_add(validity.longevity);
+			if ext.priority == validity.priority &&
+				ext.valid_till == valid_till &&
+				ext.requires == validity.requires &&
+				ext.provides == validity.provides &&
+				ext.propagate == validity.propagate
+			{
+				return;
+			}
+			revalidated.insert(
+				tx_hash,
+				ValidatedTransaction::valid_at(
+					at_number,
+					tx_hash,
+					ext.source.clone(),
+					ext.data.clone(),
+					api.hash_and_length(&ext.data).1,
+					validity,
+				),
+			);
+		},
+		Err(error) => {
+			trace!(
+				target: LOG_TARGET,
+				?tx_hash,
+				?error,
+				"Removing due to error during revalidation."
+			);
+			invalid_hashes.push(tx_hash);
+		},
+	}
+}
+
 /// Validates the ready transactions of `batch` at `at`. Returns the hashes of those that are
-/// not valid there, and the others as validated there.
+/// not valid there, and those whose validity changed there.
 async fn validate_batch<Api: ChainApi>(
 	pool: &Pool<Api>,
 	api: &Api,
@@ -90,59 +156,25 @@ async fn validate_batch<Api: ChainApi>(
 	.await;
 
 	for (validation_result, tx_hash, ext) in validation_results {
-		match validation_result {
-			Ok(Err(TransactionValidityError::Invalid(error))) => {
-				trace!(
-					target: LOG_TARGET,
-					?tx_hash,
-					?error,
-					"Revalidation: invalid."
-				);
-				invalid_hashes.push(tx_hash);
-			},
-			Ok(Err(TransactionValidityError::Unknown(error))) => {
-				// skipping unknown, they might be pushed by valid or invalid transaction
-				// when latter resubmitted.
-				trace!(
-					target: LOG_TARGET,
-					?tx_hash,
-					?error,
-					"Unknown during revalidation."
-				);
-			},
-			Ok(Ok(validity)) => {
-				revalidated.insert(
-					tx_hash,
-					ValidatedTransaction::valid_at(
-						at.number.saturated_into::<u64>(),
-						tx_hash,
-						ext.source.clone(),
-						ext.data.clone(),
-						api.hash_and_length(&ext.data).1,
-						validity,
-					),
-				);
-			},
-			Err(error) => {
-				trace!(
-					target: LOG_TARGET,
-					?tx_hash,
-					?error,
-					"Removing due to error during revalidation."
-				);
-				invalid_hashes.push(tx_hash);
-			},
-		}
+		record_revalidation_result(
+			api,
+			at,
+			tx_hash,
+			ext,
+			validation_result,
+			&mut invalid_hashes,
+			&mut revalidated,
+		);
 	}
 
 	(invalid_hashes, revalidated)
 }
 
-/// Revalidate batch of transaction.
+/// Revalidate a batch of transactions sequentially at the lowest validation priority.
 ///
-/// Each transaction is validated against `best_block`, and invalid are
-/// removed from the `pool`, while valid are resubmitted. The batch changes
-/// nothing if the pool maintains a block before it is done.
+/// Running sequentially at [`ValidateTransactionPriority::Revalidated`] ensures background
+/// revalidation occupies at most one shared validation worker, yields to new submissions and
+/// maintenance between transactions, and aborts immediately when the pool maintains a new block.
 async fn batch_revalidate<Api: ChainApi>(
 	pool: Arc<Pool<Api>>,
 	api: Arc<Api>,
@@ -178,14 +210,39 @@ async fn batch_revalidate<Api: ChainApi>(
 		},
 	};
 
-	let (invalid_hashes, revalidated) = validate_batch(
-		&pool,
-		&api,
-		&HashAndNumber { hash: at, number: block_number },
-		batch,
-		ValidateTransactionPriority::Submitted,
-	)
-	.await;
+	let at_hash_and_number = HashAndNumber { hash: at, number: block_number };
+	let mut invalid_hashes = Vec::new();
+	let mut revalidated = IndexMap::new();
+
+	for ext_hash in batch {
+		if *best_block.lock() != Some(at) {
+			trace!(target: LOG_TARGET, ?at, "Revalidation aborted: pool maintained a block.");
+			return;
+		}
+
+		let Some(ext) = pool.validated_pool().ready_by_hash(&ext_hash) else {
+			continue;
+		};
+
+		let validation_result = api
+			.validate_transaction(
+				at,
+				ext.source.clone().into(),
+				ext.data.clone(),
+				ValidateTransactionPriority::Revalidated,
+			)
+			.await;
+
+		record_revalidation_result(
+			api.as_ref(),
+			&at_hash_and_number,
+			ext_hash,
+			ext,
+			validation_result,
+			&mut invalid_hashes,
+			&mut revalidated,
+		);
+	}
 
 	// Holding the lock keeps the pool from maintaining a block while the results are applied.
 	let best_block = best_block.lock();
@@ -194,8 +251,10 @@ async fn batch_revalidate<Api: ChainApi>(
 		return;
 	}
 
-	pool.validated_pool().remove_invalid(&invalid_hashes);
-	if revalidated.len() > 0 {
+	if !invalid_hashes.is_empty() {
+		pool.validated_pool().remove_invalid(&invalid_hashes);
+	}
+	if !revalidated.is_empty() {
 		pool.resubmit(revalidated);
 	}
 }
@@ -212,38 +271,35 @@ impl<Api: ChainApi> RevalidationWorker<Api> {
 	}
 
 	fn prepare_batch(&mut self) -> Vec<ExtrinsicHash<Api>> {
-		let mut queued_exts = Vec::new();
-		let mut left =
-			std::cmp::max(MIN_BACKGROUND_REVALIDATION_BATCH_SIZE, self.members.len() / 4);
+		let mut queued_exts = Vec::with_capacity(BACKGROUND_REVALIDATION_BATCH_SIZE);
+		let validated_pool = self.pool.validated_pool();
 
-		// Take maximum of count transaction by order
-		// which they got into the pool
-		while left > 0 {
-			let first_block = match self.block_ordered.keys().next().cloned() {
-				Some(bn) => bn,
-				None => break,
+		while queued_exts.len() < BACKGROUND_REVALIDATION_BATCH_SIZE {
+			let Some(first_block) = self.block_ordered.keys().next().cloned() else {
+				break;
 			};
 			let mut block_drained = false;
 			if let Some(extrinsics) = self.block_ordered.get_mut(&first_block) {
-				let to_queue = extrinsics.iter().take(left).cloned().collect::<Vec<_>>();
-				if to_queue.len() == extrinsics.len() {
+				let remaining = BACKGROUND_REVALIDATION_BATCH_SIZE - queued_exts.len();
+				let popped = extrinsics.iter().take(remaining).cloned().collect::<Vec<_>>();
+				if popped.len() == extrinsics.len() {
 					block_drained = true;
 				} else {
-					for xt in &to_queue {
-						extrinsics.remove(xt);
+					for hash in &popped {
+						extrinsics.remove(hash);
 					}
 				}
-				left -= to_queue.len();
-				queued_exts.extend(to_queue);
+				for hash in popped {
+					self.members.remove(&hash);
+					if validated_pool.ready_by_hash(&hash).is_some() {
+						queued_exts.push(hash);
+					}
+				}
 			}
 
 			if block_drained {
 				self.block_ordered.remove(&first_block);
 			}
-		}
-
-		for hash in queued_exts.iter() {
-			self.members.remove(hash);
 		}
 
 		queued_exts
@@ -303,18 +359,28 @@ impl<Api: ChainApi> RevalidationWorker<Api> {
 			futures::select! {
 				// Using `fuse()` in here is okay, because we reset the interval when it has fired.
 				_ = (&mut interval_fut).fuse() => {
-					let next_batch = this.prepare_batch();
-					let batch_len = next_batch.len();
+					if this.best_block.lock().is_some() {
+						let next_batch = this.prepare_batch();
+						let batch_len = next_batch.len();
 
-					batch_revalidate(this.pool.clone(), this.api.clone(), &this.best_block, next_batch).await;
+						if batch_len > 0 {
+							batch_revalidate(
+								this.pool.clone(),
+								this.api.clone(),
+								&this.best_block,
+								next_batch,
+							)
+							.await;
+						}
 
-					if batch_len > 0 || this.len() > 0 {
-						trace!(
-							target: LOG_TARGET,
-							batch_len,
-							queue_len = this.len(),
-							"Revalidated transactions. Left in the queue for revalidation."
-						);
+						if batch_len > 0 || this.len() > 0 {
+							trace!(
+								target: LOG_TARGET,
+								batch_len,
+								queue_len = this.len(),
+								"Revalidated transactions. Left in the queue for revalidation."
+							);
+						}
 					}
 
 					interval_fut.reset(interval);
@@ -403,17 +469,21 @@ where
 	/// not ban it.
 	pub async fn revalidate_unpruned(&self, at: &HashAndNumber<Api::Block>) {
 		let validated_pool = self.pool.validated_pool();
-		let ready = validated_pool.ready().map(|tx| tx.hash).collect::<Vec<_>>();
+		let ready = validated_pool.ready_hashes();
 		// The pool is not ready for block authoring before this ends.
 		let priority = ValidateTransactionPriority::Maintained;
 		let (outdated, revalidated) =
 			validate_batch(&self.pool, &self.api, at, ready, priority).await;
 
 		// Resubmitted first, a transaction keeps no dependency on one that a block has included.
-		self.pool.resubmit(revalidated);
-		validated_pool.remove_subtree(&outdated, false, |event_dispatcher, tx_hash| {
-			event_dispatcher.dropped(&tx_hash)
-		});
+		if !revalidated.is_empty() {
+			self.pool.resubmit(revalidated);
+		}
+		if !outdated.is_empty() {
+			validated_pool.remove_subtree(&outdated, false, |event_dispatcher, tx_hash| {
+				event_dispatcher.dropped(&tx_hash)
+			});
+		}
 	}
 
 	/// Queue some transaction for later revalidation at `at`, the block that the pool has
@@ -554,5 +624,40 @@ mod tests {
 		assert_eq!(api.validation_requests().len(), 4);
 		// number of ready shall not change
 		assert_eq!(pool.validated_pool().status().ready, 2);
+	}
+
+	#[test]
+	fn prepare_batch_is_bounded_regardless_of_queue_size() {
+		let api = Arc::new(TestApi::default());
+		let pool = Arc::new(Pool::new_with_staticly_sized_rotator(
+			Default::default(),
+			true.into(),
+			api.clone(),
+		));
+		let han_of_block0 = api.expect_hash_and_number(0);
+
+		let total = BACKGROUND_REVALIDATION_BATCH_SIZE * 5;
+		let txs = (0..total).map(|nonce| {
+			let tx = uxt(Transfer {
+				from: Alice.into(),
+				to: AccountId::from_h256(H256::from_low_u64_be(2)),
+				amount: 1,
+				nonce: nonce as u64,
+			});
+			(TimedTransactionSource::new_external(false), tx.into())
+		});
+		let hashes =
+			block_on(pool.submit_at(&han_of_block0, txs, ValidateTransactionPriority::Submitted))
+				.into_iter()
+				.map(|r| r.expect("Should be valid").hash())
+				.collect::<Vec<_>>();
+
+		let best_block = Arc::new(Mutex::new(Some(han_of_block0.hash)));
+		let mut worker = RevalidationWorker::new(api, pool, best_block);
+		worker.push(WorkerPayload { at: han_of_block0.hash, transactions: hashes });
+
+		let batch = worker.prepare_batch();
+		assert_eq!(batch.len(), BACKGROUND_REVALIDATION_BATCH_SIZE);
+		assert_eq!(worker.len(), total - BACKGROUND_REVALIDATION_BATCH_SIZE);
 	}
 }

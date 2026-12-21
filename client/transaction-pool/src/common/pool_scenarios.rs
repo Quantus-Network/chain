@@ -225,9 +225,11 @@ pub(crate) async fn reorg_resubmits_within_pool_capacity<P: TestPool>(
 
 	pool.maintain(new_best_block(old_tip)).await;
 	let validations = api.validation_count();
+	let maintained = api.maintained_validation_count();
 	pool.maintain(new_best_block(new_tip)).await;
 
 	assert_eq!(api.validation_count() - validations, capacity);
+	assert_eq!(api.maintained_validation_count() - maintained, capacity);
 	assert_eq!(pool.ready().map(|tx| *tx.hash()).collect::<Vec<_>>(), admitted);
 	for status in [
 		TransactionStatus::InBlock((first_block, 0)),
@@ -640,4 +642,50 @@ pub(crate) async fn finality_far_behind_best_block_reaches_watchers<P: TestPool>
 
 	pool.maintain(finalized(block)).await;
 	assert_eq!(remaining_events(watcher).await, vec![TransactionStatus::Finalized((block, 0))]);
+}
+
+/// Background revalidation validates transactions one at a time at
+/// `ValidateTransactionPriority::Revalidated` and aborts the remainder of an in-flight batch as
+/// soon as a new block suspends revalidation.
+pub(crate) async fn background_revalidation_uses_revalidated_priority_and_aborts_on_new_block<
+	P: TestPool,
+>(
+	pool: &P,
+	api: &MockChainApi,
+) {
+	let block_1 = H256::from_low_u64_be(1);
+	let block_2 = H256::from_low_u64_be(2);
+	api.add_block(block_1, GENESIS, vec![]);
+	api.add_block(block_2, block_1, vec![]);
+
+	for nonce in 1..=25u64 {
+		pool.submit_one(GENESIS, TransactionSource::External, xt(nonce))
+			.await
+			.expect("submit_one succeeds");
+	}
+
+	api.hold_validations_at(Some(block_1));
+	pool.maintain(new_best_block(block_1)).await;
+	wait_for(|| api.validations_at(block_1) >= 1).await;
+
+	assert_eq!(
+		api.validations_at(block_1),
+		1,
+		"background revalidation must validate sequentially, not flood workers with the full batch"
+	);
+	assert_eq!(
+		api.revalidated_validation_count(),
+		1,
+		"background revalidation must use ValidateTransactionPriority::Revalidated"
+	);
+
+	pool.maintain(new_best_block(block_2)).await;
+	api.hold_validations_at(None);
+	wait_for(|| api.validations_at(block_2) >= 1).await;
+
+	assert_eq!(
+		api.validations_at(block_1),
+		1,
+		"remaining transactions in the stale batch must abort once a new block arrives"
+	);
 }

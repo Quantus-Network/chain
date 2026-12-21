@@ -15,7 +15,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{limits::BlockWeights, Config, Pallet, LOG_TARGET};
+use crate::{
+	limits::{BlockLength, BlockWeights},
+	Config, Pallet, LOG_TARGET,
+};
 use codec::{Decode, DecodeWithMemTracking, Encode};
 use frame_support::{
 	dispatch::{DispatchInfo, PostDispatchInfo},
@@ -70,6 +73,15 @@ where
 		}
 	}
 
+	/// Checks if the current extrinsic does not exceed the maximum length a single extrinsic
+	/// with given `DispatchClass` can have.
+	fn check_extrinsic_length(
+		info: &DispatchInfoOf<T::RuntimeCall>,
+		len: usize,
+	) -> Result<(), TransactionValidityError> {
+		check_extrinsic_length_against(&T::BlockLength::get(), info, len)
+	}
+
 	/// Checks if the current extrinsic can fit into the block with respect to block length limits.
 	///
 	/// Upon successes, it returns the new block length as a `Result`.
@@ -79,7 +91,7 @@ where
 	) -> Result<u32, TransactionValidityError> {
 		let length_limit = T::BlockLength::get();
 		let current_len = Pallet::<T>::all_extrinsics_len();
-		let added_len = len as u32;
+		let added_len = u32::try_from(len).unwrap_or(u32::MAX);
 		let next_len = current_len.saturating_add(added_len);
 		if next_len > *length_limit.max.get(info.class) {
 			log::debug!(
@@ -111,6 +123,7 @@ where
 	) -> Result<(ValidTransaction, u32), TransactionValidityError> {
 		// If they return `Ok`, then it is below the limit.
 		let next_len = Self::check_block_length(info, len)?;
+		Self::check_extrinsic_length(info, len)?;
 		// during validation we skip block limit check. Since the `validate_transaction`
 		// call runs on an empty block anyway, by this we prevent `on_initialize` weight
 		// consumption from causing false negatives.
@@ -144,6 +157,28 @@ where
 		post_info: &PostDispatchInfoOf<T::RuntimeCall>,
 	) -> Result<(), TransactionValidityError> {
 		crate::Pallet::<T>::reclaim_weight(info, post_info)
+	}
+}
+
+/// Checks if a single extrinsic does not exceed `BlockLength::max_extrinsic` for its class.
+fn check_extrinsic_length_against(
+	length_limit: &BlockLength,
+	info: &DispatchInfo,
+	len: usize,
+) -> Result<(), TransactionValidityError> {
+	let added_len = u32::try_from(len).unwrap_or(u32::MAX);
+	match *length_limit.max_extrinsic.get(info.class) {
+		Some(max) if added_len > max => {
+			log::debug!(
+				target: LOG_TARGET,
+				"Extrinsic length {} is greater than the max extrinsic length {}",
+				added_len,
+				max,
+			);
+
+			Err(InvalidTransaction::ExhaustsResources.into())
+		},
+		_ => Ok(()),
 	}
 }
 
@@ -1130,5 +1165,27 @@ mod tests {
 		);
 		// errors out
 		assert_eq!(consumed, Err(InvalidTransaction::ExhaustsResources.into()));
+	}
+
+	#[test]
+	fn check_extrinsic_length_enforces_inherent_reserve() {
+		let limits =
+			BlockLength::max_with_normal_ratio(1_024, sp_runtime::Perbill::from_percent(75))
+				.with_inherent_length_reserve(64);
+		let normal = DispatchInfo { class: DispatchClass::Normal, ..Default::default() };
+		let operational = DispatchInfo { class: DispatchClass::Operational, ..Default::default() };
+		let mandatory = DispatchInfo { class: DispatchClass::Mandatory, ..Default::default() };
+
+		assert_ok!(check_extrinsic_length_against(&limits, &normal, 704));
+		assert_eq!(
+			check_extrinsic_length_against(&limits, &normal, 705),
+			Err(InvalidTransaction::ExhaustsResources.into())
+		);
+		assert_ok!(check_extrinsic_length_against(&limits, &operational, 960));
+		assert_eq!(
+			check_extrinsic_length_against(&limits, &operational, 961),
+			Err(InvalidTransaction::ExhaustsResources.into())
+		);
+		assert_ok!(check_extrinsic_length_against(&limits, &mandatory, 1_024));
 	}
 }

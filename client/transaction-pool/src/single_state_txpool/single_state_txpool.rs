@@ -828,7 +828,7 @@ where
 			pool.resubmit_at(
 				&hash_and_number,
 				resubmit_transactions,
-				ValidateTransactionPriority::Submitted,
+				ValidateTransactionPriority::Maintained,
 			)
 			.await;
 			// Retraction is not a final status, and nothing else would give one to a
@@ -846,7 +846,7 @@ where
 			.trigger(hash_and_number.hash, move || Box::new(extra_pool.validated_pool().ready()));
 
 		if next_action.revalidate {
-			let hashes = pool.validated_pool().ready().map(|tx| tx.hash).collect();
+			let hashes = pool.validated_pool().ready_hashes();
 			self.revalidation_queue.revalidate_later(hash_and_number.hash, hashes).await;
 
 			self.revalidation_strategy.lock().clear();
@@ -1153,5 +1153,14 @@ mod tests {
 	async fn only_rpc_submissions_are_validated_as_such() {
 		let (pool, api) = test_pool(Default::default());
 		pool_scenarios::only_rpc_submissions_are_validated_as_such(&pool, &api).await;
+	}
+
+	#[tokio::test]
+	async fn background_revalidation_uses_revalidated_priority_and_aborts_on_new_block() {
+		let (pool, api) = test_pool(Default::default());
+		pool_scenarios::background_revalidation_uses_revalidated_priority_and_aborts_on_new_block(
+			&pool, &api,
+		)
+		.await;
 	}
 }

@@ -86,8 +86,12 @@ pub const RPC_VALIDATION_WORKERS: usize = 2;
 const RPC_VALIDATION_WORKER_NAMES: [&str; RPC_VALIDATION_WORKERS] =
 	["transaction-pool-rpc-task-0", "transaction-pool-rpc-task-1"];
 
-/// The Submitted and the Maintained lane to a group of validation workers.
-type ValidationLanes = (mpsc::Sender<ValidationTask>, mpsc::Sender<ValidationTask>);
+/// The Revalidated, Submitted, and Maintained lanes to a group of validation workers.
+struct ValidationLanes {
+	revalidated: mpsc::Sender<ValidationTask>,
+	submitted: mpsc::Sender<ValidationTask>,
+	maintained: mpsc::Sender<ValidationTask>,
+}
 
 /// The transaction pool logic for full client.
 pub struct FullChainApi<Client, Block> {
@@ -96,6 +100,7 @@ pub struct FullChainApi<Client, Block> {
 	metrics: Option<Arc<ApiMetrics>>,
 	validation_lanes: ValidationLanes,
 	rpc_validation_lanes: ValidationLanes,
+	validate_transaction_revalidated_stats: DurationSlidingStats,
 	validate_transaction_normal_stats: DurationSlidingStats,
 	validate_transaction_maintained_stats: DurationSlidingStats,
 }
@@ -103,12 +108,13 @@ pub struct FullChainApi<Client, Block> {
 /// Boxed validation job scheduled on a worker lane.
 type ValidationTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Receive the next validation job, preferring the Maintained lane when both are ready.
+/// Receive the next validation job, strictly preferring Maintained > Submitted > Revalidated.
 ///
-/// `biased` is required: an unbiased `tokio::select!` polls branches in random order, so
-/// `ValidateTransactionPriority::Maintained` would not actually outrank Submitted work.
+/// `biased` is required: an unbiased `tokio::select!` polls branches in random order, so higher
+/// priority lanes would not actually outrank lower priority work.
 async fn recv_next_validation_task(
-	receiver_normal: Arc<Mutex<mpsc::Receiver<ValidationTask>>>,
+	receiver_revalidated: Arc<Mutex<mpsc::Receiver<ValidationTask>>>,
+	receiver_submitted: Arc<Mutex<mpsc::Receiver<ValidationTask>>>,
 	receiver_maintained: Arc<Mutex<mpsc::Receiver<ValidationTask>>>,
 ) -> Option<ValidationTask> {
 	tokio::select! {
@@ -117,7 +123,10 @@ async fn recv_next_validation_task(
 			receiver_maintained.lock().await.recv().await
 		} => Some(task),
 		Some(task) = async {
-			receiver_normal.lock().await.recv().await
+			receiver_submitted.lock().await.recv().await
+		} => Some(task),
+		Some(task) = async {
+			receiver_revalidated.lock().await.recv().await
 		} => Some(task),
 		else => None,
 	}
@@ -126,7 +135,8 @@ async fn recv_next_validation_task(
 /// Spawn a validation task that will be used by the transaction pool to validate transactions.
 fn spawn_validation_pool_task(
 	name: &'static str,
-	receiver_normal: Arc<Mutex<mpsc::Receiver<ValidationTask>>>,
+	receiver_revalidated: Arc<Mutex<mpsc::Receiver<ValidationTask>>>,
+	receiver_submitted: Arc<Mutex<mpsc::Receiver<ValidationTask>>>,
 	receiver_maintained: Arc<Mutex<mpsc::Receiver<ValidationTask>>>,
 	spawner: &impl SpawnEssentialNamed,
 	stats: DurationSlidingStats,
@@ -139,9 +149,12 @@ fn spawn_validation_pool_task(
 			loop {
 				let start = Instant::now();
 
-				let Some(task) =
-					recv_next_validation_task(receiver_normal.clone(), receiver_maintained.clone())
-						.await
+				let Some(task) = recv_next_validation_task(
+					receiver_revalidated.clone(),
+					receiver_submitted.clone(),
+					receiver_maintained.clone(),
+				)
+				.await
 				else {
 					return;
 				};
@@ -181,15 +194,18 @@ fn spawn_validation_workers(
 	let stats = DurationSlidingStats::new(Duration::from_secs(STAT_SLIDING_WINDOW));
 	let blocking_stats = DurationSlidingStats::new(Duration::from_secs(STAT_SLIDING_WINDOW));
 
-	let (sender, receiver) = mpsc::channel(1);
-	let (sender_maintained, receiver_maintained) = mpsc::channel(1);
+	let (revalidated, receiver_revalidated) = mpsc::channel(1);
+	let (submitted, receiver_submitted) = mpsc::channel(1);
+	let (maintained, receiver_maintained) = mpsc::channel(1);
 
-	let receiver = Arc::new(Mutex::new(receiver));
+	let receiver_revalidated = Arc::new(Mutex::new(receiver_revalidated));
+	let receiver_submitted = Arc::new(Mutex::new(receiver_submitted));
 	let receiver_maintained = Arc::new(Mutex::new(receiver_maintained));
 	for name in names {
 		spawn_validation_pool_task(
 			name,
-			receiver.clone(),
+			receiver_revalidated.clone(),
+			receiver_submitted.clone(),
 			receiver_maintained.clone(),
 			spawner,
 			stats.clone(),
@@ -197,7 +213,7 @@ fn spawn_validation_workers(
 		);
 	}
 
-	(sender, sender_maintained)
+	ValidationLanes { revalidated, submitted, maintained }
 }
 
 /// Runs the validation `job` on a validation worker of `lane`.
@@ -259,6 +275,9 @@ impl<Client, Block> FullChainApi<Client, Block> {
 			),
 			_marker: Default::default(),
 			metrics,
+			validate_transaction_revalidated_stats: DurationSlidingStats::new(Duration::from_secs(
+				STAT_SLIDING_WINDOW,
+			)),
 			validate_transaction_normal_stats: DurationSlidingStats::new(Duration::from_secs(
 				STAT_SLIDING_WINDOW,
 			)),
@@ -309,21 +328,24 @@ where
 	) -> Result<TransactionValidity, Self::Error> {
 		let start = Instant::now();
 		let client = self.client.clone();
-		let (submitted_lane, maintained_lane) = self.validation_lanes();
-		let (stats, validation_pool, prefix) =
-			if validation_priority == ValidateTransactionPriority::Maintained {
-				(
-					self.validate_transaction_maintained_stats.clone(),
-					maintained_lane,
-					"validate_transaction_maintained_stats",
-				)
-			} else {
-				(
-					self.validate_transaction_normal_stats.clone(),
-					submitted_lane,
-					"validate_transaction_stats",
-				)
-			};
+		let lanes = self.validation_lanes();
+		let (stats, validation_pool, prefix) = match validation_priority {
+			ValidateTransactionPriority::Maintained => (
+				self.validate_transaction_maintained_stats.clone(),
+				&lanes.maintained,
+				"validate_transaction_maintained_stats",
+			),
+			ValidateTransactionPriority::Submitted => (
+				self.validate_transaction_normal_stats.clone(),
+				&lanes.submitted,
+				"validate_transaction_stats",
+			),
+			ValidateTransactionPriority::Revalidated => (
+				self.validate_transaction_revalidated_stats.clone(),
+				&lanes.revalidated,
+				"validate_transaction_revalidated_stats",
+			),
+		};
 		let metrics = self.metrics.clone();
 
 		metrics.report(|m| m.validations_scheduled.inc());
@@ -478,52 +500,101 @@ where
 mod validation_lane_tests {
 	use super::*;
 	use sp_runtime::transaction_validity::InvalidTransaction;
-	use std::sync::atomic::{AtomicU8, Ordering};
 
-	/// When both lanes have a ready job, Maintained must always win.
+	/// When all lanes have ready work, the worker must strictly drain Maintained > Submitted >
+	/// Revalidated.
 	#[tokio::test]
-	async fn recv_next_validation_task_prefers_maintained_lane() {
+	async fn recv_next_validation_task_prefers_maintained_then_submitted_then_revalidated() {
 		const TRIALS: usize = 32;
 		for _ in 0..TRIALS {
-			let (tx_normal, rx_normal) = mpsc::channel(1);
+			let (tx_revalidated, rx_revalidated) = mpsc::channel(1);
+			let (tx_submitted, rx_submitted) = mpsc::channel(1);
 			let (tx_maintained, rx_maintained) = mpsc::channel(1);
-			let rx_normal = Arc::new(Mutex::new(rx_normal));
+			let rx_revalidated = Arc::new(Mutex::new(rx_revalidated));
+			let rx_submitted = Arc::new(Mutex::new(rx_submitted));
 			let rx_maintained = Arc::new(Mutex::new(rx_maintained));
 
-			let which = Arc::new(AtomicU8::new(0));
-			let which_normal = which.clone();
-			let which_maintained = which.clone();
-
-			tx_normal
-				.send(
+			let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+			for (tx, label) in [(tx_revalidated, 1u8), (tx_submitted, 2u8), (tx_maintained, 3u8)] {
+				let order = order.clone();
+				tx.send(
 					async move {
-						which_normal.store(1, Ordering::SeqCst);
+						order.lock().push(label);
 					}
 					.boxed(),
 				)
 				.await
 				.unwrap();
-			tx_maintained
-				.send(
-					async move {
-						which_maintained.store(2, Ordering::SeqCst);
-					}
-					.boxed(),
+			}
+
+			for _ in 0..3 {
+				let task = recv_next_validation_task(
+					rx_revalidated.clone(),
+					rx_submitted.clone(),
+					rx_maintained.clone(),
 				)
 				.await
-				.unwrap();
-
-			let task = recv_next_validation_task(rx_normal, rx_maintained)
-				.await
-				.expect("both lanes have work");
-			task.await;
+				.expect("lane has work");
+				task.await;
+			}
 
 			assert_eq!(
-				which.load(Ordering::SeqCst),
-				2,
-				"Maintained lane must be preferred when both lanes are ready"
+				*order.lock(),
+				vec![3, 2, 1],
+				"lanes must drain strictly in Maintained > Submitted > Revalidated order"
 			);
 		}
+	}
+
+	/// A queued Revalidated task must yield to Maintained and Submitted work on the same worker.
+	#[tokio::test]
+	async fn revalidated_backlog_does_not_delay_submitted_or_maintained() {
+		let lanes = spawn_validation_workers(["single-worker"], &ThreadSpawner);
+		let (started, mut has_started) = mpsc::unbounded_channel();
+		let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+		let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+		let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+		lanes
+			.revalidated
+			.send(
+				async move {
+					let _ = started.send(());
+					let _ = may_finish.recv();
+				}
+				.boxed(),
+			)
+			.await
+			.unwrap();
+		has_started.recv().await.expect("first revalidation reaches worker");
+
+		for (lane, label) in [
+			(&lanes.revalidated, "revalidated"),
+			(&lanes.submitted, "submitted"),
+			(&lanes.maintained, "maintained"),
+		] {
+			let order = order.clone();
+			let done_tx = done_tx.clone();
+			lane.send(
+				async move {
+					order.lock().push(label);
+					let _ = done_tx.send(());
+				}
+				.boxed(),
+			)
+			.await
+			.unwrap();
+		}
+
+		finish.send(()).expect("release worker");
+		for _ in 0..3 {
+			tokio::time::timeout(Duration::from_secs(10), done_rx.recv())
+				.await
+				.expect("task completes")
+				.expect("channel open");
+		}
+
+		assert_eq!(*order.lock(), vec!["maintained", "submitted", "revalidated"]);
 	}
 
 	#[derive(Clone)]
@@ -557,8 +628,8 @@ mod validation_lane_tests {
 	/// validation must wait for it, and the other worker must stay free for everything else.
 	#[tokio::test]
 	async fn validation_of_a_cancelled_budgeted_submission_keeps_its_turn_until_it_finishes() {
-		let (lane, _maintained_lane) =
-			spawn_validation_workers(VALIDATION_WORKER_NAMES, &ThreadSpawner);
+		let lanes = spawn_validation_workers(VALIDATION_WORKER_NAMES, &ThreadSpawner);
+		let lane = lanes.submitted;
 		let budget =
 			Arc::new(validation_budget::ValidationBudget::new(8, Duration::from_secs(3600)));
 
@@ -614,8 +685,8 @@ mod validation_lane_tests {
 	/// whole, and the one that does not spends it.
 	#[tokio::test]
 	async fn validation_on_a_worker_spends_of_its_budget_only_if_it_fails() {
-		let (lane, _maintained_lane) =
-			spawn_validation_workers(VALIDATION_WORKER_NAMES, &ThreadSpawner);
+		let lanes = spawn_validation_workers(VALIDATION_WORKER_NAMES, &ThreadSpawner);
+		let lane = lanes.submitted;
 		let budget =
 			Arc::new(validation_budget::ValidationBudget::new(1, Duration::from_secs(3600)));
 		let validate = |job: fn() -> Result<TransactionValidity, Error>| {
@@ -702,13 +773,14 @@ mod validation_lane_tests {
 
 		for submitting_runtime in [&shared_runtime, &rpc_runtime] {
 			submitting_runtime.block_on(async {
-				let (submitted, maintained) =
-					rpc_submission(async { api.validation_lanes() }).await;
-				for lane in [submitted, maintained] {
+				let rpc_lanes = rpc_submission(async { api.validation_lanes() }).await;
+				for lane in [&rpc_lanes.revalidated, &rpc_lanes.submitted, &rpc_lanes.maintained] {
 					assert_eq!(validating_thread(lane).await.as_deref(), Some(RPC_THREAD));
 				}
-				let (submitted, maintained) = api.validation_lanes();
-				for lane in [submitted, maintained] {
+				let shared_lanes = api.validation_lanes();
+				for lane in
+					[&shared_lanes.revalidated, &shared_lanes.submitted, &shared_lanes.maintained]
+				{
 					assert_eq!(validating_thread(lane).await.as_deref(), Some(SHARED_THREAD));
 				}
 			});
@@ -722,7 +794,7 @@ mod validation_lane_tests {
 		let gate = Arc::new(parking_lot::Mutex::new(()));
 
 		shared_runtime.block_on(async {
-			let (rpc_lane, _) = rpc_submission(async { api.validation_lanes() }).await;
+			let rpc_lane = &rpc_submission(async { api.validation_lanes() }).await.submitted;
 			let closed_gate = gate.lock();
 			// Enough validations to occupy the shared workers as well, were they to take them.
 			let mut stuck_rpc_validations = futures::future::join_all(
@@ -735,8 +807,10 @@ mod validation_lane_tests {
 				}),
 			);
 			let other_validations = async {
-				let (submitted, maintained) = api.validation_lanes();
-				for lane in [submitted, maintained] {
+				let shared_lanes = api.validation_lanes();
+				for lane in
+					[&shared_lanes.revalidated, &shared_lanes.submitted, &shared_lanes.maintained]
+				{
 					validating_thread(lane).await;
 				}
 			};

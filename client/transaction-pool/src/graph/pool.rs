@@ -62,15 +62,17 @@ pub type ValidatedTransactionFor<A> =
 	ValidatedTransaction<ExtrinsicHash<A>, ExtrinsicFor<A>, <A as ChainApi>::Error>;
 
 /// The priority of request to validate the transaction.
-#[derive(PartialEq, Copy, Clone)]
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub enum ValidateTransactionPriority {
-	/// Validate the newly submitted transactions
+	/// Background revalidation of transactions already in the pool.
 	///
-	/// Validation will be done with lower priority.
+	/// Validation runs at the lowest priority so it never delays new submissions or maintenance.
+	Revalidated,
+	/// Validate newly submitted transactions.
 	Submitted,
-	/// Validate the transaction during maintainance process,
+	/// Validate transactions during pool maintenance.
 	///
-	/// Validation will be performed with higher priority.
+	/// Validation runs at the highest priority.
 	Maintained,
 }
 

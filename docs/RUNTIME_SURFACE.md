@@ -97,7 +97,7 @@ All `Config` impls live in `runtime/src/configs/mod.rs` unless noted.
 ### Index 0 — `System` (`frame-system`, local fork)
 - Config via `#[derive_impl(SolochainDefaultConfig)]`. `Block = Block`, `Hashing = BlakeTwo256`, `AccountData = pallet_balances::AccountData<Balance>`, `SS58Prefix = 189`, `MaxConsumers = 16`, `BlockHashCount = 4096`.
 - `RuntimeBlockWeights`: 6s ref_time, `proof_size = u64::MAX` (uncapped — solo PoW chain).
-- `RuntimeBlockLength`: 5 MB, normal dispatch ratio 75%.
+- `RuntimeBlockLength`: 5 MB, normal dispatch ratio 75%, with `MAX_INHERENT_BLOCK_LENGTH` (256 bytes) reserved for mandatory inherents on single `Normal`/`Operational` extrinsics.
 - **Local fork additions:** `ZkTreeRoot` storage + `set_zk_tree_root` / `deposit_log` helpers; intra-block entropy.
 - **Calls (call_index):** `remark`(0), `set_heap_pages`(1), `set_code`(2), `set_code_without_checks`(3), `set_storage`(4), `kill_storage`(5), `kill_prefix`(6), `remark_with_event`(7), `do_task`(8), `authorize_upgrade`(9), `authorize_upgrade_without_checks`(10), `apply_authorized_upgrade`(11).
 

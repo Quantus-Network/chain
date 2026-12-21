@@ -74,6 +74,11 @@ use sp_core::U512;
 
 const NORMAL_DISPATCH_RATIO: Perbill = Perbill::from_percent(75);
 
+/// Bytes reserved in each block's length budget for mandatory inherents (`Timestamp::set` is at
+/// most 13 bytes) so a single `Normal` or `Operational` extrinsic that cannot fit alongside them
+/// is rejected at transaction-pool admission instead of remaining unincludable in the ready set.
+pub const MAX_INHERENT_BLOCK_LENGTH: u32 = 256;
+
 parameter_types! {
 	pub const BlockHashCount: BlockNumber = 4096;
 	pub const Version: RuntimeVersion = VERSION;
@@ -90,12 +95,14 @@ parameter_types! {
 		Weight::from_parts(6u64 * WEIGHT_REF_TIME_PER_SECOND, u64::MAX),
 		NORMAL_DISPATCH_RATIO,
 	);
-	/// Maximum block length (5 MB).
+	/// Maximum block length (5 MB), reserving `MAX_INHERENT_BLOCK_LENGTH` for mandatory inherents.
 	///
 	/// Estimated network transfer times:
 	/// - Download: 100 Mbps link ~600ms, 1 Gbps link ~200ms
 	/// - Upload: 10 Mbps link ~4.1s, 100 Mbps link ~500ms
-	pub RuntimeBlockLength: BlockLength = BlockLength::max_with_normal_ratio(5 * 1024 * 1024, NORMAL_DISPATCH_RATIO);
+	pub RuntimeBlockLength: BlockLength =
+		BlockLength::max_with_normal_ratio(5 * 1024 * 1024, NORMAL_DISPATCH_RATIO)
+			.with_inherent_length_reserve(MAX_INHERENT_BLOCK_LENGTH);
 	pub const SS58Prefix: u8 = 189;
 }
 

@@ -82,6 +82,10 @@ pub(crate) struct MockChainApi {
 	rpc_validation_count: AtomicUsize,
 	/// Number of performed `validate_transaction` calls that pool maintenance made.
 	maintained_validation_count: AtomicUsize,
+	/// Number of performed `validate_transaction` calls that background revalidation made.
+	revalidated_validation_count: AtomicUsize,
+	/// Number of performed `validate_transaction` calls grouped by target block hash.
+	validations_by_block: Mutex<HashMap<H256, usize>>,
 	/// Known blocks: hash to parent hash and body.
 	blocks: Mutex<HashMap<H256, (H256, Vec<Extrinsic>)>>,
 	/// Block at which `validate_transaction` calls wait instead of returning.
@@ -109,6 +113,16 @@ impl MockChainApi {
 	/// Returns the number of `validate_transaction` calls that pool maintenance made.
 	pub(crate) fn maintained_validation_count(&self) -> usize {
 		self.maintained_validation_count.load(Ordering::Relaxed)
+	}
+
+	/// Returns the number of `validate_transaction` calls that background revalidation made.
+	pub(crate) fn revalidated_validation_count(&self) -> usize {
+		self.revalidated_validation_count.load(Ordering::Relaxed)
+	}
+
+	/// Returns the number of `validate_transaction` calls performed against `block`.
+	pub(crate) fn validations_at(&self, block: H256) -> usize {
+		self.validations_by_block.lock().get(&block).copied().unwrap_or(0)
 	}
 
 	/// Makes `validate_transaction` calls at `block` wait until this is called with another
@@ -159,9 +173,16 @@ impl graph::ChainApi for MockChainApi {
 		uxt: ExtrinsicFor<Self>,
 		priority: ValidateTransactionPriority,
 	) -> Result<TransactionValidity, Self::Error> {
-		let is_maintained = priority == ValidateTransactionPriority::Maintained;
-		self.maintained_validation_count
-			.fetch_add(is_maintained.into(), Ordering::Relaxed);
+		match priority {
+			ValidateTransactionPriority::Maintained => {
+				self.maintained_validation_count.fetch_add(1, Ordering::Relaxed);
+			},
+			ValidateTransactionPriority::Revalidated => {
+				self.revalidated_validation_count.fetch_add(1, Ordering::Relaxed);
+			},
+			ValidateTransactionPriority::Submitted => {},
+		}
+		*self.validations_by_block.lock().entry(at).or_default() += 1;
 		let mut turn = validation_budget::ValidationBudget::turn().await;
 		self.budgeted_validation_count.fetch_add(turn.iter().count(), Ordering::Relaxed);
 		self.rpc_validation_count

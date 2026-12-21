@@ -453,6 +453,11 @@ impl<Hash: hash::Hash + Member + Serialize, Ex: std::fmt::Debug> BasePool<Hash, 
 		self.ready.get()
 	}
 
+	/// Returns the hashes of all ready transactions in the pool.
+	pub fn ready_hashes(&self) -> Vec<Hash> {
+		self.ready.hashes()
+	}
+
 	/// Returns an iterator over future transactions in the pool.
 	pub fn futures(&self) -> impl Iterator<Item = &Transaction<Hash, Ex>> {
 		self.future.all()
