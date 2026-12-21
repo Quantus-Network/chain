@@ -793,11 +793,55 @@ impl HighSecurityConfig {
 			RuntimeCall::ReversibleTransfers(
 				pallet_reversible_transfers::Call::schedule_transfer { dest, .. },
 			) => matches!(dest, MultiAddress::Id(_)),
+			leaf => Self::is_intervention_leaf(leaf),
+		}
+	}
+
+	fn is_intervention_leaf(call: &RuntimeCall) -> bool {
+		matches!(
+			call,
 			RuntimeCall::ReversibleTransfers(
 				pallet_reversible_transfers::Call::cancel { .. } |
-				pallet_reversible_transfers::Call::recover_funds { .. },
-			) => true,
-			_ => false,
+					pallet_reversible_transfers::Call::recover_funds { .. },
+			)
+		)
+	}
+
+	fn is_intervention_call(call: &RuntimeCall) -> bool {
+		let leaves = Self::leaves(call);
+		let count = leaves.len() as u32;
+		count > 0 &&
+			count <= MaxHighSecurityBatchLen::get() &&
+			leaves.iter().all(Self::is_intervention_leaf)
+	}
+
+	/// Whether every leaf of `call` is a `cancel` or `recover_funds` that `who`
+	/// is currently entitled to dispatch. Performs at most
+	/// [`Self::intervention_reads`] storage reads (`PendingTransfers` or
+	/// `HighSecurityAccounts`).
+	pub fn is_authorized_intervention(who: &AccountId, call: &RuntimeCall) -> bool {
+		Self::is_intervention_call(call) &&
+			Self::leaves(call).iter().all(|leaf| match leaf {
+				RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
+					tx_id,
+				}) => pallet_reversible_transfers::PendingTransfers::<Runtime>::get(tx_id)
+					.is_some_and(|pending| pending.guardian == *who),
+				RuntimeCall::ReversibleTransfers(
+					pallet_reversible_transfers::Call::recover_funds { account },
+				) =>
+					pallet_reversible_transfers::Pallet::<Runtime>::get_guardian(account).as_ref() ==
+						Some(who),
+				_ => false,
+			})
+	}
+
+	/// Database reads [`Self::is_authorized_intervention`] performs for `call`:
+	/// one per leaf for a whitelisted intervention call, zero otherwise.
+	pub fn intervention_reads(call: &RuntimeCall) -> u64 {
+		if Self::is_intervention_call(call) {
+			Self::leaves(call).len() as u64
+		} else {
+			0
 		}
 	}
 

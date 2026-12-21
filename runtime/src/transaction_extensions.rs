@@ -14,6 +14,7 @@ use sp_runtime::{
 	traits::{
 		AsSystemOriginSigner, DispatchInfoOf, PostDispatchInfoOf, TransactionExtension, Zero,
 	},
+	transaction_validity::TransactionPriority,
 	DispatchResult, Weight,
 };
 
@@ -37,6 +38,12 @@ pub const HIGH_SECURITY_FEE_LIMIT_EXCEEDED: u8 = 5;
 /// `now + delay` nor any agenda the transfer may slide to has a `LOWEST_PRIORITY`
 /// slot left for a high-security signer's `schedule_transfer`.
 pub const HIGH_SECURITY_AGENDA_FULL: u8 = 6;
+
+/// Priority boost for a high-security guardian's authorized `cancel` or
+/// `recover_funds` (single call or flat `batch_all`). Leaves half the `u64`
+/// range so `ChargeTransactionPayment` still orders lighter interventions first
+/// while keeping normal-class tip bidding unreachable.
+pub const HIGH_SECURITY_GUARDIAN_PRIORITY: TransactionPriority = TransactionPriority::MAX / 2;
 
 /// Transaction extension for reversible accounts
 ///
@@ -81,7 +88,9 @@ impl<T: pallet_reversible_transfers::Config + Send + Sync + alloc::fmt::Debug>
 		// plus, for a call that schedules a transfer, the `Scheduler::Agenda`
 		// reads of the agendas it may slide to and, after a `cancel` or
 		// `recover_funds` in the same batch, the reads that credit the slots
-		// those give back (`agenda_fits_reads`, zero for every other call shape).
+		// those give back, or for a whitelisted `cancel`/`recover_funds` call
+		// or batch, one authorization read per leaf for the guardian priority
+		// boost (`call_reads`, zero for every other call shape).
 		// The pallet helpers (`hs_quota_has_room` / `record_hs_quota`) do
 		// not re-read `HighSecurityAccounts`, so it is read exactly once.
 		// All other traffic
@@ -92,7 +101,7 @@ impl<T: pallet_reversible_transfers::Config + Send + Sync + alloc::fmt::Debug>
 		// usage across the runtime.
 		T::DbWeight::get()
 			.reads_writes(8, 1)
-			.saturating_add(T::DbWeight::get().reads(Self::agenda_fits_reads(call)))
+			.saturating_add(T::DbWeight::get().reads(Self::call_reads(call)))
 	}
 
 	fn prepare(
@@ -220,7 +229,15 @@ impl<T: pallet_reversible_transfers::Config + Send + Sync + alloc::fmt::Debug>
 			}
 		}
 
-		Ok((ValidTransaction::default(), is_high_security, origin))
+		let priority = if is_high_security &&
+			crate::configs::HighSecurityConfig::is_authorized_intervention(who, call)
+		{
+			HIGH_SECURITY_GUARDIAN_PRIORITY
+		} else {
+			0
+		};
+
+		Ok((ValidTransaction { priority, ..Default::default() }, is_high_security, origin))
 	}
 
 	fn post_dispatch_details(
@@ -241,10 +258,11 @@ impl<T: pallet_reversible_transfers::Config + Send + Sync + alloc::fmt::Debug>
 
 impl<T: pallet_reversible_transfers::Config + Send + Sync> ReversibleTransactionExtension<T> {
 	/// Reads `validate` performs for `call` beyond the fixed seven of `weight()`:
-	/// the agendas a `schedule_transfer` may slide to, and crediting the agenda
-	/// slots a `cancel` or `recover_funds` frees ahead of it in the same batch.
-	fn agenda_fits_reads(call: &RuntimeCall) -> u64 {
+	/// either the agenda-slide and slot-credit reads for a call that schedules
+	/// transfers, or the per-leaf authorization reads for a guardian intervention.
+	fn call_reads(call: &RuntimeCall) -> u64 {
 		crate::configs::HighSecurityConfig::agenda_fits_reads(call)
+			.saturating_add(crate::configs::HighSecurityConfig::intervention_reads(call))
 	}
 
 	/// Whether the state `validate` runs on already fixes the agenda a transfer
@@ -260,12 +278,12 @@ impl<T: pallet_reversible_transfers::Config + Send + Sync> ReversibleTransaction
 
 	/// What a non-high-security signer gets back from `weight()`: the fee
 	/// ceiling's multiplier read, the agenda-room reads, the quota ring
-	/// reads/write and any agenda-credit reads, all of which only a high-security
+	/// reads/write and any call-shaped reads, all of which only a high-security
 	/// signer performs.
 	pub fn non_high_security_refund(call: &RuntimeCall) -> Weight {
 		T::DbWeight::get()
 			.reads_writes(7, 1)
-			.saturating_add(T::DbWeight::get().reads(Self::agenda_fits_reads(call)))
+			.saturating_add(T::DbWeight::get().reads(Self::call_reads(call)))
 	}
 }
 
@@ -1404,8 +1422,9 @@ mod tests {
 		// A call that schedules a transfer also pays for reading the agendas it
 		// may slide to, and after a `cancel` or `recover_funds` for the reads that
 		// credit the slots those free: two per `cancel`, two plus
-		// `MaxPendingPerAccount` per `recover_funds`. A batch that schedules
-		// nothing is not walked and pays nothing extra.
+		// `MaxPendingPerAccount` per `recover_funds`. A whitelisted intervention
+		// call or batch pays one authorization read per leaf for the guardian
+		// priority check.
 		let schedule = RuntimeCall::ReversibleTransfers(
 			pallet_reversible_transfers::Call::schedule_transfer {
 				dest: MultiAddress::Id(bob()),
@@ -1432,7 +1451,16 @@ mod tests {
 		);
 		let slide = u64::from(pallet_reversible_transfers::MAX_SCHEDULE_RETRIES);
 		assert_eq!(weight_of(&schedule), db.reads_writes(8, 1).saturating_add(db.reads(slide)));
-		assert_eq!(weight_of(&batch(vec![cancel.clone(), recover.clone()])), db.reads_writes(8, 1));
+		assert_eq!(weight_of(&cancel), db.reads_writes(9, 1));
+		assert_eq!(weight_of(&recover), db.reads_writes(9, 1));
+		let intervention_batch = batch(vec![cancel.clone(), recover.clone()]);
+		assert_eq!(weight_of(&intervention_batch), db.reads_writes(10, 1));
+		assert_eq!(
+			ReversibleTransactionExtension::<Runtime>::non_high_security_refund(
+				&intervention_batch
+			),
+			db.reads_writes(9, 1)
+		);
 		let mixed = batch(vec![cancel.clone(), recover.clone(), schedule.clone(), cancel.clone()]);
 		assert_eq!(
 			weight_of(&mixed),
@@ -1768,6 +1796,141 @@ mod tests {
 				pallet_reversible_transfers::HighSecurityTxQuota::<Runtime>::get(charlie()).len(),
 				5
 			);
+		});
+	}
+
+	#[test]
+	fn test_high_security_guardian_intervention_priority() {
+		let fund = |who: &AccountId| {
+			<Balances as frame_support::traits::Currency<AccountId>>::make_free_balance_be(
+				who,
+				EXISTENTIAL_DEPOSIT * 100,
+			);
+		};
+		let validate_priority = |signer: AccountId, call: &RuntimeCall| -> TransactionPriority {
+			ReversibleTransactionExtension::<Runtime>::new()
+				.validate(
+					RuntimeOrigin::signed(signer),
+					call,
+					&Default::default(),
+					0,
+					(),
+					&TxBaseImplication::<()>(()),
+					frame_support::pallet_prelude::TransactionSource::External,
+				)
+				.expect("call must pass validation")
+				.0
+				.priority
+		};
+
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			let delay = ReversibleTransfers::is_high_security(&charlie()).unwrap().delay;
+			let eve = AccountId32::from([5; 32]);
+			let ferdie = AccountId32::from([6; 32]);
+			for account in [dave(), eve.clone(), ferdie.clone()] {
+				fund(&account);
+			}
+
+			// Dave and Eve are guarded by high-security Charlie.
+			for ward in [dave(), eve.clone()] {
+				assert_ok!(ReversibleTransfers::set_high_security(
+					RuntimeOrigin::signed(ward),
+					delay,
+					charlie(),
+				));
+			}
+
+			// Ferdie schedules a one-time transfer, then enrolls as high-security.
+			assert_ok!(ReversibleTransfers::schedule_transfer_with_delay(
+				RuntimeOrigin::signed(ferdie.clone()),
+				MultiAddress::Id(bob()),
+				EXISTENTIAL_DEPOSIT,
+				delay,
+			));
+			assert_ok!(ReversibleTransfers::set_high_security(
+				RuntimeOrigin::signed(ferdie.clone()),
+				delay,
+				alice(),
+			));
+
+			for sender in [dave(), dave(), charlie()] {
+				assert_ok!(ReversibleTransfers::schedule_transfer(
+					RuntimeOrigin::signed(sender),
+					MultiAddress::Id(bob()),
+					EXISTENTIAL_DEPOSIT,
+				));
+			}
+
+			let dave_txs: Vec<sp_core::H256> =
+				pallet_reversible_transfers::PendingTransfersBySender::<Runtime>::get(dave())
+					.into_iter()
+					.collect();
+			let charlie_tx =
+				pallet_reversible_transfers::PendingTransfersBySender::<Runtime>::get(charlie())[0];
+			let ferdie_tx = pallet_reversible_transfers::PendingTransfersBySender::<Runtime>::get(
+				ferdie.clone(),
+			)[0];
+
+			let schedule = RuntimeCall::ReversibleTransfers(
+				pallet_reversible_transfers::Call::schedule_transfer {
+					dest: MultiAddress::Id(bob()),
+					amount: EXISTENTIAL_DEPOSIT,
+				},
+			);
+			let cancel = |tx_id: sp_core::H256| {
+				RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
+					tx_id,
+				})
+			};
+			let recover = |account: AccountId| {
+				RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::recover_funds {
+					account,
+				})
+			};
+			let batch = |calls: Vec<RuntimeCall>| {
+				RuntimeCall::Utility(pallet_utility::Call::batch_all { calls })
+			};
+
+			// Every authorized cancel/recover shape from a high-security signer is boosted.
+			for call in [
+				cancel(dave_txs[0]),
+				recover(dave()),
+				recover(eve.clone()),
+				batch(vec![cancel(dave_txs[0]), cancel(dave_txs[1])]),
+				batch(vec![recover(dave()), recover(eve.clone())]),
+				batch(vec![cancel(dave_txs[0]), recover(eve.clone())]),
+			] {
+				assert_eq!(validate_priority(charlie(), &call), HIGH_SECURITY_GUARDIAN_PRIORITY);
+			}
+			assert_eq!(
+				validate_priority(ferdie.clone(), &cancel(ferdie_tx)),
+				HIGH_SECURITY_GUARDIAN_PRIORITY
+			);
+
+			// Unauthorized leaves, schedule_transfer, and mixed batches stay unboosted.
+			for call in [
+				cancel(sp_core::H256::default()),
+				cancel(charlie_tx),
+				cancel(ferdie_tx),
+				recover(charlie()),
+				recover(ferdie),
+				recover(bob()),
+				schedule.clone(),
+				batch(vec![cancel(dave_txs[0]), cancel(sp_core::H256::default())]),
+				batch(vec![cancel(dave_txs[0]), schedule]),
+			] {
+				assert_eq!(validate_priority(charlie(), &call), 0);
+			}
+
+			// Non-high-security guardians can already tip and are left unboosted.
+			for call in [
+				cancel(charlie_tx),
+				recover(charlie()),
+				batch(vec![cancel(charlie_tx), recover(charlie())]),
+			] {
+				assert_eq!(validate_priority(alice(), &call), 0);
+			}
 		});
 	}
 
