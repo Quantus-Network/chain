@@ -18,6 +18,7 @@ qp-header = { workspace = true }
 sc-client-api = { workspace = true, default-features = false }
 sc-consensus = { workspace = true }
 sc-executor = { workspace = true, default-features = true }
+sc-service = { workspace = true, default-features = false }
 sp-api = { workspace = true, default-features = false }
 sp-block-builder = { workspace = true, default-features = true }
 sp-blockchain = { workspace = true, default-features = false }

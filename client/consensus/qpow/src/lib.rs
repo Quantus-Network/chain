@@ -27,6 +27,7 @@ use sc_consensus::{
 	BasicQueue, BlockCheckParams, BlockImport, BlockImportParams, BoxBlockImport,
 	ForkChoiceStrategy, ImportResult, Verifier,
 };
+use sc_service::client::parent_extends_finalized_chain;
 use sp_block_builder::BlockBuilder as BlockBuilderApi;
 use sp_blockchain::HeaderBackend;
 use sp_consensus::{Environment, Error as ConsensusError, Proposer};
@@ -35,7 +36,7 @@ use sp_consensus_qpow::POW_ENGINE_ID;
 use sp_inherents::{CreateInherentDataProviders, InherentDataProvider};
 use sp_runtime::{
 	generic::{Digest, DigestItem},
-	traits::{CheckedAdd, Header as HeaderT, NumberFor, One, Saturating},
+	traits::{CheckedAdd, Header as HeaderT, NumberFor, One},
 };
 
 const LOG_TARGET: &str = "pow";
@@ -582,48 +583,6 @@ enum ParentCheck {
 	AlreadyInChain,
 	NumberMismatch,
 	NotInFinalizedChain,
-}
-
-fn parent_extends_finalized_chain<B, C>(
-	client: &C,
-	number: NumberFor<B>,
-	parent_hash: B::Hash,
-	parent_number: Option<NumberFor<B>>,
-) -> sp_blockchain::Result<bool>
-where
-	B: BlockT,
-	C: HeaderBackend<B> + sp_blockchain::HeaderMetadata<B, Error = sp_blockchain::Error>,
-{
-	let info = client.info();
-	if info.block_gap.is_some_and(|gap| number == gap.start) {
-		return Ok(true);
-	}
-	if number <= info.finalized_number {
-		return Ok(false);
-	}
-	let Some(parent_number) = parent_number else {
-		return Ok(true);
-	};
-	if parent_number < info.finalized_number {
-		return Ok(false);
-	}
-	if parent_number == info.finalized_number {
-		return Ok(parent_hash == info.finalized_hash);
-	}
-	if parent_hash == info.best_hash {
-		return Ok(true);
-	}
-	let mut current_hash = parent_hash;
-	let mut current_number = parent_number;
-	while current_number > info.finalized_number {
-		if client.hash(current_number)? == Some(current_hash) {
-			return Ok(true);
-		}
-		let metadata = client.header_metadata(current_hash)?;
-		current_hash = metadata.parent;
-		current_number = current_number.saturating_sub(One::one());
-	}
-	Ok(current_hash == info.finalized_hash)
 }
 
 fn check_extendable_parent<B, C>(

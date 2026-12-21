@@ -1871,7 +1871,12 @@ where
 	}
 }
 
-fn parent_extends_finalized_chain<Block, B>(
+/// Returns `true` if a block at `number` with parent `(parent_hash, parent_number)` can extend the
+/// finalized chain.
+///
+/// Returns `true` when `number` starts an existing block gap or when `parent_number` is `None`
+/// (unknown parent).
+pub fn parent_extends_finalized_chain<Block, B>(
 	blockchain: &B,
 	number: NumberFor<Block>,
 	parent_hash: Block::Hash,

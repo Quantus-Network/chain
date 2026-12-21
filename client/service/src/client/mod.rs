@@ -53,7 +53,7 @@ mod wasm_override;
 mod wasm_substitutes;
 
 pub use call_executor::LocalCallExecutor;
-pub use client::{Client, ClientConfig};
+pub use client::{parent_extends_finalized_chain, Client, ClientConfig};
 pub(crate) use code_provider::CodeProvider;
 
 pub use self::client::new_with_backend;

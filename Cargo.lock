@@ -8759,6 +8759,7 @@ dependencies = [
  "sc-client-db",
  "sc-consensus",
  "sc-executor",
+ "sc-service",
  "sp-api",
  "sp-block-builder",
  "sp-blockchain",
