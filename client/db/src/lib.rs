@@ -5387,9 +5387,11 @@ pub(crate) mod tests {
 			canonical.push(hash);
 			parent = hash;
 		}
+		// `force_delayed_canonicalize` runs before `blockchain.update_meta` advances `best_number`
+		// to 8, so committing #8 canonicalizes up to 7 - 3 = 4.
 		assert_eq!(
 			backend_canon.storage.state_db.last_canonicalized(),
-			LastCanonicalized::Block(5)
+			LastCanonicalized::Block(4)
 		);
 
 		// Add an uncanonicalized side fork at #6 so the migration also flushes fork journal
