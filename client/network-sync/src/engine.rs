@@ -980,7 +980,7 @@ where
 				debug!(target: LOG_TARGET, "Request to peer {peer_id:?} failed: {e:?}.");
 				debug!(target: LOG_TARGET, "Pending responses len after failure: {}", self.pending_responses.len());
 
-				let is_major = self.is_major_syncing.load(Ordering::Relaxed);
+				let is_major = self.strategy.is_major_syncing();
 				let should_gate = self.strategy.is_peer_drop_gated(&peer_id) &&
 					!self.strategy.disable_major_sync_gating();
 				let threshold = self.strategy.peer_drop_threshold();

@@ -36,11 +36,11 @@ pub struct Cli {
 	#[arg(long)]
 	pub enable_peer_sharing: bool,
 
-	/// Sync: maximum request failures before dropping a peer that is ahead.
+	/// Sync: maximum request failures before dropping a peer during major sync.
 	#[arg(long, default_value_t = 20)]
 	pub sync_max_timeouts_before_drop: u32,
 
-	/// Sync: disable request-failure tolerance for peers that are ahead.
+	/// Sync: disable request-failure tolerance during major sync.
 	#[arg(long, default_value_t = false)]
 	pub sync_disable_major_sync_gating: bool,
 

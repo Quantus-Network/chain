@@ -30,7 +30,10 @@
 
 use crate::{
 	block_relay_protocol::{BlockDownloader, BlockResponseError},
-	block_request_handler::MAX_BLOCKS_IN_RESPONSE,
+	block_request_handler::{
+		MAX_BLOCKS_IN_RESPONSE, MAX_ENCODED_HEADER_SIZE, MAX_EXTRINSICS_PER_BLOCK,
+		MAX_HEADER_DIGEST_ITEMS,
+	},
 	blocks::BlockCollection,
 	schema::v1::{StateRequest, StateResponse},
 	service::network::NetworkServiceHandle,
@@ -124,8 +127,13 @@ const STATE_SYNC_FINALITY_THRESHOLD: u32 = 8;
 /// so far behind.
 const MAJOR_SYNC_BLOCKS: u8 = 5;
 
-fn catch_up_request_is_gated<N: Ord>(peer_best: N, local_best: N, request_in_flight: bool) -> bool {
-	request_in_flight && peer_best > local_best
+fn catch_up_request_is_gated<N: Ord>(
+	major_syncing: bool,
+	peer_best: N,
+	local_best: N,
+	request_in_flight: bool,
+) -> bool {
+	major_syncing && request_in_flight && peer_best > local_best
 }
 
 /// Mirrors Bitcoin's IBD philosophy: only locally-held blocks (the import
@@ -466,9 +474,9 @@ where
 	}
 
 	fn remove_peer(&mut self, peer_id: &PeerId) {
-		self.blocks.clear_peer_download(peer_id);
+		self.blocks.clear_peer(peer_id);
 		if let Some(gap_sync) = &mut self.gap_sync {
-			gap_sync.blocks.clear_peer_download(peer_id)
+			gap_sync.blocks.clear_peer(peer_id);
 		}
 
 		if let Some(state) = self.peers.remove(peer_id) {
@@ -924,8 +932,14 @@ where
 
 	fn is_peer_drop_gated(&self, peer_id: &PeerId) -> bool {
 		let best_block = self.client.info().best_number;
+		let major_syncing = self.is_major_syncing();
 		self.peers.get(peer_id).is_some_and(|peer| {
-			catch_up_request_is_gated(peer.best_number, best_block, !peer.state.is_available())
+			catch_up_request_is_gated(
+				major_syncing,
+				peer.best_number,
+				best_block,
+				!peer.state.is_available(),
+			)
 		})
 	}
 
@@ -2792,6 +2806,18 @@ pub fn validate_blocks<Block: BlockT>(
 
 	for b in blocks {
 		if let Some(header) = &b.header {
+			if header.digest().logs.len() > MAX_HEADER_DIGEST_ITEMS ||
+				header.encoded_size() > MAX_ENCODED_HEADER_SIZE
+			{
+				debug!(
+					target: LOG_TARGET,
+					"Oversized header received from {} ({} bytes, {} digest items).",
+					peer_id,
+					header.encoded_size(),
+					header.digest().logs.len(),
+				);
+				return Err(BadPeer(*peer_id, rep::BAD_BLOCK));
+			}
 			let hash = header.hash();
 			if hash != b.hash {
 				debug!(
@@ -2804,6 +2830,15 @@ pub fn validate_blocks<Block: BlockT>(
 				return Err(BadPeer(*peer_id, rep::BAD_BLOCK));
 			}
 			if let Some(body) = &b.body {
+				if body.len() > MAX_EXTRINSICS_PER_BLOCK {
+					debug!(
+						target: LOG_TARGET,
+						"Oversized body received from {} ({} extrinsics).",
+						peer_id,
+						body.len(),
+					);
+					return Err(BadPeer(*peer_id, rep::BAD_BLOCK));
+				}
 				if !extrinsics_match_header::<Block>(header, body) {
 					debug!(
 						target: LOG_TARGET,
@@ -3111,10 +3146,20 @@ pub(crate) mod security_tests {
 	}
 
 	#[test]
-	fn transport_tolerance_does_not_wait_for_verified_sync() {
-		assert!(catch_up_request_is_gated(100u64, 0, true));
-		assert!(!catch_up_request_is_gated(100u64, 0, false));
-		assert!(!catch_up_request_is_gated(0u64, 0, true));
+	fn peer_drop_gating_requires_major_sync_backlog() {
+		assert!(!catch_up_request_is_gated(false, 100u64, 0, true));
+		assert!(catch_up_request_is_gated(true, 100u64, 0, true));
+		assert!(!catch_up_request_is_gated(true, 100u64, 0, false));
+		assert!(!catch_up_request_is_gated(true, 0u64, 0, true));
+
+		let mut sync = chain_sync(GenesisClient::new(), 1);
+		let peer_id = PeerId::random();
+		sync.add_peer(peer_id, H256::random(), 10_000);
+		assert!(!sync.block_requests().is_empty());
+		assert!(!sync.is_peer_drop_gated(&peer_id));
+
+		sync.best_queued_number = u64::from(MAJOR_SYNC_BLOCKS) + 1;
+		assert!(sync.is_peer_drop_gated(&peer_id));
 	}
 
 	#[test]
@@ -4655,5 +4700,82 @@ pub(crate) mod security_tests {
 
 		sync.on_request_failed(&peer, &RequestFailure::Network(OutboundFailure::Timeout));
 		assert_eq!(requested_block_counts(&sync.block_requests()), vec![32]);
+	}
+
+	#[test]
+	fn oversized_header_or_digest_is_rejected_in_validate_blocks() {
+		let peer = PeerId::random();
+		let many_digests_header = <<TestBlock as BlockT>::Header as HeaderT>::new(
+			1,
+			Default::default(),
+			Default::default(),
+			H256::zero(),
+			sp_runtime::generic::Digest {
+				logs: vec![
+					sp_runtime::generic::DigestItem::Other(Vec::new());
+					MAX_HEADER_DIGEST_ITEMS + 1
+				],
+			},
+		);
+		let blocks = vec![block_data(many_digests_header)];
+		assert_eq!(
+			validate_blocks(&blocks, &peer, Some(descending_request(1, 1))),
+			Err(BadPeer(peer, rep::BAD_BLOCK)),
+		);
+
+		let oversized_header = <<TestBlock as BlockT>::Header as HeaderT>::new(
+			1,
+			Default::default(),
+			Default::default(),
+			H256::zero(),
+			sp_runtime::generic::Digest {
+				logs: vec![sp_runtime::generic::DigestItem::Other(vec![
+					0u8;
+					MAX_ENCODED_HEADER_SIZE
+				])],
+			},
+		);
+		let blocks = vec![block_data(oversized_header)];
+		assert_eq!(
+			validate_blocks(&blocks, &peer, Some(descending_request(1, 1))),
+			Err(BadPeer(peer, rep::BAD_BLOCK)),
+		);
+	}
+
+	#[test]
+	fn oversized_body_is_rejected_in_validate_blocks() {
+		let peer = PeerId::random();
+		let mut block = block_data(header(1, H256::zero()));
+		block.body = Some(vec![TestXt::new_bare(MockCallU64(1)); MAX_EXTRINSICS_PER_BLOCK + 1]);
+		let blocks = vec![block];
+		assert_eq!(
+			validate_blocks(&blocks, &peer, Some(descending_request(1, 1))),
+			Err(BadPeer(peer, rep::BAD_BLOCK)),
+		);
+	}
+
+	#[test]
+	fn removing_peer_frees_its_unimported_buffered_blocks() {
+		let mut sync = chain_sync(GenesisClient::new(), 1);
+		let chain = chained_blocks(sync.client.genesis.hash(), 128, 128);
+		let holder = PeerId::random();
+		let attacker = PeerId::random();
+
+		// `holder` claims the lowest range 1..65; `attacker` gets and fills 65..129.
+		sync.add_peer(holder, chain[127].hash, 128);
+		assert_eq!(sync.block_requests().len(), 1);
+
+		sync.add_peer(attacker, chain[127].hash, 128);
+		let (peer, request) = sync.block_requests().remove(0);
+		assert_eq!(peer, attacker);
+
+		let response = capped_response(&chain, &request, MAX_BLOCKS_IN_RESPONSE);
+		sync.on_block_data(&attacker, Some(request), response).unwrap();
+		assert!(sync.blocks.peer_buffered_bytes(&attacker) > 0);
+		assert!(sync.blocks.buffered_bytes() > 0);
+
+		sync.remove_peer(&attacker);
+		assert_eq!(sync.blocks.peer_buffered_bytes(&attacker), 0);
+		assert_eq!(sync.blocks.buffered_bytes(), 0);
 	}
 }

@@ -17,16 +17,58 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::LOG_TARGET;
+use codec::Encode;
 use log::{debug, trace};
 use sc_network_common::sync::message;
 use sc_network_types::PeerId;
 use sp_arithmetic::traits::Saturating;
-use sp_runtime::traits::{Block as BlockT, Header as _, NumberFor, One, SaturatedConversion};
+use sp_runtime::{
+	generic::DigestItem,
+	traits::{Block as BlockT, Header as _, NumberFor, One, SaturatedConversion},
+};
 use std::{
 	cmp,
 	collections::{BTreeMap, HashMap},
+	mem,
 	ops::Range,
 };
+
+/// Maximum decoded block bytes held before import for a single peer.
+pub(crate) const MAX_BUFFERED_BYTES_PER_PEER: usize = 32 * 1024 * 1024;
+
+/// Maximum decoded block bytes held before import across all peers combined.
+pub(crate) const MAX_BUFFERED_BYTES: usize = 128 * 1024 * 1024;
+
+fn block_memory_size<B: BlockT>(block: &message::BlockData<B>) -> usize {
+	let header = block.header.as_ref().map_or(0, |header| {
+		header
+			.encoded_size()
+			.saturating_add(header.digest().logs.len().saturating_mul(mem::size_of::<DigestItem>()))
+	});
+	let body = block.body.as_ref().map_or(0, |extrinsics| {
+		extrinsics.len().saturating_mul(mem::size_of::<B::Extrinsic>()).saturating_add(
+			extrinsics.iter().fold(0usize, |acc, xt| acc.saturating_add(xt.encoded_size())),
+		)
+	});
+	let indexed_body = block.indexed_body.as_ref().map_or(0, |entries| {
+		entries.len().saturating_mul(mem::size_of::<Vec<u8>>()).saturating_add(
+			entries.iter().fold(0usize, |acc, entry| acc.saturating_add(entry.len())),
+		)
+	});
+	let receipt = block.receipt.as_ref().map_or(0, Vec::len);
+	let message_queue = block.message_queue.as_ref().map_or(0, Vec::len);
+	let justification = block.justification.as_ref().map_or(0, Vec::len);
+	let justifications = block.justifications.as_ref().map_or(0, Encode::encoded_size);
+
+	mem::size_of::<BlockData<B>>()
+		.saturating_add(header)
+		.saturating_add(body)
+		.saturating_add(indexed_body)
+		.saturating_add(receipt)
+		.saturating_add(message_queue)
+		.saturating_add(justification)
+		.saturating_add(justifications)
+}
 
 /// Block data with origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +82,7 @@ pub struct BlockData<B: BlockT> {
 #[derive(Debug)]
 enum BlockRangeState<B: BlockT> {
 	Downloading { len: NumberFor<B>, downloading: u32 },
-	Complete(Vec<BlockData<B>>),
+	Complete { blocks: Vec<BlockData<B>>, origin: Option<PeerId>, bytes: usize },
 	Queued { len: NumberFor<B> },
 }
 
@@ -48,14 +90,13 @@ impl<B: BlockT> BlockRangeState<B> {
 	pub fn len(&self) -> NumberFor<B> {
 		match *self {
 			Self::Downloading { len, .. } => len,
-			Self::Complete(ref blocks) => (blocks.len() as u32).into(),
+			Self::Complete { ref blocks, .. } => (blocks.len() as u32).into(),
 			Self::Queued { len } => len,
 		}
 	}
 }
 
 /// A collection of blocks being downloaded.
-#[derive(Default)]
 pub struct BlockCollection<B: BlockT> {
 	/// Downloaded blocks.
 	blocks: BTreeMap<NumberFor<B>, BlockRangeState<B>>,
@@ -63,15 +104,123 @@ pub struct BlockCollection<B: BlockT> {
 	/// Block ranges downloaded and queued for import.
 	/// Maps start_hash => (start_num, end_num).
 	queued_blocks: HashMap<B::Hash, (NumberFor<B>, NumberFor<B>)>,
+	/// Estimated decoded bytes currently held in `Complete` ranges per peer.
+	peer_bytes: HashMap<PeerId, usize>,
+	/// Total estimated decoded bytes currently held in `Complete` ranges.
+	total_bytes: usize,
+	max_bytes_per_peer: usize,
+	max_total_bytes: usize,
+}
+
+impl<B: BlockT> Default for BlockCollection<B> {
+	fn default() -> Self {
+		Self::new()
+	}
 }
 
 impl<B: BlockT> BlockCollection<B> {
 	/// Create a new instance.
 	pub fn new() -> Self {
+		Self::with_byte_limits(MAX_BUFFERED_BYTES_PER_PEER, MAX_BUFFERED_BYTES)
+	}
+
+	pub(crate) fn with_byte_limits(max_bytes_per_peer: usize, max_total_bytes: usize) -> Self {
 		Self {
 			blocks: BTreeMap::new(),
 			peer_requests: HashMap::new(),
 			queued_blocks: HashMap::new(),
+			peer_bytes: HashMap::new(),
+			total_bytes: 0,
+			max_bytes_per_peer,
+			max_total_bytes,
+		}
+	}
+
+	pub(crate) fn peer_buffered_bytes(&self, who: &PeerId) -> usize {
+		self.peer_bytes.get(who).copied().unwrap_or(0)
+	}
+
+	#[cfg(test)]
+	pub(crate) fn buffered_bytes(&self) -> usize {
+		self.total_bytes
+	}
+
+	fn account_bytes(&mut self, origin: Option<PeerId>, bytes: usize) {
+		if bytes == 0 {
+			return
+		}
+		self.total_bytes = self.total_bytes.saturating_add(bytes);
+		if let Some(peer) = origin {
+			let entry = self.peer_bytes.entry(peer).or_insert(0);
+			*entry = entry.saturating_add(bytes);
+		}
+	}
+
+	fn unaccount_bytes(&mut self, origin: Option<PeerId>, bytes: usize) {
+		if bytes == 0 {
+			return
+		}
+		self.total_bytes = self.total_bytes.saturating_sub(bytes);
+		if let Some(peer) = origin {
+			if let Some(held) = self.peer_bytes.get_mut(&peer) {
+				*held = held.saturating_sub(bytes);
+				if *held == 0 {
+					self.peer_bytes.remove(&peer);
+				}
+			}
+		}
+	}
+
+	fn remove_range(&mut self, start: &NumberFor<B>) -> Option<BlockRangeState<B>> {
+		let removed = self.blocks.remove(start);
+		if let Some(BlockRangeState::Complete { origin, bytes, .. }) = &removed {
+			self.unaccount_bytes(*origin, *bytes);
+		}
+		removed
+	}
+
+	fn has_unimported_below(&self, start: NumberFor<B>) -> bool {
+		self.blocks
+			.range(..start)
+			.any(|(_, state)| !matches!(state, BlockRangeState::Queued { .. }))
+	}
+
+	fn highest_evictable_range_of(&self, peer: &PeerId) -> Option<NumberFor<B>> {
+		self.blocks.iter().rev().find_map(|(&start, state)| match state {
+			BlockRangeState::Complete { origin, .. }
+				if origin.as_ref() == Some(peer) && self.has_unimported_below(start) =>
+				Some(start),
+			_ => None,
+		})
+	}
+
+	/// Evict upper `Complete` ranges while `who` or the collection exceeds its byte cap.
+	///
+	/// Never evicts the lowest unimported range so forward progress is preserved.
+	fn enforce_byte_limits(&mut self, who: PeerId) {
+		while self.peer_buffered_bytes(&who) > self.max_bytes_per_peer {
+			let Some(start) = self.highest_evictable_range_of(&who) else { break };
+			debug!(
+				target: LOG_TARGET,
+				"Evicting buffered range #{start} from {who} to stay within per-peer byte limit",
+			);
+			self.remove_range(&start);
+		}
+
+		while self.total_bytes > self.max_total_bytes {
+			let heaviest = self
+				.peer_bytes
+				.iter()
+				.filter_map(|(peer, &bytes)| {
+					self.highest_evictable_range_of(peer).map(|start| (bytes, start))
+				})
+				.max_by_key(|&(bytes, start)| (bytes, start));
+			let Some((_, start)) = heaviest else { break };
+			debug!(
+				target: LOG_TARGET,
+				"Evicting buffered range #{start} to stay within total buffered byte limit",
+			);
+			self.remove_range(&start);
 		}
 	}
 
@@ -79,6 +228,8 @@ impl<B: BlockT> BlockCollection<B> {
 	pub fn clear(&mut self) {
 		self.blocks.clear();
 		self.peer_requests.clear();
+		self.peer_bytes.clear();
+		self.total_bytes = 0;
 	}
 
 	/// Insert a set of blocks into collection.
@@ -123,19 +274,34 @@ impl<B: BlockT> BlockCollection<B> {
 			Some(&BlockRangeState::Downloading { .. }) => {
 				trace!(target: LOG_TARGET, "Inserting block data still marked as being downloaded: {}", start);
 			},
-			Some(BlockRangeState::Complete(existing)) if existing.len() >= blocks.len() => {
+			Some(BlockRangeState::Complete { blocks: existing, .. })
+				if existing.len() >= blocks.len() =>
+			{
 				trace!(target: LOG_TARGET, "Ignored block data already downloaded: {}", start);
 				return
 			},
 			_ => (),
 		}
 
-		self.blocks.insert(
+		let bytes = blocks
+			.iter()
+			.fold(0usize, |acc, block| acc.saturating_add(block_memory_size::<B>(block)));
+		let previous = self.blocks.insert(
 			start,
-			BlockRangeState::Complete(
-				blocks.into_iter().map(|b| BlockData { origin: Some(who), block: b }).collect(),
-			),
+			BlockRangeState::Complete {
+				blocks: blocks
+					.into_iter()
+					.map(|b| BlockData { origin: Some(who), block: b })
+					.collect(),
+				origin: Some(who),
+				bytes,
+			},
 		);
+		if let Some(BlockRangeState::Complete { origin, bytes: old_bytes, .. }) = previous {
+			self.unaccount_bytes(origin, old_bytes);
+		}
+		self.account_bytes(Some(who), bytes);
+		self.enforce_byte_limits(who);
 	}
 
 	/// Returns a set of block hashes that require a header download. The returned set is marked as
@@ -224,9 +390,30 @@ impl<B: BlockT> BlockCollection<B> {
 			return None
 		}
 
+		let at_byte_limit = self.peer_buffered_bytes(&who) >= self.max_bytes_per_peer ||
+			self.total_bytes >= self.max_total_bytes;
+		if at_byte_limit && self.has_unimported_below(range.start) {
+			trace!(
+				target: LOG_TARGET,
+				"Buffered byte limit reached for peer {} (peer={} total={})",
+				who,
+				self.peer_buffered_bytes(&who),
+				self.total_bytes,
+			);
+			return None
+		}
+
 		// A range already being downloaded in a bigger request is split: its top `count` blocks
 		// become this peer's own range, the rest stays with the peers downloading it.
 		if downloading > 0 && range.end - range.start > count {
+			if at_byte_limit {
+				trace!(
+					target: LOG_TARGET,
+					"Buffered byte limit prevents splitting upper range for peer {}",
+					who,
+				);
+				return None
+			}
 			if let Some(BlockRangeState::Downloading { len, .. }) =
 				self.blocks.get_mut(&range.start)
 			{
@@ -268,12 +455,13 @@ impl<B: BlockT> BlockCollection<B> {
 		let mut prev = from;
 		let mut prev_hash = None;
 		let mut disconnected = None;
+		let mut drained_bytes = Vec::new();
 		for (&start, range_data) in &mut self.blocks {
 			if start > prev {
 				break
 			}
 			let len = match range_data {
-				BlockRangeState::Complete(blocks) => {
+				BlockRangeState::Complete { blocks, origin, bytes } => {
 					let parent_hash = blocks
 						.first()
 						.and_then(|b| b.block.header.as_ref())
@@ -290,6 +478,7 @@ impl<B: BlockT> BlockCollection<B> {
 						self.queued_blocks.insert(block.hash, (start, prev));
 					}
 					prev_hash = blocks.last().map(|b| b.block.hash);
+					drained_bytes.push((*origin, *bytes));
 					// Remove all elements from `blocks` and add them to `ready`
 					ready.append(blocks);
 					len
@@ -299,8 +488,11 @@ impl<B: BlockT> BlockCollection<B> {
 			};
 			*range_data = BlockRangeState::Queued { len };
 		}
-		let disconnected_peer = disconnected.and_then(|start| match self.blocks.remove(&start) {
-			Some(BlockRangeState::Complete(blocks)) => {
+		for (origin, bytes) in drained_bytes {
+			self.unaccount_bytes(origin, bytes);
+		}
+		let disconnected_peer = disconnected.and_then(|start| match self.remove_range(&start) {
+			Some(BlockRangeState::Complete { blocks, .. }) => {
 				let peer = blocks.first().and_then(|b| b.origin);
 				debug!(target: LOG_TARGET, "Blocks from #{start} sent by {peer:?} connect to nothing we have");
 				peer
@@ -315,7 +507,7 @@ impl<B: BlockT> BlockCollection<B> {
 		if let Some((from, to)) = self.queued_blocks.remove(hash) {
 			let mut block_num = from;
 			while block_num < to {
-				self.blocks.remove(&block_num);
+				self.remove_range(&block_num);
 				block_num += One::one();
 			}
 			trace!(target: LOG_TARGET, "Cleared blocks from {:?} to {:?}", from, to);
@@ -339,6 +531,23 @@ impl<B: BlockT> BlockCollection<B> {
 			}
 		}
 	}
+
+	/// Drop the peer's in-flight download and every unimported complete range it supplied.
+	pub fn clear_peer(&mut self, who: &PeerId) {
+		self.clear_peer_download(who);
+		let to_remove: Vec<_> = self
+			.blocks
+			.iter()
+			.filter_map(|(&start, state)| match state {
+				BlockRangeState::Complete { origin, .. } if origin.as_ref() == Some(who) =>
+					Some(start),
+				_ => None,
+			})
+			.collect();
+		for start in to_remove {
+			self.remove_range(&start);
+		}
+	}
 }
 
 #[cfg(test)]
@@ -353,7 +562,10 @@ mod test {
 	type Block = RawBlock<TestXt<MockCallU64, ()>>;
 
 	fn is_empty(bc: &BlockCollection<Block>) -> bool {
-		bc.blocks.is_empty() && bc.peer_requests.is_empty()
+		bc.blocks.is_empty() &&
+			bc.peer_requests.is_empty() &&
+			bc.peer_bytes.is_empty() &&
+			bc.total_bytes == 0
 	}
 
 	fn generate_blocks(n: usize) -> Vec<message::BlockData<Block>> {
@@ -462,7 +674,8 @@ mod test {
 			.into_iter()
 			.map(|b| BlockData { block: b, origin: None })
 			.collect();
-		bc.blocks.insert(114305, BlockRangeState::Complete(blocks));
+		bc.blocks
+			.insert(114305, BlockRangeState::Complete { blocks, origin: None, bytes: 0 });
 
 		let peer0 = PeerId::random();
 		assert_eq!(bc.needed_blocks(peer0, 128, 10000, 0, 1, 200), Some(1..100));
@@ -931,5 +1144,113 @@ mod test {
 		bc.clear_peer_download(&peer0);
 		bc.insert(1, blocks[1..65].to_vec(), peer0);
 		assert_eq!(ready_hashes(&mut bc, 1), hashes(&blocks[1..65]));
+	}
+
+	fn sized_blocks(n: usize, payload_bytes: usize) -> Vec<message::BlockData<Block>> {
+		(0..n)
+			.map(|_| message::generic::BlockData {
+				hash: H256::random(),
+				header: None,
+				body: None,
+				indexed_body: None,
+				message_queue: None,
+				receipt: Some(vec![0u8; payload_bytes]),
+				justification: None,
+				justifications: None,
+			})
+			.collect()
+	}
+
+	#[test]
+	fn per_peer_byte_limit_gates_upper_ranges_and_evicts_overshoot() {
+		let unit = super::block_memory_size::<Block>(&sized_blocks(1, 1024)[0]);
+		let per_peer = unit * 2;
+		let mut bc = BlockCollection::<Block>::with_byte_limits(per_peer, unit * 8);
+		let holder = PeerId::random();
+		let attacker = PeerId::random();
+
+		// Lowest range is being downloaded by `holder`; `attacker` fills upper ranges.
+		assert_eq!(bc.needed_blocks(holder, 10, 1000, 0, 1, 200), Some(1..11));
+		assert_eq!(bc.needed_blocks(attacker, 10, 1000, 0, 1, 200), Some(11..21));
+		bc.clear_peer_download(&attacker);
+		bc.insert(20, sized_blocks(1, 1024), attacker);
+		assert_eq!(bc.peer_buffered_bytes(&attacker), unit);
+
+		assert_eq!(bc.needed_blocks(attacker, 10, 1000, 0, 1, 200), Some(11..20));
+		bc.clear_peer_download(&attacker);
+		bc.insert(19, sized_blocks(1, 1024), attacker);
+		assert_eq!(bc.peer_buffered_bytes(&attacker), per_peer);
+
+		// At its byte limit, the peer is refused further upper ranges.
+		assert_eq!(bc.needed_blocks(attacker, 10, 1000, 0, 1, 200), None);
+		// Even if an extra upper range arrives, eviction keeps the peer within its cap.
+		bc.insert(18, sized_blocks(1, 1024), attacker);
+		assert!(bc.peer_buffered_bytes(&attacker) <= per_peer);
+		assert!(!bc.blocks.contains_key(&20));
+
+		// The lowest missing range is still handed out so syncing cannot deadlock.
+		bc.clear_peer_download(&holder);
+		assert_eq!(bc.needed_blocks(attacker, 10, 1000, 0, 1, 200), Some(1..11));
+	}
+
+	#[test]
+	fn total_byte_limit_evicts_heaviest_peer_upper_range_first() {
+		let unit = super::block_memory_size::<Block>(&sized_blocks(1, 1024)[0]);
+		let mut bc = BlockCollection::<Block>::with_byte_limits(unit * 4, unit * 3);
+		let holder = PeerId::random();
+		let honest = PeerId::random();
+		let heavy = PeerId::random();
+
+		assert_eq!(bc.needed_blocks(holder, 10, 1000, 0, 1, 200), Some(1..11));
+		bc.insert(11, sized_blocks(1, 1024), honest);
+		bc.insert(21, sized_blocks(1, 1024), heavy);
+		bc.insert(31, sized_blocks(1, 1024), heavy);
+		assert_eq!(bc.buffered_bytes(), unit * 3);
+
+		// Pushing total bytes over the cap evicts the heaviest peer's highest upper range first.
+		bc.insert(41, sized_blocks(1, 1024), heavy);
+		assert!(bc.buffered_bytes() <= unit * 3);
+		assert!(bc.blocks.contains_key(&11));
+		assert!(!bc.blocks.contains_key(&41));
+	}
+
+	#[test]
+	fn clear_peer_frees_unimported_complete_ranges_and_accounting() {
+		let mut bc = BlockCollection::<Block>::new();
+		let attacker = PeerId::random();
+		let honest = PeerId::random();
+
+		assert_eq!(bc.needed_blocks(attacker, 10, 1000, 0, 1, 200), Some(1..11));
+		bc.insert(20, sized_blocks(2, 1024), attacker);
+		bc.insert(30, sized_blocks(1, 1024), honest);
+		let honest_bytes = bc.peer_buffered_bytes(&honest);
+		assert!(bc.peer_buffered_bytes(&attacker) > 0);
+
+		bc.clear_peer(&attacker);
+		assert_eq!(bc.peer_buffered_bytes(&attacker), 0);
+		assert!(!bc.peer_bytes.contains_key(&attacker));
+		assert!(!bc.blocks.contains_key(&1));
+		assert!(!bc.blocks.contains_key(&20));
+		assert!(bc.blocks.contains_key(&30));
+		assert_eq!(bc.buffered_bytes(), honest_bytes);
+	}
+
+	#[test]
+	fn ready_blocks_and_disconnected_range_unaccount_bytes() {
+		let mut bc = BlockCollection::<Block>::new();
+		let peer = PeerId::random();
+		let genesis = H256::random();
+		let chain = chained_blocks(genesis, 5, 5);
+		let disconnected = chained_blocks(H256::random(), 7, 2);
+
+		bc.insert(1, chain.clone(), peer);
+		bc.insert(6, disconnected, peer);
+		assert!(bc.buffered_bytes() > 0);
+
+		let (ready, bad_peer) = bc.ready_blocks(1, |hash| *hash == genesis);
+		assert_eq!(ready.len(), 5);
+		assert_eq!(bad_peer, Some(peer));
+		assert_eq!(bc.buffered_bytes(), 0);
+		assert_eq!(bc.peer_buffered_bytes(&peer), 0);
 	}
 }

@@ -62,6 +62,22 @@ use std::{
 /// Maximum blocks per response.
 pub(crate) const MAX_BLOCKS_IN_RESPONSE: usize = 128;
 
+/// Maximum SCALE-encoded size of a block header accepted from a peer.
+///
+/// Quantus headers encode to at most 244 bytes (four 32-byte hashes, a compact block number,
+/// and a digest capped at 111 bytes). Checking this before decoding keeps a digest-heavy header
+/// from expanding by an order of magnitude on the heap.
+pub(crate) const MAX_ENCODED_HEADER_SIZE: usize = 512;
+
+/// Maximum digest items in a block header accepted from a peer.
+pub(crate) const MAX_HEADER_DIGEST_ITEMS: usize = 16;
+
+/// Maximum extrinsics or indexed body entries in a single block accepted from a peer.
+pub(crate) const MAX_EXTRINSICS_PER_BLOCK: usize = 16_384;
+
+/// Maximum extrinsics or indexed body entries across one block response.
+pub(crate) const MAX_EXTRINSICS_PER_RESPONSE: usize = 32_768;
+
 mod rep {
 	use sc_network::ReputationChange as Rep;
 
@@ -507,67 +523,146 @@ impl FullBlockDownloader {
 	fn new(protocol_name: ProtocolName, network: NetworkServiceHandle) -> Self {
 		Self { protocol_name, network }
 	}
+}
 
-	/// Extracts the blocks from the response schema.
-	fn blocks_from_schema<B: BlockT>(
-		&self,
-		request: &BlockRequest<B>,
-		response: BlockResponseSchema,
-	) -> Result<Vec<BlockData<B>>, String> {
-		response
-			.blocks
-			.into_iter()
-			.map(|block_data| {
-				Ok(BlockData::<B> {
-					hash: Decode::decode(&mut block_data.hash.as_ref())?,
-					header: if !block_data.header.is_empty() {
-						Some(Decode::decode(&mut block_data.header.as_ref())?)
-					} else {
-						None
-					},
-					body: if request.fields.contains(BlockAttributes::BODY) {
-						Some(
-							block_data
-								.body
-								.iter()
-								.map(|body| Decode::decode(&mut body.as_ref()))
-								.collect::<Result<Vec<_>, _>>()?,
-						)
-					} else {
-						None
-					},
-					indexed_body: if request.fields.contains(BlockAttributes::INDEXED_BODY) {
-						Some(block_data.indexed_body)
-					} else {
-						None
-					},
-					receipt: if !block_data.receipt.is_empty() {
-						Some(block_data.receipt)
-					} else {
-						None
-					},
-					message_queue: if !block_data.message_queue.is_empty() {
-						Some(block_data.message_queue)
-					} else {
-						None
-					},
-					justification: if !block_data.justification.is_empty() {
-						Some(block_data.justification)
-					} else if block_data.is_empty_justification {
-						Some(Vec::new())
-					} else {
-						None
-					},
-					justifications: if !block_data.justifications.is_empty() {
-						Some(DecodeAll::decode_all(&mut block_data.justifications.as_ref())?)
-					} else {
-						None
-					},
-				})
-			})
-			.collect::<Result<_, _>>()
-			.map_err(|error: codec::Error| error.to_string())
+/// Extracts the blocks from the response schema while enforcing bounds before decoding
+/// attacker-controlled headers and bodies.
+fn blocks_from_schema<B: BlockT>(
+	request: &BlockRequest<B>,
+	response: BlockResponseSchema,
+) -> Result<Vec<BlockData<B>>, String> {
+	let max_blocks = request
+		.max
+		.map_or(MAX_BLOCKS_IN_RESPONSE, |max| (max as usize).min(MAX_BLOCKS_IN_RESPONSE));
+	if response.blocks.len() > max_blocks {
+		return Err(format!(
+			"block response contains {} blocks, exceeding limit of {max_blocks}",
+			response.blocks.len(),
+		));
 	}
+
+	let mut total_extrinsics = 0usize;
+	let mut total_indexed_body = 0usize;
+	let mut blocks = Vec::with_capacity(response.blocks.len());
+
+	for block_data in response.blocks {
+		let hash =
+			Decode::decode(&mut block_data.hash.as_ref()).map_err(|error| error.to_string())?;
+
+		let header =
+			if request.fields.contains(BlockAttributes::HEADER) && !block_data.header.is_empty() {
+				if block_data.header.len() > MAX_ENCODED_HEADER_SIZE {
+					return Err(format!(
+						"encoded block header is {} bytes, exceeding limit of {MAX_ENCODED_HEADER_SIZE}",
+						block_data.header.len(),
+					));
+				}
+				let header: B::Header = Decode::decode(&mut block_data.header.as_ref())
+					.map_err(|error| error.to_string())?;
+				if header.digest().logs.len() > MAX_HEADER_DIGEST_ITEMS {
+					return Err(format!(
+						"block header has {} digest items, exceeding limit of {MAX_HEADER_DIGEST_ITEMS}",
+						header.digest().logs.len(),
+					));
+				}
+				Some(header)
+			} else {
+				None
+			};
+
+		let body = if request.fields.contains(BlockAttributes::BODY) {
+			if block_data.body.len() > MAX_EXTRINSICS_PER_BLOCK {
+				return Err(format!(
+					"block body has {} extrinsics, exceeding limit of {MAX_EXTRINSICS_PER_BLOCK}",
+					block_data.body.len(),
+				));
+			}
+			total_extrinsics = total_extrinsics.saturating_add(block_data.body.len());
+			if total_extrinsics > MAX_EXTRINSICS_PER_RESPONSE {
+				return Err(format!(
+					"block response has {total_extrinsics} extrinsics, exceeding limit of {MAX_EXTRINSICS_PER_RESPONSE}",
+				));
+			}
+			Some(
+				block_data
+					.body
+					.iter()
+					.map(|body| Decode::decode(&mut body.as_ref()))
+					.collect::<Result<Vec<_>, _>>()
+					.map_err(|error| error.to_string())?,
+			)
+		} else {
+			None
+		};
+
+		let indexed_body = if request.fields.contains(BlockAttributes::INDEXED_BODY) {
+			if block_data.indexed_body.len() > MAX_EXTRINSICS_PER_BLOCK {
+				return Err(format!(
+					"block indexed body has {} entries, exceeding limit of {MAX_EXTRINSICS_PER_BLOCK}",
+					block_data.indexed_body.len(),
+				));
+			}
+			total_indexed_body = total_indexed_body.saturating_add(block_data.indexed_body.len());
+			if total_indexed_body > MAX_EXTRINSICS_PER_RESPONSE {
+				return Err(format!(
+					"block response has {total_indexed_body} indexed body entries, exceeding limit of {MAX_EXTRINSICS_PER_RESPONSE}",
+				));
+			}
+			Some(block_data.indexed_body)
+		} else {
+			None
+		};
+
+		let receipt = if request.fields.contains(BlockAttributes::RECEIPT) &&
+			!block_data.receipt.is_empty()
+		{
+			Some(block_data.receipt)
+		} else {
+			None
+		};
+
+		let message_queue = if request.fields.contains(BlockAttributes::MESSAGE_QUEUE) &&
+			!block_data.message_queue.is_empty()
+		{
+			Some(block_data.message_queue)
+		} else {
+			None
+		};
+
+		let justification = if !request.fields.contains(BlockAttributes::JUSTIFICATION) {
+			None
+		} else if !block_data.justification.is_empty() {
+			Some(block_data.justification)
+		} else if block_data.is_empty_justification {
+			Some(Vec::new())
+		} else {
+			None
+		};
+
+		let justifications = if request.fields.contains(BlockAttributes::JUSTIFICATION) &&
+			!block_data.justifications.is_empty()
+		{
+			Some(
+				DecodeAll::decode_all(&mut block_data.justifications.as_ref())
+					.map_err(|error| error.to_string())?,
+			)
+		} else {
+			None
+		};
+
+		blocks.push(BlockData::<B> {
+			hash,
+			header,
+			body,
+			indexed_body,
+			receipt,
+			message_queue,
+			justification,
+			justifications,
+		});
+	}
+
+	Ok(blocks)
 }
 
 #[async_trait::async_trait]
@@ -615,7 +710,170 @@ impl<B: BlockT> BlockDownloader<B> for FullBlockDownloader {
 			.map_err(|error| BlockResponseError::DecodeFailed(error.to_string()))?;
 
 		// Extract the block data from the protobuf
-		self.blocks_from_schema::<B>(request, response_schema)
+		blocks_from_schema::<B>(request, response_schema)
 			.map_err(|error| BlockResponseError::ExtractionFailed(error.to_string()))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::schema::v1::BlockData as BlockDataSchema;
+	use sc_network_common::sync::message::Direction as MessageDirection;
+	use sp_core::H256;
+	use sp_runtime::{
+		generic::{Digest, DigestItem},
+		testing::{Block as RawBlock, MockCallU64, TestXt},
+	};
+
+	type TestBlock = RawBlock<TestXt<MockCallU64, ()>>;
+
+	fn block_request(fields: BlockAttributes, max: Option<u32>) -> BlockRequest<TestBlock> {
+		BlockRequest {
+			id: 0,
+			fields,
+			from: FromBlock::Number(1),
+			direction: MessageDirection::Ascending,
+			max,
+		}
+	}
+
+	fn schema_block(header: <TestBlock as BlockT>::Header, body: Vec<Vec<u8>>) -> BlockDataSchema {
+		BlockDataSchema {
+			hash: header.hash().encode(),
+			header: header.encode(),
+			body,
+			receipt: Vec::new(),
+			message_queue: Vec::new(),
+			justification: Vec::new(),
+			is_empty_justification: false,
+			justifications: Vec::new(),
+			indexed_body: Vec::new(),
+		}
+	}
+
+	fn header_with_digest(logs: Vec<DigestItem>) -> <TestBlock as BlockT>::Header {
+		<<TestBlock as BlockT>::Header as Header>::new(
+			1,
+			Default::default(),
+			Default::default(),
+			H256::zero(),
+			Digest { logs },
+		)
+	}
+
+	#[test]
+	fn rejects_oversized_encoded_header_before_decoding() {
+		let request = block_request(BlockAttributes::HEADER | BlockAttributes::BODY, Some(1));
+		let mut block = schema_block(header_with_digest(Vec::new()), Vec::new());
+		block.header = vec![0u8; MAX_ENCODED_HEADER_SIZE + 1];
+
+		let err =
+			blocks_from_schema::<TestBlock>(&request, BlockResponseSchema { blocks: vec![block] })
+				.unwrap_err();
+		assert!(err.contains("encoded block header"));
+	}
+
+	#[test]
+	fn rejects_header_with_too_many_digest_items() {
+		let request = block_request(BlockAttributes::HEADER, Some(1));
+		let header =
+			header_with_digest(vec![DigestItem::Other(Vec::new()); MAX_HEADER_DIGEST_ITEMS + 1]);
+		assert!(header.encode().len() <= MAX_ENCODED_HEADER_SIZE);
+
+		let err = blocks_from_schema::<TestBlock>(
+			&request,
+			BlockResponseSchema { blocks: vec![schema_block(header, Vec::new())] },
+		)
+		.unwrap_err();
+		assert!(err.contains("digest items"));
+	}
+
+	#[test]
+	fn rejects_body_exceeding_per_block_extrinsics_limit() {
+		let request = block_request(BlockAttributes::HEADER | BlockAttributes::BODY, Some(1));
+		let encoded_xt = TestXt::new_bare(MockCallU64(1)).encode();
+		let block = schema_block(
+			header_with_digest(Vec::new()),
+			vec![encoded_xt; MAX_EXTRINSICS_PER_BLOCK + 1],
+		);
+
+		let err =
+			blocks_from_schema::<TestBlock>(&request, BlockResponseSchema { blocks: vec![block] })
+				.unwrap_err();
+		assert!(err.contains("extrinsics"));
+	}
+
+	#[test]
+	fn rejects_response_exceeding_total_extrinsics_limit() {
+		let request = block_request(BlockAttributes::HEADER | BlockAttributes::BODY, Some(4));
+		let encoded_xt = TestXt::new_bare(MockCallU64(1)).encode();
+		let per_block = MAX_EXTRINSICS_PER_BLOCK;
+		let blocks = (0..3)
+			.map(|_| {
+				schema_block(header_with_digest(Vec::new()), vec![encoded_xt.clone(); per_block])
+			})
+			.collect();
+
+		let err =
+			blocks_from_schema::<TestBlock>(&request, BlockResponseSchema { blocks }).unwrap_err();
+		assert!(err.contains("extrinsics"));
+	}
+
+	#[test]
+	fn rejects_response_exceeding_requested_block_count() {
+		let request = block_request(BlockAttributes::HEADER, Some(2));
+		let blocks = (0..3)
+			.map(|_| schema_block(header_with_digest(Vec::new()), Vec::new()))
+			.collect();
+
+		let err =
+			blocks_from_schema::<TestBlock>(&request, BlockResponseSchema { blocks }).unwrap_err();
+		assert!(err.contains("exceeding limit"));
+	}
+
+	#[test]
+	fn drops_unrequested_response_fields() {
+		let request = block_request(BlockAttributes::HEADER, Some(1));
+		let mut block = schema_block(
+			header_with_digest(vec![DigestItem::Other(vec![1u8; 64])]),
+			vec![TestXt::new_bare(MockCallU64(1)).encode()],
+		);
+		block.receipt = vec![1, 2, 3];
+		block.message_queue = vec![4, 5, 6];
+		block.justification = vec![7, 8, 9];
+		block.is_empty_justification = true;
+		block.justifications = vec![0xff, 0xff];
+		block.indexed_body = vec![vec![10, 11]];
+
+		let decoded =
+			blocks_from_schema::<TestBlock>(&request, BlockResponseSchema { blocks: vec![block] })
+				.unwrap();
+		assert_eq!(decoded.len(), 1);
+		assert!(decoded[0].header.is_some());
+		assert!(decoded[0].body.is_none());
+		assert!(decoded[0].indexed_body.is_none());
+		assert!(decoded[0].receipt.is_none());
+		assert!(decoded[0].message_queue.is_none());
+		assert!(decoded[0].justification.is_none());
+		assert!(decoded[0].justifications.is_none());
+	}
+
+	#[test]
+	fn accepts_valid_bounded_header_and_body() {
+		let request = block_request(BlockAttributes::HEADER | BlockAttributes::BODY, Some(1));
+		let header = header_with_digest(vec![
+			DigestItem::Other(vec![1u8; 32]),
+			DigestItem::Other(vec![2u8; 64]),
+		]);
+		let extrinsic = TestXt::new_bare(MockCallU64(42));
+		let block = schema_block(header.clone(), vec![extrinsic.encode()]);
+
+		let decoded =
+			blocks_from_schema::<TestBlock>(&request, BlockResponseSchema { blocks: vec![block] })
+				.unwrap();
+		assert_eq!(decoded.len(), 1);
+		assert_eq!(decoded[0].header, Some(header));
+		assert_eq!(decoded[0].body, Some(vec![extrinsic]));
 	}
 }
