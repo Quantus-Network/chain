@@ -417,12 +417,104 @@ impl pallet_transaction_payment::OnChargeTransaction<Runtime> for HighSecurityFu
 	}
 }
 
+/// Ephemeral overlay key buffering native balance credits observed during the
+/// current extrinsic's dispatch for [`WormholeProofRecorderExtension`].
+///
+/// Seeded in `prepare()` with an empty SCALE `Vec` (`[0u8]`) and cleared in
+/// `post_dispatch_details()` (or rolled back automatically if dispatch or a
+/// nested transaction fails), so it never persists into the state trie and
+/// stays absent outside extrinsic dispatch (hooks like `on_initialize` /
+/// `on_finalize`).
+const PENDING_WORMHOLE_TRANSFERS_KEY: &[u8] = b":wormhole_pending_transfers:";
+
+fn append_pending_wormhole_transfer(from: &AccountId, to: &AccountId, amount: Balance) {
+	if amount.is_zero() || from == to {
+		return;
+	}
+	if sp_io::storage::exists(PENDING_WORMHOLE_TRANSFERS_KEY) {
+		sp_io::storage::append(PENDING_WORMHOLE_TRANSFERS_KEY, (from, to, amount).encode());
+	}
+}
+
+/// [`frame_system::OnEvent`] observer that captures native balance credits into
+/// [`PENDING_WORMHOLE_TRANSFERS_KEY`] synchronously as events are deposited,
+/// eliminating any post-dispatch scan of `frame_system::Events`.
+pub struct WormholeTransferEventObserver;
+
+impl frame_system::OnEvent<RuntimeEvent> for WormholeTransferEventObserver {
+	fn on_event(event: &RuntimeEvent) {
+		match event {
+			// Native balance transfers.
+			RuntimeEvent::Balances(pallet_balances::Event::Transfer { from, to, amount }) => {
+				if amount.is_zero() ||
+					from == to || !sp_io::storage::exists(PENDING_WORMHOLE_TRANSFERS_KEY)
+				{
+					return;
+				}
+				// The vesting pot's flows are excluded: the vesting pallet records every one
+				// of its own transfers — pot -> beneficiary payouts, treasury -> pot funding,
+				// and pot -> treasury refunds (also for scheduler-enacted Root calls this
+				// extension never sees) — so capturing them here would double-record.
+				let pot = pallet_vesting::Pallet::<Runtime>::pot_account_id();
+				if from == &pot || to == &pot {
+					return;
+				}
+				sp_io::storage::append(
+					PENDING_WORMHOLE_TRANSFERS_KEY,
+					(from, to, *amount).encode(),
+				);
+			},
+			// Native balance mints.
+			RuntimeEvent::Balances(pallet_balances::Event::Minted { who, amount }) => {
+				let minting_account = crate::configs::MintingAccount::get();
+				append_pending_wormhole_transfer(&minting_account, who, *amount);
+			},
+			// Held-balance transfers. The reversible-transfers pallet releases
+			// seized/recovered funds to the guardian with `transfer_on_hold`
+			// (`Restriction::Free`), so the destination receives ordinary free
+			// balance — a genuine credit that needs a leaf exactly like a
+			// `Transfer`, it just emits a different event. Owner self-cancel
+			// uses `release` instead of `transfer_on_hold`, so it never reaches
+			// this arm; `from == to` is also filtered as a backstop.
+			// (`TransferAndHold` is deliberately not matched: nothing in the
+			// runtime emits it.)
+			RuntimeEvent::Balances(pallet_balances::Event::TransferOnHold {
+				source,
+				dest,
+				amount,
+				..
+			}) => {
+				append_pending_wormhole_transfer(source, dest, *amount);
+			},
+			// Reserved-balance repatriations. `repatriate_reserved` emits this
+			// instead of a `Transfer`. The event is only emitted for
+			// cross-account moves (self-repatriations return early), and the
+			// credit belongs to `to` whether it lands free or reserved, so
+			// capture it unconditionally.
+			RuntimeEvent::Balances(pallet_balances::Event::ReserveRepatriated {
+				from,
+				to,
+				amount,
+				..
+			}) => {
+				append_pending_wormhole_transfer(from, to, *amount);
+			},
+			_ => {},
+		}
+	}
+}
+
 /// Transaction extension that records transfer proofs in the wormhole pallet
 ///
-/// This extension uses an EVENT-BASED approach to detect transfers:
-/// - After successful execution, scans for `Transfer`, `Minted`, `TransferOnHold` and
-///   `ReserveRepatriated` events
-/// - Records proofs for any transfers that were sent TO a wormhole account
+/// This extension uses an EVENT-BASED approach to detect transfers without
+/// rescanning `frame_system::Events`:
+/// - `prepare()` opens an ephemeral per-extrinsic capture buffer in storage
+/// - [`WormholeTransferEventObserver`] (wired into `frame_system::Config::OnEvent`) appends
+///   qualifying `Transfer`, `Minted`, `TransferOnHold`, and `ReserveRepatriated` events to that
+///   buffer synchronously as they are deposited
+/// - After successful execution, `post_dispatch_details()` drains the buffer and records proofs for
+///   the captured transfers (failed dispatches and rolled-back inner transactions revert their
+///   appends automatically through the storage overlay)
 /// - Automatically catches ALL transfers dispatched inside a transaction, regardless of how they're
 ///   initiated:
 ///   - Direct transfers (transfer, transfer_keep_alive, transfer_all, etc.)
@@ -433,25 +525,25 @@ impl pallet_transaction_payment::OnChargeTransaction<Runtime> for HighSecurityFu
 ///     schedule uses `release` instead — hold → free on the same account, not a credit — so it
 ///     emits no `TransferOnHold` and records no leaf.
 ///   - Future call-based mechanisms automatically covered, since wrapper calls emit their inner
-///     events within the same extrinsic's event range
+///     events within the same extrinsic's capture window
 ///
-/// COVERAGE BOUNDARY: transaction extensions only run for transactions, so this scan
-/// never sees events emitted from hooks (`on_initialize` / `on_finalize`). Every
+/// COVERAGE BOUNDARY: transaction extensions only run for transactions, so the capture
+/// buffer is absent during hooks (`on_initialize` / `on_finalize`). Every
 /// hook-context credit therefore needs — and has — an explicit
 /// `TransferProofRecorder::record_transfer_proof` call instead:
 ///   - reversible-transfers' scheduled execution records its transfer in `do_execute_transfer`
 ///     (skipped when `from == to`, which moves no value);
 ///   - mining rewards record theirs in `on_finalize` (`pallet_mining_rewards`). Sub-quantum
 ///     remainder stays in `CollectedFees` for the next miner (no leaf). Those credits use
-///     `mint_into`, which *does* emit `Balances::Minted` (the same event this scanner records);
+///     `mint_into`, which *does* emit `Balances::Minted` (the same event the observer captures);
 ///     they are safe from double-recording only because distribution runs in `on_finalize`, outside
-///     every extrinsic's scan window. Moving that distribution into `on_initialize` or a signed
-///     path without also suppressing the scan (or the explicit record) would inflate wormhole exit
-///     capacity.
+///     every extrinsic's capture window. Moving that distribution into `on_initialize` or a signed
+///     path without also suppressing the observer (or the explicit record) would inflate wormhole
+///     exit capacity.
 ///
 /// The one remaining hook-context path is a governance-enacted call: referenda enactment
 /// dispatches the approved call via the scheduler in `on_initialize`, so its events are
-/// not scanned and no leaf is recorded. This is a
+/// not captured and no leaf is recorded. This is a
 /// known, accepted gap rather than an oversight: the scheduler's `ScheduleOrigin` is
 /// Root, the tech-referenda track only accepts Root proposal origins, and sudo is
 /// removed — so only Root can reach it, and Root can already forge or delete leaves
@@ -481,8 +573,7 @@ impl<T: pallet_wormhole::Config + Send + Sync> WormholeProofRecorderExtension<T>
 	/// into the PoV ([`pallet_zk_tree::TREE_KEY_POV`] each); omitting that proof-size
 	/// term would let deep-tree blocks exceed the PoV budget validators re-execute
 	/// against. Recording finally deposits [`Self::EVENTS_PER_RECORDED_PROOF`] events;
-	/// those land after the scan snapshot, so this reservation is the only place their
-	/// System work can be charged.
+	/// this reservation is where their System work is charged.
 	fn per_transfer_weight() -> Weight {
 		let (tree_reads, tree_writes) = pallet_zk_tree::INSERT_LEAF_DB_OPS;
 		let hash_time = pallet_zk_tree::INSERT_LEAF_HASH_REF_TIME_PS;
@@ -504,52 +595,18 @@ impl<T: pallet_wormhole::Config + Send + Sync> WormholeProofRecorderExtension<T>
 
 	/// Weight of depositing `events` records from proof recording. Each
 	/// `frame_system::deposit_event` reads and writes `EventCount` and appends the
-	/// encoded record to `Events`. These deposits happen after the scan snapshot is
-	/// taken, so no scan charge can cover them — they must be part of the static
-	/// per-transfer reservation.
+	/// encoded record to `Events`.
 	fn event_deposit_weight(events: u64) -> Weight {
 		T::DbWeight::get().reads_writes(events, events.saturating_mul(2))
 	}
 
-	/// Worst-case `ref_time` (picoseconds) of the *structural* work to decode one
-	/// `EventRecord` in [`Self::record_proofs_from_events_since`]: phase + event enum
-	/// dispatch + topics. Payload size is charged separately per byte (see
-	/// [`Self::EVENT_SCAN_DECODE_BYTE_REF_TIME_PS`]); 1µs is a conservative ceiling
-	/// for the fixed part.
-	const EVENT_SCAN_DECODE_REF_TIME_PS: u64 = 1_000_000;
+	/// Conservative fixed `ref_time` (picoseconds) for walking an inner call in
+	/// [`Self::execute_call_walk_weight`].
+	const CALL_WALK_FIXED_REF_TIME_PS: u64 = 1_000_000;
 
-	/// Worst-case `ref_time` (picoseconds) to stream-decode one *byte* of the events
-	/// blob. Record size is caller-influenced — a successful `Multisig::execute` emits
-	/// `ProposalExecuted` carrying the full stored call (up to `MaxCallSize` = 10 KiB)
-	/// plus the approver vector (up to `MaxSigners` = 100 accounts), an order of
-	/// magnitude past any fixed per-record assumption — so decode work must be priced
-	/// by size, not record count alone. Payload decode is essentially a bounds-checked
-	/// memcopy (~1ns/byte with allocation on reference hardware); 10ns/byte is a
-	/// conservative ceiling.
-	const EVENT_SCAN_DECODE_BYTE_REF_TIME_PS: u64 = 10_000;
-
-	/// Weight of the post-dispatch event scan when `events` records totalling
-	/// `event_bytes` encoded bytes are present at scan time. The scan fetches the
-	/// encoded `Events` value exactly once (one read, one copy — see
-	/// `read_events_no_consensus_single_copy`; the 2 KiB-buffered `stream_iter` would
-	/// re-materialize the whole overlay value per refill, O(bytes²) for a full scan)
-	/// and then decodes EVERY record present — `Iterator::skip` discards but still
-	/// decodes the pre-snapshot prefix — so the cost is per record *present*, not per
-	/// record matched or recorded, and it scales with the payload bytes those records
-	/// carry (a single legitimate `Multisig::ProposalExecuted` can be ~13 KiB).
-	fn event_scan_weight(events: u32, event_bytes: u32) -> Weight {
-		if events == 0 {
-			return Weight::zero();
-		}
-		T::DbWeight::get().reads(1).saturating_add(Weight::from_parts(
-			Self::EVENT_SCAN_DECODE_REF_TIME_PS
-				.saturating_mul(u64::from(events))
-				.saturating_add(
-					Self::EVENT_SCAN_DECODE_BYTE_REF_TIME_PS.saturating_mul(u64::from(event_bytes)),
-				),
-			0,
-		))
-	}
+	/// Conservative per-byte `ref_time` (picoseconds) for walking an inner call in
+	/// [`Self::execute_call_walk_weight`].
+	const CALL_WALK_BYTE_REF_TIME_PS: u64 = 10_000;
 
 	/// Leaves a credit of `value` is recorded as (see
 	/// [`pallet_zk_tree::tree::leaves_for_amount`]).
@@ -575,7 +632,7 @@ impl<T: pallet_wormhole::Config + Send + Sync> WormholeProofRecorderExtension<T>
 	/// `wrapped` is true below `batch_all` / `Multisig::execute`, the only places a
 	/// balance can be recycled within one transaction.
 	fn count_transfers_in(call: &RuntimeCall, wrapped: bool) -> u64 {
-		// NOTE: this must stay in sync with the events matched by `record_proofs_from_events_since`
+		// NOTE: this must stay in sync with the events matched by `WormholeTransferEventObserver`
 		// — we only weight calls whose emitted events we actually record.
 		match call {
 			RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive { value, .. }) |
@@ -598,7 +655,7 @@ impl<T: pallet_wormhole::Config + Send + Sync> WormholeProofRecorderExtension<T>
 				},
 
 			// Guardian cancel seizes the hold with `transfer_on_hold` and emits one
-			// `TransferOnHold` the scan records. Owner self-cancel of a one-time
+			// `TransferOnHold` the observer captures. Owner self-cancel of a one-time
 			// schedule uses `release` instead (hold → free on the same account) and
 			// records zero proofs. `weight()` cannot see which branch will run, nor the
 			// held amount, so reserve the supply bound: a threshold-1 multisig ward lets
@@ -642,12 +699,12 @@ impl<T: pallet_wormhole::Config + Send + Sync> WormholeProofRecorderExtension<T>
 			// Vesting calls fall through to 0 deliberately: the pallet records its
 			// transfers itself (so Root calls enacted by the scheduler are captured
 			// too) and carries the recording cost in its own benchmarked weights, while
-			// the event scan below skips every pot-touching transfer. Counting them
+			// the event observer skips every pot-touching transfer. Counting them
 			// here would charge twice for work this extension never performs.
 			//
 			// The converse — a plain `Balances` transfer whose *destination* is the
 			// vesting pot (endowing it with its existential-deposit buffer) — is
-			// charged for a leaf insert the scan then skips. That overcharge is
+			// charged for a leaf insert the observer then skips. That overcharge is
 			// accepted: resolving the destination here would mean a `Lookup` on the
 			// hottest call in the runtime to spare a handful of one-off bootstrap
 			// transfers, and the direction is conservative. Pot-as-*source* needs no
@@ -664,8 +721,8 @@ impl<T: pallet_wormhole::Config + Send + Sync> WormholeProofRecorderExtension<T>
 	fn execute_call_walk_weight() -> Weight {
 		let max_call = u64::from(<Runtime as pallet_multisig::Config>::MaxCallSize::get());
 		Weight::from_parts(
-			Self::EVENT_SCAN_DECODE_REF_TIME_PS
-				.saturating_add(Self::EVENT_SCAN_DECODE_BYTE_REF_TIME_PS.saturating_mul(max_call)),
+			Self::CALL_WALK_FIXED_REF_TIME_PS
+				.saturating_add(Self::CALL_WALK_BYTE_REF_TIME_PS.saturating_mul(max_call)),
 			0,
 		)
 	}
@@ -674,118 +731,52 @@ impl<T: pallet_wormhole::Config + Send + Sync> WormholeProofRecorderExtension<T>
 		matches!(call, RuntimeCall::Multisig(pallet_multisig::Call::execute { .. }))
 	}
 
-	/// Scan events and record transfer proofs for any transfers that occurred
-	/// since the given event count (to avoid re-processing previous events
-	/// within the same block).
-	///
-	/// `event_count_before` is the value from `frame_system::Pallet::event_count()`
-	/// captured in `prepare()`.
-	///
-	/// Returns the number of transfer proofs recorded (so callers can reconcile the
-	/// actual proof-recording work against the statically charged weight) and the
-	/// encoded byte size of the scanned `Events` value (the input to
-	/// [`Self::event_scan_weight`]'s per-byte term — taken from the very buffer the
-	/// scan decodes, so the charge and the work can't drift apart).
-	fn record_proofs_from_events_since(event_count_before: u32) -> (u64, u32) {
-		// The single-copy reader fetches the encoded `Events` value exactly once and
-		// decodes records from that in-memory snapshot, keeping the scan linear in the
-		// value's size (`stream_iter` would re-materialize the whole overlay value on
-		// every 2 KiB buffer refill — O(bytes²) for a full scan, superlinear work the
-		// linear `event_scan_weight` charge could never bound). The snapshot also means
-		// depositing events while iterating cannot corrupt the stream; we still collect
-		// all transfers before recording (which deposits new events) for clarity.
+	fn begin_transfer_capture() {
+		// Seed with `Compact(0u32)` so `exists()` is true during dispatch and
+		// `sp_io::storage::append` appends onto a valid empty SCALE `Vec`.
+		sp_io::storage::set(PENDING_WORMHOLE_TRANSFERS_KEY, &[0u8]);
+	}
 
-		// The vesting pot's flows are excluded: the vesting pallet records every one
-		// of its own transfers — pot -> beneficiary payouts, treasury -> pot funding,
-		// and pot -> treasury refunds (also for scheduler-enacted Root calls this
-		// extension never sees) — so scanning them here would double-record.
-		//
-		// Derived lazily: it costs a Blake2b hash and the overwhelming majority of
-		// extrinsics emit no `Transfer` event at all.
-		let mut vesting_pot: Option<AccountId> = None;
+	fn clear_transfer_capture() {
+		sp_io::storage::clear(PENDING_WORMHOLE_TRANSFERS_KEY);
+	}
 
-		let (event_bytes, events) =
-			frame_system::Pallet::<Runtime>::read_events_no_consensus_single_copy();
+	fn take_captured_transfers() -> alloc::vec::Vec<(AccountId, AccountId, Balance)> {
+		let raw = sp_io::storage::get(PENDING_WORMHOLE_TRANSFERS_KEY);
+		Self::clear_transfer_capture();
+		let Some(raw) = raw else {
+			return alloc::vec::Vec::new();
+		};
+		if matches!(&raw[..], [] | [0u8]) {
+			return alloc::vec::Vec::new();
+		}
+		alloc::vec::Vec::<(AccountId, AccountId, Balance)>::decode(&mut &raw[..])
+			.unwrap_or_default()
+	}
 
-		// Collect transfers to record - (asset_id, from, to, amount)
-		let transfers_to_record: alloc::vec::Vec<(Option<AssetId>, AccountId, AccountId, Balance)> =
-			events
-				.skip(event_count_before as usize)
-				.filter_map(|event_record| {
-					match event_record.event {
-						// Native balance transfers
-						RuntimeEvent::Balances(pallet_balances::Event::Transfer {
-							from,
-							to,
-							amount,
-						}) => {
-							let pot = vesting_pot.get_or_insert_with(
-								pallet_vesting::Pallet::<Runtime>::pot_account_id,
-							);
-							(&from != pot && &to != pot).then_some((None, from, to, amount))
-						},
-						// Native balance mints
-						RuntimeEvent::Balances(pallet_balances::Event::Minted { who, amount }) => {
-							let minting_account = crate::configs::MintingAccount::get();
-							Some((None, minting_account, who, amount))
-						},
-						// Held-balance transfers. The reversible-transfers pallet releases
-						// seized/recovered funds to the guardian with `transfer_on_hold`
-						// (`Restriction::Free`), so the destination receives ordinary free
-						// balance — a genuine credit that needs a leaf exactly like a
-						// `Transfer`, it just emits a different event. Owner self-cancel
-						// uses `release` instead of `transfer_on_hold`, so it never reaches
-						// this arm; `record_transfer_proof` also drops `source == dest` as
-						// a backstop. (`TransferAndHold` is deliberately not matched:
-						// nothing in the runtime emits it.)
-						RuntimeEvent::Balances(pallet_balances::Event::TransferOnHold {
-							source,
-							dest,
-							amount,
-							..
-						}) => Some((None, source, dest, amount)),
-						// Reserved-balance repatriations. `repatriate_reserved` emits this
-						// instead of a `Transfer`. The event is only emitted for
-						// cross-account moves (self-repatriations return early), and the
-						// credit belongs to `to` whether it lands free or reserved, so
-						// record it unconditionally.
-						RuntimeEvent::Balances(pallet_balances::Event::ReserveRepatriated {
-							from,
-							to,
-							amount,
-							..
-						}) => Some((None, from, to, amount)),
-						_ => None, // Ignore all other events
-					}
-				})
-				.collect();
-
-		// Now record the proofs - this is safe because we're no longer iterating over Events.
-		// Count the leaves actually inserted: `record_transfer_proof` returns 0 for
-		// deliberately dropped credits (counting those would over-reserve fees and
-		// falsely register extra block weight on opaque paths) and more than 1 for
-		// credits above the leaf cap.
+	/// Drain captured transfers from the ephemeral overlay buffer and record their
+	/// wormhole proofs, returning the total number of ZK-tree leaves inserted.
+	fn record_captured_transfers() -> u64 {
 		let mut recorded = 0u64;
-		for (asset_id, from, to, amount) in transfers_to_record {
+		for (from, to, amount) in Self::take_captured_transfers() {
 			let leaves = <Wormhole as TransferProofRecorder<AccountId, AssetId, Balance>>::record_transfer_proof(
-				asset_id, from, to, amount,
+				None, from, to, amount,
 			);
 			recorded = recorded.saturating_add(u64::from(leaves));
 		}
-		(recorded, event_bytes)
+		recorded
 	}
 }
 
 impl<T: pallet_wormhole::Config + Send + Sync + alloc::fmt::Debug> TransactionExtension<RuntimeCall>
 	for WormholeProofRecorderExtension<T>
 {
-	/// `(event_count_snapshot, statically_charged_transfer_count)`. The snapshot bounds the
-	/// event scan in `post_dispatch_details`; the charged count lets it reconcile actual
-	/// proof-recording work against the weight reserved by `weight()` — registering any
-	/// shortfall against the block and refunding any overcharge as unspent weight. A count
-	/// is sufficient because the per-transfer price is flat (see
-	/// `Self::per_transfer_weight`).
-	type Pre = (u32, u64);
+	/// Statically charged transfer count from `weight()` / `validate()`. Lets
+	/// `post_dispatch_details` reconcile actual proof-recording work against the
+	/// weight reserved by `weight()` — registering any shortfall against the block
+	/// and refunding any overcharge as unspent weight. A count is sufficient because
+	/// the per-transfer price is flat (see `Self::per_transfer_weight`).
+	type Pre = u64;
 	/// Transfer count from `validate()`, reused by `prepare()` so the matcher is
 	/// not walked a second time.
 	type Val = u64;
@@ -817,10 +808,8 @@ impl<T: pallet_wormhole::Config + Send + Sync + alloc::fmt::Debug> TransactionEx
 		_info: &sp_runtime::traits::DispatchInfoOf<RuntimeCall>,
 		_len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
-		// Snapshot current event count so we only process events added by this tx
-		// (and any events from previous txs in the same block). The transfer
-		// count comes from `validate()` so the matcher is not walked again.
-		Ok((frame_system::Pallet::<Runtime>::event_count(), val))
+		Self::begin_transfer_capture();
+		Ok(val)
 	}
 
 	fn validate(
@@ -843,70 +832,27 @@ impl<T: pallet_wormhole::Config + Send + Sync + alloc::fmt::Debug> TransactionEx
 		_len: usize,
 		result: &DispatchResult,
 	) -> Result<Weight, TransactionValidityError> {
-		let (event_count_before, charged_transfers) = pre;
+		let charged_transfers = pre;
 
-		// A failed dispatch rolled back its events: nothing is scanned and nothing is
-		// recorded, so the static per-transfer reservation is unspent. Returning it
-		// refunds both the fee (this extension precedes `ChargeTransactionPayment`
-		// in `TxExtension`, so payment sees the corrected weight) and block
-		// capacity (via the trailing `WeightReclaim`). The execute inner-call-walk
-		// reservation is not returned: that work already ran in `weight()` /
-		// `validate()`, including on the non-signer reject path.
+		// A failed dispatch rolled back its storage changes: clear the capture key
+		// and return the unspent static per-transfer reservation to refund both the
+		// fee (this extension precedes `ChargeTransactionPayment` in `TxExtension`)
+		// and block capacity (via the trailing `WeightReclaim`). The execute
+		// inner-call-walk reservation is not returned: that work already ran in
+		// `weight()` / `validate()`, including on the non-signer reject path.
 		if result.is_err() {
+			Self::clear_transfer_capture();
 			return Ok(Self::per_transfer_weight().saturating_mul(charged_transfers));
 		}
 
-		// Captured BEFORE recording deposits new events: this is exactly the number
-		// of records the scan below decodes. The scanned byte size comes back from
-		// the scan itself — measured on the very buffer it decoded.
-		let events_at_scan = frame_system::Pallet::<Runtime>::event_count();
-		let (recorded, event_bytes_at_scan) =
-			Self::record_proofs_from_events_since(event_count_before);
+		let recorded = Self::record_captured_transfers();
 
-		// Two pieces of caller-influenced work here are invisible to the static
-		// `weight()` and are therefore registered against the block post-hoc (this
-		// keeps block-capacity accounting sound; it is not fee-charged):
-		//
-		// 1. The event scan itself: any call can emit events the scan must decode (e.g. batched
-		//    `remark_with_event`), and the decode cost is per record AND per byte present at scan
-		//    time — see `event_scan_weight`.
-		//
-		// 2. Recording shortfall: leaves the static `count_transfers` matcher could not see. Every
-		//    dispatch wrapper (multisig `execute` included) carries its inner call in the submitted
-		//    extrinsic, amount-bearing transfers are reserved by leaf count, and `cancel`,
-		//    `recover_funds` and wrapped `transfer_all` at the supply bound, so the only known
-		//    shortfall is a top-level `transfer_all` above the leaf cap: one credit, at most
-		//    `MAX_LEAVES_PER_CREDIT − 1` surplus leaves (see `count_transfers_in`). Should the
-		//    proof-recording work above exceed the weight reserved by `weight()`, the flat per-leaf
-		//    price times the count difference covers it.
-		//
-		// "Post-hoc and not fee-charged" is a deliberate, accepted trade-off, not an
-		// oversight (security review 2026-08):
-		//
-		// - It cannot be fee-charged: the scan cost depends on how many events EARLIER transactions
-		//   in the same block emitted, unknowable when the fee is computed.
-		//   `TransactionExtension::weight()` is static by design, and post-dispatch fee correction
-		//   only refunds downward — `actual_weight` is capped at the pre-charged weight. The only
-		//   alternative, reserving a worst-case whole-block scan in every transaction upfront,
-		//   would collapse throughput to insure against microseconds of work.
-		//
-		// - Block capacity stays sound: `register_extra_weight_unchecked` accrues into
-		//   `BlockWeight` before the NEXT transaction's `CheckWeight` admission, so later
-		//   transactions are refused once the block fills. The worst case is a bounded
-		//   one-transaction overshoot at the block boundary (the same accepted pattern FRAME uses
-		//   for `on_initialize` overruns).
-		//
-		// - The economics don't invert: emitting events is fully fee-charged through the emitting
-		//   calls' benchmarked weights, and the uncharged decode here is ~1µs/record + ~10ns/byte —
-		//   orders of magnitude below what the attacker pays to produce those events.
-		let mut extra = Self::event_scan_weight(events_at_scan, event_bytes_at_scan);
+		// Reconcile recording shortfall for leaves the static `count_transfers` matcher
+		// could not see (currently only a top-level `transfer_all` above the leaf cap:
+		// one credit, at most `MAX_LEAVES_PER_CREDIT − 1` surplus leaves).
 		if recorded > charged_transfers {
-			extra = extra.saturating_add(
-				Self::per_transfer_weight()
-					.saturating_mul(recorded.saturating_sub(charged_transfers)),
-			);
-		}
-		if extra != Weight::zero() {
+			let extra = Self::per_transfer_weight()
+				.saturating_mul(recorded.saturating_sub(charged_transfers));
 			frame_system::Pallet::<Runtime>::register_extra_weight_unchecked(extra, info.class);
 		}
 
@@ -1030,11 +976,10 @@ mod tests {
 		pallet_zk_tree::Leaves::<Runtime>::get(n - 1).expect("newest leaf exists")
 	}
 
-	fn scan_since(event_count_before: u32) -> u64 {
-		WormholeProofRecorderExtension::<Runtime>::record_proofs_from_events_since(
-			event_count_before,
-		)
-		.0
+	fn capture_and_record(f: impl FnOnce()) -> u64 {
+		WormholeProofRecorderExtension::<Runtime>::begin_transfer_capture();
+		f();
+		WormholeProofRecorderExtension::<Runtime>::record_captured_transfers()
 	}
 
 	#[test]
@@ -2065,18 +2010,27 @@ mod tests {
 				assert_eq!(WormholeProofRecorderExtension::<Runtime>::count_transfers(&call), 0);
 			}
 
-			// And the event scan must not record pot-sourced payouts (the pallet
-			// already did): a pot -> alice transfer event yields no new proof.
+			// And the event observer must not record pot-touching transfers (the pallet
+			// already did): neither pot -> alice nor alice -> pot yields a new proof.
 			System::set_block_number(1);
 			let pot = pallet_vesting::Pallet::<Runtime>::pot_account_id();
 			let count_before = Wormhole::transfer_count(&alice());
-			System::deposit_event(RuntimeEvent::Balances(pallet_balances::Event::Transfer {
-				from: pot,
-				to: alice(),
-				amount: EXISTENTIAL_DEPOSIT * 100,
-			}));
-			WormholeProofRecorderExtension::<Runtime>::record_proofs_from_events_since(0);
+			let pot_count_before = Wormhole::transfer_count(&pot);
+			let recorded = capture_and_record(|| {
+				System::deposit_event(RuntimeEvent::Balances(pallet_balances::Event::Transfer {
+					from: pot.clone(),
+					to: alice(),
+					amount: EXISTENTIAL_DEPOSIT * 100,
+				}));
+				System::deposit_event(RuntimeEvent::Balances(pallet_balances::Event::Transfer {
+					from: alice(),
+					to: pot.clone(),
+					amount: EXISTENTIAL_DEPOSIT * 100,
+				}));
+			});
+			assert_eq!(recorded, 0);
 			assert_eq!(Wormhole::transfer_count(&alice()), count_before);
+			assert_eq!(Wormhole::transfer_count(&pot), pot_count_before);
 		});
 	}
 
@@ -2370,15 +2324,11 @@ mod tests {
 
 			// Run the real guardian cancel through the extension lifecycle with the cancel
 			// call itself presented to weight()/prepare().
-			let scanned = core::cell::Cell::new(0u32);
-			let scanned_bytes = core::cell::Cell::new(0u32);
 			run_lifecycle(&guardian, cancel, || {
 				assert_ok!(ReversibleTransfers::cancel(
 					RuntimeOrigin::signed(guardian.clone()),
 					tx_id
 				));
-				scanned.set(frame_system::Pallet::<Runtime>::event_count());
-				scanned_bytes.set(frame_system::Pallet::<Runtime>::event_bytes());
 			});
 			assert_eq!(
 				Wormhole::transfer_count(&guardian),
@@ -2387,15 +2337,11 @@ mod tests {
 			);
 
 			// The recorded proof was statically charged by weight(), so post_dispatch must
-			// register ONLY the event-scan weight against the block — no proof-recording
-			// shortfall may be shifted from the transaction fee to block capacity.
+			// register no extra block weight at all.
 			let weight_after = frame_system::Pallet::<Runtime>::block_weight().total();
 			assert_eq!(
 				weight_after.saturating_sub(weight_before),
-				WormholeProofRecorderExtension::<Runtime>::event_scan_weight(
-					scanned.get(),
-					scanned_bytes.get()
-				),
+				Weight::zero(),
 				"a statically visible cancel must have its proof insert fee-charged, \
 				 leaving no shortfall to register against the block"
 			);
@@ -2455,17 +2401,15 @@ mod tests {
 			System::set_block_number(1);
 
 			let record_one_transfer = || {
+				WormholeProofRecorderExtension::<Runtime>::begin_transfer_capture();
 				System::deposit_event(RuntimeEvent::Balances(pallet_balances::Event::Transfer {
 					from: alice(),
 					to: bob(),
 					amount: EXISTENTIAL_DEPOSIT * 50,
 				}));
-				let scan_from = System::event_count() - 1;
 				let events_before = System::event_count();
-				let (recorded, _) =
-					WormholeProofRecorderExtension::<Runtime>::record_proofs_from_events_since(
-						scan_from,
-					);
+				let recorded =
+					WormholeProofRecorderExtension::<Runtime>::record_captured_transfers();
 				assert_eq!(recorded, 1);
 				u64::from(System::event_count() - events_before)
 			};
@@ -2494,40 +2438,29 @@ mod tests {
 
 			let weight_before = frame_system::Pallet::<Runtime>::block_weight().total();
 
-			let scanned = core::cell::Cell::new(0u32);
-			let scanned_bytes = core::cell::Cell::new(0u32);
 			run_lifecycle(&alice(), opaque_call, || {
 				assert_ok!(Balances::transfer_keep_alive(
 					RuntimeOrigin::signed(alice()),
 					MultiAddress::Id(bob()),
 					EXISTENTIAL_DEPOSIT * 50,
 				));
-				scanned.set(frame_system::Pallet::<Runtime>::event_count());
-				scanned_bytes.set(frame_system::Pallet::<Runtime>::event_bytes());
 			});
 
 			let weight_after = frame_system::Pallet::<Runtime>::block_weight().total();
 			assert_eq!(
 				weight_after.saturating_sub(weight_before),
-				WormholeProofRecorderExtension::<Runtime>::per_transfer_weight().saturating_add(
-					WormholeProofRecorderExtension::<Runtime>::event_scan_weight(
-						scanned.get(),
-						scanned_bytes.get()
-					)
-				),
-				"the uncounted recorded transfer must be registered as extra block weight, \
-				 on top of the always-registered event-scan weight"
+				WormholeProofRecorderExtension::<Runtime>::per_transfer_weight(),
+				"the uncounted recorded transfer must be registered as extra block weight \
+				 without any event-scan surcharge"
 			);
 		});
 	}
 
-	/// The post-dispatch scan streams `System::Events` through a decoding iterator —
-	/// and `skip()` still decodes the records it discards — so every event record
-	/// present at scan time costs decode work even when nothing is recorded. A signed
-	/// caller can emit arbitrarily many events with zero-transfer calls (e.g. batched
-	/// `remark_with_event`), so that work must be registered against the block.
+	/// Non-transfer events are ignored synchronously by [`WormholeTransferEventObserver`],
+	/// so emitting them causes no `System::Events` scan and registers zero extra block
+	/// weight.
 	#[test]
-	fn wormhole_proof_recorder_registers_event_scan_weight() {
+	fn wormhole_proof_recorder_registers_zero_weight_for_non_transfer_events() {
 		new_test_ext().execute_with(|| {
 			System::set_block_number(1);
 
@@ -2536,27 +2469,22 @@ mod tests {
 
 			let weight_before = frame_system::Pallet::<Runtime>::block_weight().total();
 
-			// Capture the event count and encoded size at the end of the dispatch
-			// closure: that is exactly what the post-dispatch scan decodes.
-			let scanned = core::cell::Cell::new(0u32);
-			let scanned_bytes = core::cell::Cell::new(0u32);
 			run_lifecycle(&alice(), call, || {
 				for i in 0..7u8 {
 					assert_ok!(System::remark_with_event(RuntimeOrigin::signed(alice()), vec![i],));
 				}
-				scanned.set(frame_system::Pallet::<Runtime>::event_count());
-				scanned_bytes.set(frame_system::Pallet::<Runtime>::event_bytes());
 			});
-			assert!(scanned.get() >= 7, "the remarks must have emitted events");
+			assert!(System::event_count() >= 7, "the remarks must have emitted events");
 
 			let weight_after = frame_system::Pallet::<Runtime>::block_weight().total();
 			assert_eq!(
 				weight_after.saturating_sub(weight_before),
-				WormholeProofRecorderExtension::<Runtime>::event_scan_weight(
-					scanned.get(),
-					scanned_bytes.get()
-				),
-				"the per-event decode work of the scan must be registered as block weight"
+				Weight::zero(),
+				"non-transfer events must not register post-dispatch scan weight"
+			);
+			assert!(
+				!sp_io::storage::exists(PENDING_WORMHOLE_TRANSFERS_KEY),
+				"ephemeral capture key must be cleared after post_dispatch"
 			);
 		});
 	}
@@ -2844,24 +2772,18 @@ mod tests {
 		});
 	}
 
-	/// The scan stream-decodes complete records before filtering, and record size is
-	/// caller-influenced: a successful `Multisig::execute` emits `ProposalExecuted`
-	/// carrying the full stored call (up to 10 KiB) and the approver vector (up to 100
-	/// accounts) — an order of magnitude past the ~300-byte structural assumption
-	/// behind the per-record charge. Because `skip()` still decodes discarded records,
-	/// every later transaction in the block re-decodes such records too. The registered
-	/// scan weight must therefore scale with the bytes present, not record count alone.
+	/// Oversized non-transfer events (such as a max-size `Multisig::ProposalExecuted`)
+	/// are never scanned or re-decoded by the emitting extrinsic or by later extrinsics
+	/// in the same block, so neither registers any scan weight.
 	#[test]
-	fn wormhole_proof_recorder_scan_weight_scales_with_event_bytes() {
+	fn wormhole_proof_recorder_ignores_oversized_non_transfer_events() {
 		new_test_ext().execute_with(|| {
 			System::set_block_number(1);
 
 			let call = RuntimeCall::System(frame_system::Call::remark { remark: vec![1] });
 			let weight_before = frame_system::Pallet::<Runtime>::block_weight().total();
 
-			let bytes_at_scan = core::cell::Cell::new(0u32);
 			run_lifecycle(&alice(), call, || {
-				// A worst-case legitimate record: full-size stored call, max approvers.
 				System::deposit_event(RuntimeEvent::Multisig(
 					pallet_multisig::Event::ProposalExecuted {
 						multisig_address: alice(),
@@ -2872,24 +2794,37 @@ mod tests {
 						result: Ok(()),
 					},
 				));
-				bytes_at_scan.set(frame_system::Pallet::<Runtime>::event_bytes());
 			});
-			assert!(
-				bytes_at_scan.get() > 10_240,
-				"the oversized record must be in the scanned stream"
-			);
 
 			let registered = frame_system::Pallet::<Runtime>::block_weight()
 				.total()
 				.saturating_sub(weight_before);
-			let byte_floor =
-				WormholeProofRecorderExtension::<Runtime>::EVENT_SCAN_DECODE_BYTE_REF_TIME_PS
-					.saturating_mul(u64::from(bytes_at_scan.get()));
-			assert!(
-				registered.ref_time() >= byte_floor,
-				"scan weight must cover byte-proportional decode work: registered {} < byte floor {}",
-				registered.ref_time(),
-				byte_floor,
+			assert_eq!(
+				registered,
+				Weight::zero(),
+				"oversized non-transfer event must not register any post-dispatch scan weight"
+			);
+
+			// A subsequent signed transfer in the same block must also register zero
+			// extra scan weight despite the oversized record remaining in System::Events.
+			let transfer = RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
+				dest: MultiAddress::Id(bob()),
+				value: EXISTENTIAL_DEPOSIT * 50,
+			});
+			let weight_before_tx2 = frame_system::Pallet::<Runtime>::block_weight().total();
+			run_lifecycle(&alice(), transfer, || {
+				assert_ok!(Balances::transfer_keep_alive(
+					RuntimeOrigin::signed(alice()),
+					MultiAddress::Id(bob()),
+					EXISTENTIAL_DEPOSIT * 50,
+				));
+			});
+			assert_eq!(
+				frame_system::Pallet::<Runtime>::block_weight()
+					.total()
+					.saturating_sub(weight_before_tx2),
+				Weight::zero(),
+				"later extrinsic must not pay scan weight for earlier oversized events"
 			);
 		});
 	}
@@ -2949,8 +2884,6 @@ mod tests {
 			// Post-dispatch in real pipeline order.
 			let mut post_info = frame_support::dispatch::PostDispatchInfo::default();
 			post_info.set_extension_weight(&info);
-			let events_at_scan = frame_system::Pallet::<Runtime>::event_count();
-			let event_bytes_at_scan = frame_system::Pallet::<Runtime>::event_bytes();
 			assert_ok!(CheckWeight::<Runtime>::post_dispatch_details(
 				(),
 				&info,
@@ -2974,110 +2907,138 @@ mod tests {
 				&Ok(())
 			));
 
-			// The refunded per-transfer reservation left block capacity; the (post-hoc)
-			// event-scan registration is the only addition.
+			// The refunded per-transfer reservation left block capacity with no extra
+			// scan surcharge.
 			let per_transfer = WormholeProofRecorderExtension::<Runtime>::per_transfer_weight();
-			let scan = WormholeProofRecorderExtension::<Runtime>::event_scan_weight(
-				events_at_scan,
-				event_bytes_at_scan,
-			);
 			assert_eq!(
 				frame_system::Pallet::<Runtime>::block_weight().total(),
-				admitted.saturating_sub(per_transfer).saturating_add(scan),
+				admitted.saturating_sub(per_transfer),
 				"the trailing WeightReclaim must return the wormhole refund to block capacity"
 			);
 		});
 	}
 
-	/// The scan must decode exactly what the streaming reader would: the single-copy
-	/// reader exists purely to make the scan linear (one `storage::get` instead of
-	/// per-2-KiB refills that each re-materialize the whole overlay value), not to
-	/// change what is read.
+	/// Regression test for GHSA-2x35-fh6w-5rxf: an event-heavy extrinsic emitting
+	/// tens of thousands of records must not cause itself or any later signed
+	/// extrinsic in the same block to rescan `System::Events` or register unpaid
+	/// scan weight.
 	#[test]
-	fn single_copy_event_reader_matches_the_streaming_reader() {
+	fn wormhole_proof_recorder_many_prior_events_do_not_charge_later_extrinsics() {
 		new_test_ext().execute_with(|| {
 			System::set_block_number(1);
 
-			// A mixed stream: small records, a transfer, and an oversized record.
-			assert_ok!(System::remark_with_event(RuntimeOrigin::signed(alice()), vec![1]));
-			assert_ok!(Balances::transfer_keep_alive(
-				RuntimeOrigin::signed(alice()),
-				MultiAddress::Id(bob()),
-				EXISTENTIAL_DEPOSIT * 50,
-			));
-			System::deposit_event(RuntimeEvent::Multisig(
-				pallet_multisig::Event::ProposalExecuted {
-					multisig_address: alice(),
-					proposal_id: 0,
-					proposer: alice(),
-					call: vec![0u8; 10_240],
-					approvers: vec![alice(); 100],
-					result: Ok(()),
-				},
-			));
+			let remark_call = RuntimeCall::System(frame_system::Call::remark { remark: vec![1] });
+			let weight_before_tx1 = frame_system::Pallet::<Runtime>::block_weight().total();
 
-			let streamed: alloc::vec::Vec<_> =
-				frame_system::Pallet::<Runtime>::read_events_no_consensus()
-					.map(|boxed| *boxed)
-					.collect();
-			let (bytes, single_copy) =
-				frame_system::Pallet::<Runtime>::read_events_no_consensus_single_copy();
-			let single_copy: alloc::vec::Vec<_> = single_copy.collect();
-
-			assert!(!streamed.is_empty(), "the fixture must have produced events");
-			assert_eq!(
-				streamed, single_copy,
-				"the single-copy reader must decode the identical records"
-			);
-			assert_eq!(
-				bytes,
-				frame_system::Pallet::<Runtime>::event_bytes(),
-				"the returned size must be the encoded length of the Events value"
-			);
-		});
-	}
-
-	/// `stream_iter()` refills its 2 KiB buffer via `sp_io::storage::read`, and each
-	/// such host call materializes the complete overlay-resident `Events` value before
-	/// slicing out the window — O(bytes²) total copying for a full scan, which the
-	/// linear per-byte charge can never bound (review measured 16× bytes → ~69× time on
-	/// that path). The scan therefore reads the value once and decodes in memory; this
-	/// pins the linear charge against the many-small-record workload (e.g. nested
-	/// batches of `remark_with_event`) that made the quadratic path reachable.
-	#[test]
-	fn wormhole_proof_recorder_scan_of_many_small_records_registers_formula_weight() {
-		new_test_ext().execute_with(|| {
-			System::set_block_number(1);
-
-			let call = RuntimeCall::System(frame_system::Call::remark { remark: vec![1] });
-			let weight_before = frame_system::Pallet::<Runtime>::block_weight().total();
-
-			let scanned = core::cell::Cell::new(0u32);
-			let scanned_bytes = core::cell::Cell::new(0u32);
-			run_lifecycle(&alice(), call, || {
+			run_lifecycle(&alice(), remark_call, || {
 				for _ in 0..20_000u32 {
 					System::deposit_event(RuntimeEvent::System(frame_system::Event::Remarked {
 						sender: alice(),
 						hash: Default::default(),
 					}));
 				}
-				scanned.set(frame_system::Pallet::<Runtime>::event_count());
-				scanned_bytes.set(frame_system::Pallet::<Runtime>::event_bytes());
 			});
-			assert!(scanned.get() >= 20_000, "the deposits must be in the scanned stream");
-
-			let registered = frame_system::Pallet::<Runtime>::block_weight()
-				.total()
-				.saturating_sub(weight_before);
+			assert!(System::event_count() >= 20_000, "the deposits must be in System::Events");
 			assert_eq!(
-				registered,
-				WormholeProofRecorderExtension::<Runtime>::event_scan_weight(
-					scanned.get(),
-					scanned_bytes.get()
-				),
-				"a scan across tens of thousands of small records must register exactly \
-				 the per-record + per-byte formula weight"
+				frame_system::Pallet::<Runtime>::block_weight()
+					.total()
+					.saturating_sub(weight_before_tx1),
+				Weight::zero(),
+				"event-heavy extrinsic must register zero extra scan weight"
 			);
+
+			// Second signed extrinsic in the same block: a plain transfer.
+			let bob_count_before = Wormhole::transfer_count(&bob());
+			let transfer_call = RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
+				dest: MultiAddress::Id(bob()),
+				value: EXISTENTIAL_DEPOSIT * 50,
+			});
+			let weight_before_tx2 = frame_system::Pallet::<Runtime>::block_weight().total();
+			run_lifecycle(&alice(), transfer_call, || {
+				assert_ok!(Balances::transfer_keep_alive(
+					RuntimeOrigin::signed(alice()),
+					MultiAddress::Id(bob()),
+					EXISTENTIAL_DEPOSIT * 50,
+				));
+			});
+			assert_eq!(
+				frame_system::Pallet::<Runtime>::block_weight()
+					.total()
+					.saturating_sub(weight_before_tx2),
+				Weight::zero(),
+				"later extrinsic's registered weight must not depend on earlier block events"
+			);
+			assert_eq!(Wormhole::transfer_count(&bob()), bob_count_before + 1);
+			assert!(!sp_io::storage::exists(PENDING_WORMHOLE_TRANSFERS_KEY));
+		});
+	}
+
+	/// Rolled-back inner transactions (such as a failing `Utility::batch_all`) and
+	/// failed dispatches must not leak captured transfers into proof recording or
+	/// subsequent extrinsics, and must leave the ephemeral capture key absent.
+	#[test]
+	fn wormhole_proof_recorder_rolls_back_failed_nested_transfers_and_clears_key() {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+
+			let bob_count_before = Wormhole::transfer_count(&bob());
+			let leaves_before = ZkTree::leaf_count();
+
+			// First child succeeds and emits Balances::Transfer; second child fails,
+			// so `batch_all` rolls back its storage transaction (including the append
+			// to `PENDING_WORMHOLE_TRANSFERS_KEY`).
+			let failing_batch = RuntimeCall::Utility(pallet_utility::Call::batch_all {
+				calls: vec![
+					RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
+						dest: MultiAddress::Id(bob()),
+						value: EXISTENTIAL_DEPOSIT * 50,
+					}),
+					RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
+						dest: MultiAddress::Id(charlie()),
+						value: u128::MAX,
+					}),
+				],
+			});
+
+			let failed = core::cell::Cell::new(false);
+			let call_clone = failing_batch.clone();
+			run_lifecycle_with_result(
+				&alice(),
+				call_clone,
+				Err(sp_runtime::DispatchError::Other("batch failed")),
+				|| {
+					if let RuntimeCall::Utility(pallet_utility::Call::batch_all { calls }) =
+						failing_batch
+					{
+						let res = Utility::batch_all(RuntimeOrigin::signed(alice()), calls);
+						failed.set(res.is_err());
+					}
+				},
+			);
+			assert!(failed.get(), "second child must fail and roll back batch_all");
+			assert_eq!(Wormhole::transfer_count(&bob()), bob_count_before);
+			assert_eq!(ZkTree::leaf_count(), leaves_before);
+			assert!(!sp_io::storage::exists(PENDING_WORMHOLE_TRANSFERS_KEY));
+
+			// Even if a dispatch returns Ok(()) after rolling back an inner storage
+			// transaction (e.g. `with_transaction` returning `Rollback`), the rolled-back
+			// transfer must not be recorded.
+			let inner_rollback_call =
+				RuntimeCall::System(frame_system::Call::remark { remark: vec![1] });
+			run_lifecycle(&alice(), inner_rollback_call, || {
+				let _: Result<(), sp_runtime::DispatchError> =
+					frame_support::storage::with_transaction(|| {
+						let _ = Balances::transfer_keep_alive(
+							RuntimeOrigin::signed(alice()),
+							MultiAddress::Id(bob()),
+							EXISTENTIAL_DEPOSIT * 50,
+						);
+						frame_support::storage::TransactionOutcome::Rollback(Ok(()))
+					});
+			});
+			assert_eq!(Wormhole::transfer_count(&bob()), bob_count_before);
+			assert_eq!(ZkTree::leaf_count(), leaves_before);
+			assert!(!sp_io::storage::exists(PENDING_WORMHOLE_TRANSFERS_KEY));
 		});
 	}
 
@@ -3091,10 +3052,10 @@ mod tests {
 			});
 			let origin = RuntimeOrigin::signed(alice());
 
-			// Prepare should succeed and return current event count
 			let charged = WormholeProofRecorderExtension::<Runtime>::count_transfers(&call);
 			let result = ext.prepare(charged, &origin, &call, &Default::default(), 0);
-			assert_ok!(result);
+			assert_eq!(result, Ok(charged));
+			assert!(sp_io::storage::exists(PENDING_WORMHOLE_TRANSFERS_KEY));
 		});
 	}
 
@@ -3128,10 +3089,10 @@ mod tests {
 	// =========================================================================
 	//
 	// These tests verify that transfers via various paths result in proofs
-	// being recorded. We simulate what post_dispatch does by:
-	// 1. Executing the transfer (which emits events)
-	// 2. Calling record_proofs_from_events_since(0) directly
-	// 3. Verifying proofs were recorded in wormhole storage
+	// being recorded. We simulate what prepare + post_dispatch does via
+	// `capture_and_record`: opening the ephemeral capture buffer, executing the
+	// transfer (whose events are captured by `WormholeTransferEventObserver`),
+	// and draining it to record proofs in wormhole storage.
 
 	#[test]
 	fn event_based_proof_recording_native_transfer() {
@@ -3143,16 +3104,17 @@ mod tests {
 			let bob_account = bob();
 			let count_before = Wormhole::transfer_count(&bob_account);
 			let leaves_before = crate::ZkTree::leaf_count();
-			let events_before = frame_system::Pallet::<Runtime>::event_count();
 
 			// Execute a transfer (this emits pallet_balances::Event::Transfer)
-			assert_ok!(Balances::transfer_keep_alive(
-				RuntimeOrigin::signed(alice()),
-				MultiAddress::Id(bob()),
-				transfer_amount,
-			));
+			let recorded = capture_and_record(|| {
+				assert_ok!(Balances::transfer_keep_alive(
+					RuntimeOrigin::signed(alice()),
+					MultiAddress::Id(bob()),
+					transfer_amount,
+				));
+			});
 
-			assert_eq!(scan_since(events_before), 1, "a plain transfer records exactly one proof");
+			assert_eq!(recorded, 1, "a plain transfer records exactly one proof");
 			assert_eq!(ZkTree::leaf_count(), leaves_before + 1);
 			assert_eq!(Wormhole::transfer_count(&bob_account), count_before + 1);
 			let leaf = newest_leaf();
@@ -3171,16 +3133,13 @@ mod tests {
 			let bob_account = bob();
 			let count_before = Wormhole::transfer_count(&bob_account);
 
-			// Execute transfer_allow_death
-			assert_ok!(Balances::transfer_allow_death(
-				RuntimeOrigin::signed(alice()),
-				MultiAddress::Id(bob()),
-				transfer_amount,
-			));
-
-			// Scan events and record proofs.
-			// Use 0 as the before count for tests (all events are "new").
-			WormholeProofRecorderExtension::<Runtime>::record_proofs_from_events_since(0);
+			capture_and_record(|| {
+				assert_ok!(Balances::transfer_allow_death(
+					RuntimeOrigin::signed(alice()),
+					MultiAddress::Id(bob()),
+					transfer_amount,
+				));
+			});
 
 			// Verify transfer was recorded (proof is now in ZK trie)
 			assert_eq!(Wormhole::transfer_count(&bob_account), count_before + 1);
@@ -3196,15 +3155,13 @@ mod tests {
 			let count_before = Wormhole::transfer_count(&bob_account);
 
 			// Execute transfer_all (transfers entire balance minus ED)
-			assert_ok!(Balances::transfer_all(
-				RuntimeOrigin::signed(alice()),
-				MultiAddress::Id(bob()),
-				false, // keep_alive = false
-			));
-
-			// Scan events and record proofs.
-			// Use 0 as the before count for tests (all events are "new").
-			WormholeProofRecorderExtension::<Runtime>::record_proofs_from_events_since(0);
+			capture_and_record(|| {
+				assert_ok!(Balances::transfer_all(
+					RuntimeOrigin::signed(alice()),
+					MultiAddress::Id(bob()),
+					false, // keep_alive = false
+				));
+			});
 
 			// Verify transfer was recorded (proof is now in ZK trie)
 			assert_eq!(Wormhole::transfer_count(&bob_account), count_before + 1);
@@ -3223,23 +3180,21 @@ mod tests {
 
 			// Alice has EXISTENTIAL_DEPOSIT * 10000, use smaller amounts
 			// Execute a batch_all with multiple transfers
-			assert_ok!(Utility::batch_all(
-				RuntimeOrigin::signed(alice()),
-				vec![
-					RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
-						dest: MultiAddress::Id(bob()),
-						value: EXISTENTIAL_DEPOSIT * 50,
-					}),
-					RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
-						dest: MultiAddress::Id(charlie()),
-						value: EXISTENTIAL_DEPOSIT * 30,
-					}),
-				],
-			));
-
-			// Scan events and record proofs.
-			// Use 0 as the before count for tests (all events are "new").
-			WormholeProofRecorderExtension::<Runtime>::record_proofs_from_events_since(0);
+			capture_and_record(|| {
+				assert_ok!(Utility::batch_all(
+					RuntimeOrigin::signed(alice()),
+					vec![
+						RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
+							dest: MultiAddress::Id(bob()),
+							value: EXISTENTIAL_DEPOSIT * 50,
+						}),
+						RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
+							dest: MultiAddress::Id(charlie()),
+							value: EXISTENTIAL_DEPOSIT * 30,
+						}),
+					],
+				));
+			});
 
 			// Verify both transfers were recorded (proofs are now in ZK trie)
 			assert_eq!(Wormhole::transfer_count(&bob_account), bob_count_before + 1);
@@ -3273,14 +3228,14 @@ mod tests {
 			// on the guardian's free balance, so the recorder must create a leaf for it
 			// exactly as it would for a plain transfer. The pallet itself must not also
 			// call ProofRecorder (that would double-insert).
-			let events_before = frame_system::Pallet::<Runtime>::event_count();
-			assert_ok!(ReversibleTransfers::cancel(RuntimeOrigin::signed(guardian.clone()), tx_id));
+			let recorded = capture_and_record(|| {
+				assert_ok!(ReversibleTransfers::cancel(
+					RuntimeOrigin::signed(guardian.clone()),
+					tx_id
+				));
+			});
 
-			assert_eq!(
-				scan_since(events_before),
-				1,
-				"hold-transfer seizure must record exactly one proof"
-			);
+			assert_eq!(recorded, 1, "hold-transfer seizure must record exactly one proof");
 			assert_eq!(ZkTree::leaf_count(), leaves_before + 1);
 			assert_eq!(Wormhole::transfer_count(&guardian), count_before + 1);
 			let leaf = newest_leaf();
@@ -3310,12 +3265,15 @@ mod tests {
 			let tx_id =
 				pallet_reversible_transfers::PendingTransfersBySender::<Runtime>::get(&sender)[0];
 
-			let events_before = frame_system::Pallet::<Runtime>::event_count();
-			assert_ok!(ReversibleTransfers::cancel(RuntimeOrigin::signed(sender.clone()), tx_id));
+			let recorded = capture_and_record(|| {
+				assert_ok!(ReversibleTransfers::cancel(
+					RuntimeOrigin::signed(sender.clone()),
+					tx_id
+				));
+			});
 
 			assert_eq!(
-				scan_since(events_before),
-				0,
+				recorded, 0,
 				"owner self-cancel releases the hold to the sender and must not record a leaf"
 			);
 			assert_eq!(ZkTree::leaf_count(), leaves_before);
@@ -3329,16 +3287,16 @@ mod tests {
 			System::set_block_number(1);
 
 			let leaves_before = crate::ZkTree::leaf_count();
-			let events_before = frame_system::Pallet::<Runtime>::event_count();
-			assert_ok!(Balances::transfer_keep_alive(
-				RuntimeOrigin::signed(alice()),
-				MultiAddress::Id(alice()),
-				EXISTENTIAL_DEPOSIT * 10,
-			));
+			let recorded = capture_and_record(|| {
+				assert_ok!(Balances::transfer_keep_alive(
+					RuntimeOrigin::signed(alice()),
+					MultiAddress::Id(alice()),
+					EXISTENTIAL_DEPOSIT * 10,
+				));
+			});
 
 			assert_eq!(
-				scan_since(events_before),
-				0,
+				recorded, 0,
 				"a self-directed transfer_keep_alive emits no Transfer and records no leaf"
 			);
 			assert_eq!(ZkTree::leaf_count(), leaves_before);
@@ -3351,17 +3309,19 @@ mod tests {
 			System::set_block_number(1);
 
 			let leaves_before = crate::ZkTree::leaf_count();
-			let events_before = frame_system::Pallet::<Runtime>::event_count();
-			System::deposit_event(RuntimeEvent::Balances(pallet_balances::Event::TransferOnHold {
-				reason: pallet_reversible_transfers::HoldReason::ScheduledTransfer.into(),
-				source: alice(),
-				dest: alice(),
-				amount: EXISTENTIAL_DEPOSIT * 10,
-			}));
+			let recorded = capture_and_record(|| {
+				System::deposit_event(RuntimeEvent::Balances(
+					pallet_balances::Event::TransferOnHold {
+						reason: pallet_reversible_transfers::HoldReason::ScheduledTransfer.into(),
+						source: alice(),
+						dest: alice(),
+						amount: EXISTENTIAL_DEPOSIT * 10,
+					},
+				));
+			});
 
 			assert_eq!(
-				scan_since(events_before),
-				0,
+				recorded, 0,
 				"a self-directed TransferOnHold is not a credit and must be dropped at the chokepoint"
 			);
 			assert_eq!(ZkTree::leaf_count(), leaves_before);
@@ -3384,20 +3344,17 @@ mod tests {
 				amount,
 			));
 
-			let events_before = frame_system::Pallet::<Runtime>::event_count();
-			assert_ok!(ReversibleTransfers::recover_funds(
-				RuntimeOrigin::signed(guardian.clone()),
-				charlie(),
-			));
+			let recorded = capture_and_record(|| {
+				assert_ok!(ReversibleTransfers::recover_funds(
+					RuntimeOrigin::signed(guardian.clone()),
+					charlie(),
+				));
+			});
 
 			// One TransferOnHold (pending seizure) plus one Transfer (free-balance sweep).
 			// The pallet must not also call ProofRecorder on the hold path, or this
 			// would be 3.
-			assert_eq!(
-				scan_since(events_before),
-				2,
-				"recover_funds records exactly one proof per real credit"
-			);
+			assert_eq!(recorded, 2, "recover_funds records exactly one proof per real credit");
 			assert_eq!(ZkTree::leaf_count(), leaves_before + 2);
 			assert_eq!(Wormhole::transfer_count(&guardian), guardian_count_before + 2);
 		});
@@ -3436,10 +3393,10 @@ mod tests {
 			assert_eq!(leaf.to, dest);
 			assert_eq!(leaf.amount, amount);
 
-			// Hook-context events sit below every extrinsic's prepare() snapshot, so a
-			// later scan must not double-record the inner transfer_keep_alive.
-			let snapshot = frame_system::Pallet::<Runtime>::event_count();
-			assert_eq!(scan_since(snapshot), 0);
+			// Hook-context events happen outside any extrinsic's capture window, so
+			// nothing is buffered and a later extrinsic must not double-record.
+			assert!(!sp_io::storage::exists(PENDING_WORMHOLE_TRANSFERS_KEY));
+			assert_eq!(capture_and_record(|| {}), 0);
 			assert_eq!(ZkTree::leaf_count(), leaves_before + 1);
 		});
 	}
@@ -3472,8 +3429,8 @@ mod tests {
 			assert_eq!(Wormhole::transfer_count(&sender), count_before);
 			assert_eq!(Balances::free_balance(&sender), free_before);
 
-			let snapshot = frame_system::Pallet::<Runtime>::event_count();
-			assert_eq!(scan_since(snapshot), 0);
+			assert!(!sp_io::storage::exists(PENDING_WORMHOLE_TRANSFERS_KEY));
+			assert_eq!(capture_and_record(|| {}), 0);
 			assert_eq!(ZkTree::leaf_count(), leaves_before);
 		});
 	}
@@ -3484,24 +3441,20 @@ mod tests {
 			System::set_block_number(1);
 
 			let count_before = Wormhole::transfer_count(&alice());
-			let events_before = frame_system::Pallet::<Runtime>::event_count();
 
 			// `repatriate_reserved` emits `ReserveRepatriated` instead of `Transfer`.
 			// The credit is real spendable value landing on alice, so the recorder
 			// must create a leaf for it.
-			System::deposit_event(RuntimeEvent::Balances(
-				pallet_balances::Event::ReserveRepatriated {
-					from: bob(),
-					to: alice(),
-					amount: EXISTENTIAL_DEPOSIT * 100,
-					destination_status: frame_support::traits::tokens::BalanceStatus::Free,
-				},
-			));
-
-			let (recorded, _) =
-				WormholeProofRecorderExtension::<Runtime>::record_proofs_from_events_since(
-					events_before,
-				);
+			let recorded = capture_and_record(|| {
+				System::deposit_event(RuntimeEvent::Balances(
+					pallet_balances::Event::ReserveRepatriated {
+						from: bob(),
+						to: alice(),
+						amount: EXISTENTIAL_DEPOSIT * 100,
+						destination_status: frame_support::traits::tokens::BalanceStatus::Free,
+					},
+				));
+			});
 
 			assert_eq!(recorded, 1, "reserve repatriation must be recorded as a transfer proof");
 			assert_eq!(Wormhole::transfer_count(&alice()), count_before + 1);
@@ -3516,14 +3469,11 @@ mod tests {
 			let bob_account = bob();
 			let bob_count_before = Wormhole::transfer_count(&bob_account);
 
-			// Execute a non-transfer call
-			assert_ok!(System::remark(RuntimeOrigin::signed(alice()), vec![1, 2, 3]));
+			let recorded = capture_and_record(|| {
+				assert_ok!(System::remark(RuntimeOrigin::signed(alice()), vec![1, 2, 3]));
+			});
 
-			// Scan events and record proofs.
-			// Use 0 as the before count for tests (all events are "new").
-			WormholeProofRecorderExtension::<Runtime>::record_proofs_from_events_since(0);
-
-			// Verify no proofs were recorded
+			assert_eq!(recorded, 0);
 			assert_eq!(
 				Wormhole::transfer_count(&bob_account),
 				bob_count_before,
@@ -3544,26 +3494,19 @@ mod tests {
 
 			// Mint tokens directly; this emits pallet_balances::Event::Minted.
 			use frame_support::traits::fungible::Mutate as _;
-			assert_ok!(Balances::mint_into(&recipient, mint_amount));
+			let recorded = capture_and_record(|| {
+				assert_ok!(Balances::mint_into(&recipient, mint_amount));
+			});
 
-			// Scan events and record proofs.
-			// Use 0 as the before count for tests (all events are "new").
-			WormholeProofRecorderExtension::<Runtime>::record_proofs_from_events_since(0);
-
-			// The Minted event is scanned; the proof uses MintingAccount as 'from'.
-			let count_after = Wormhole::transfer_count(&recipient);
-			assert!(count_after >= count_before, "Transfer count should not decrease");
+			// The Minted event is captured; the proof uses MintingAccount as 'from'.
+			assert_eq!(recorded, 1);
+			assert_eq!(Wormhole::transfer_count(&recipient), count_before + 1);
 		});
 	}
 
 	// =========================================================================
 	// Regression test: multiple txs in one block must NOT duplicate proofs
 	// =========================================================================
-	//
-	// Before the event_count snapshot fix, record_proofs_from_events scanned
-	// ALL events in the block. The second tx's post_dispatch would re-process
-	// the first tx's Transfer event, creating a duplicate proof. This test
-	// simulates that exact scenario and asserts exactly 1 proof per transfer.
 
 	#[test]
 	fn no_duplicate_proofs_across_transactions_in_same_block() {
@@ -3576,15 +3519,13 @@ mod tests {
 			let charlie_count_start = Wormhole::transfer_count(&charlie_account);
 
 			// --- Tx 1: Alice sends to Bob ---
-			let snapshot_1 = frame_system::Pallet::<Runtime>::event_count();
-
-			assert_ok!(Balances::transfer_keep_alive(
-				RuntimeOrigin::signed(alice()),
-				MultiAddress::Id(bob()),
-				EXISTENTIAL_DEPOSIT * 50,
-			));
-
-			WormholeProofRecorderExtension::<Runtime>::record_proofs_from_events_since(snapshot_1);
+			capture_and_record(|| {
+				assert_ok!(Balances::transfer_keep_alive(
+					RuntimeOrigin::signed(alice()),
+					MultiAddress::Id(bob()),
+					EXISTENTIAL_DEPOSIT * 50,
+				));
+			});
 
 			assert_eq!(
 				Wormhole::transfer_count(&bob_account),
@@ -3593,15 +3534,13 @@ mod tests {
 			);
 
 			// --- Tx 2: Alice sends to Charlie ---
-			let snapshot_2 = frame_system::Pallet::<Runtime>::event_count();
-
-			assert_ok!(Balances::transfer_keep_alive(
-				RuntimeOrigin::signed(alice()),
-				MultiAddress::Id(charlie()),
-				EXISTENTIAL_DEPOSIT * 30,
-			));
-
-			WormholeProofRecorderExtension::<Runtime>::record_proofs_from_events_since(snapshot_2);
+			capture_and_record(|| {
+				assert_ok!(Balances::transfer_keep_alive(
+					RuntimeOrigin::signed(alice()),
+					MultiAddress::Id(charlie()),
+					EXISTENTIAL_DEPOSIT * 30,
+				));
+			});
 
 			assert_eq!(
 				Wormhole::transfer_count(&charlie_account),
@@ -3615,11 +3554,9 @@ mod tests {
 			);
 
 			// --- Tx 3: a non-transfer tx should not create any proofs ---
-			let snapshot_3 = frame_system::Pallet::<Runtime>::event_count();
-
-			assert_ok!(System::remark(RuntimeOrigin::signed(alice()), vec![0xCA, 0xFE]));
-
-			WormholeProofRecorderExtension::<Runtime>::record_proofs_from_events_since(snapshot_3);
+			capture_and_record(|| {
+				assert_ok!(System::remark(RuntimeOrigin::signed(alice()), vec![0xCA, 0xFE]));
+			});
 
 			assert_eq!(
 				Wormhole::transfer_count(&bob_account),
@@ -3706,16 +3643,14 @@ mod tests {
 			let count_before = Wormhole::transfer_count(&charlie_account);
 
 			// Execute the proposal
-			assert_ok!(Multisig::execute(
-				RuntimeOrigin::signed(alice()),
-				multisig_address.clone(),
-				0, // proposal_id
-				boxed(inner_call),
-			));
-
-			// Scan events and record proofs.
-			// Use 0 as the before count for tests (all events are "new").
-			WormholeProofRecorderExtension::<Runtime>::record_proofs_from_events_since(0);
+			capture_and_record(|| {
+				assert_ok!(Multisig::execute(
+					RuntimeOrigin::signed(alice()),
+					multisig_address.clone(),
+					0, // proposal_id
+					boxed(inner_call),
+				));
+			});
 
 			// Verify transfer was recorded (proof is now in ZK trie)
 			// The transfer is FROM the multisig address
@@ -3802,16 +3737,13 @@ mod tests {
 			)
 			.expect("validate should succeed");
 
-		// prepare(): snapshot the event count before the call emits its Transfer event(s).
 		let pre = ext
 			.clone()
 			.prepare(val, &origin, &call, &Default::default(), 0)
 			.expect("prepare should succeed");
 
-		// Execute the real call (emits the Transfer event(s) that post_dispatch scans).
 		dispatch();
 
-		// post_dispatch(): records the transfer proof(s).
 		let mut post_info = frame_support::dispatch::PostDispatchInfo::default();
 		<WormholeProofRecorderExtension<Runtime> as TransactionExtension<RuntimeCall>>::post_dispatch(
 			pre,

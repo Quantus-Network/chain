@@ -174,3 +174,51 @@ fn test_ml_dsa_65_extrinsic_wrong_signer_rejected() {
 		);
 	});
 }
+
+/// Regression test for GHSA-2x35-fh6w-5rxf through the full signed extrinsic pipeline:
+/// an event-heavy `Utility::batch_all` of `System::remark_with_event` calls must not
+/// inflate the block weight registered by a subsequent signed transfer in the same block.
+#[test]
+fn event_heavy_extrinsic_does_not_inflate_later_extrinsic_block_weight() {
+	let pair = Dilithium65Pair::from_seed_slice(&[42u8; 32]).expect("valid seed");
+	let account = pair.public().into_account();
+	let dest = AccountId32::new([9u8; 32]);
+
+	// Baseline: a single signed transfer in a clean block.
+	let mut clean_ext = test_ext(&account);
+	let clean_delta = clean_ext.execute_with(|| {
+		let weight_before = System::block_weight().total();
+		let xt = signed_transfer(&pair, account.clone(), dest.clone(), 10 * UNIT, 0);
+		assert_ok!(Executive::apply_extrinsic(xt).expect("valid extrinsic"));
+		assert_eq!(quantus_runtime::Wormhole::transfer_count(&dest), 1);
+		System::block_weight().total().saturating_sub(weight_before)
+	});
+
+	// Attacked block: an event-heavy batch followed by an identical signed transfer.
+	let mut ext = test_ext(&account);
+	ext.execute_with(|| {
+		let batch_call: RuntimeCall = pallet_utility::Call::<Runtime>::batch_all {
+			calls: vec![
+				RuntimeCall::System(frame_system::Call::remark_with_event {
+					remark: vec![]
+				});
+				500
+			],
+		}
+		.into();
+		let batch_xt = TestCommons::signed_extrinsic(&pair, account.clone(), batch_call, 0, 0);
+		assert_ok!(Executive::apply_extrinsic(batch_xt).expect("valid batch extrinsic"));
+		assert!(System::event_count() > 1_000, "batch must populate System::Events");
+
+		let weight_before = System::block_weight().total();
+		let transfer_xt = signed_transfer(&pair, account.clone(), dest.clone(), 10 * UNIT, 1);
+		assert_ok!(Executive::apply_extrinsic(transfer_xt).expect("valid transfer extrinsic"));
+		let after_batch_delta = System::block_weight().total().saturating_sub(weight_before);
+
+		assert_eq!(
+			after_batch_delta, clean_delta,
+			"later signed transfer's block weight must not depend on earlier block events"
+		);
+		assert_eq!(quantus_runtime::Wormhole::transfer_count(&dest), 1);
+	});
+}

@@ -44,6 +44,7 @@ impl frame_system::Config for Test {
 	type BlockWeights = ();
 	type BlockLength = ();
 	type AuthorizeUpgradeOrigin = frame_system::EnsureRoot<Self::AccountId>;
+	type OnEvent = ();
 	type RuntimeOrigin = RuntimeOrigin;
 	type RuntimeCall = RuntimeCall;
 	type RuntimeTask = ();

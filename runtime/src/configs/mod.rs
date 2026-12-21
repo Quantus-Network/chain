@@ -144,6 +144,9 @@ impl frame_system::Config for Runtime {
 	/// and withholds non-inherent extrinsics while one is ongoing; `set_code` is refused
 	/// until it finishes.
 	type MultiBlockMigrator = MultiBlockMigrations;
+	/// Captures native balance credits synchronously as events are deposited so
+	/// `WormholeProofRecorderExtension` never rescans `frame_system::Events`.
+	type OnEvent = crate::transaction_extensions::WormholeTransferEventObserver;
 }
 
 impl pallet_custom_origins::Config for Runtime {}
