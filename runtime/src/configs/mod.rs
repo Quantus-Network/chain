@@ -819,23 +819,28 @@ impl HighSecurityConfig {
 	}
 
 	/// Whether `Balances::transfer_all(account, _, keep_alive: false)` moves a
-	/// non-zero amount without failing on an unreapable frozen dust remainder.
-	/// Performs one `System::Account` read.
-	fn has_sweepable_balance(account: &AccountId) -> bool {
-		use frame_support::traits::{
-			fungible::Inspect,
-			tokens::{Fortitude, Preservation},
+	/// non-zero amount without failing on an unreapable frozen dust remainder,
+	/// accounting for `cancelled_held` reserved balance released by earlier
+	/// `cancel` leaves in the same batch. Performs one `System::Account` read.
+	fn has_sweepable_balance(account: &AccountId, cancelled_held: Balance) -> bool {
+		let info = frame_system::Account::<Runtime>::get(account);
+		let data = info.data;
+		let reserved_after = data.reserved.saturating_sub(cancelled_held);
+		let consumers_after = if data.reserved > 0 && reserved_after == 0 && data.frozen == 0 {
+			info.consumers.saturating_sub(1)
+		} else {
+			info.consumers
 		};
-		let reducible = <Balances as Inspect<AccountId>>::reducible_balance(
-			account,
-			Preservation::Expendable,
-			Fortitude::Polite,
-		);
+		let can_dec_provider = consumers_after == 0 || info.providers > 1;
+		let mut untouchable = data.frozen.saturating_sub(reserved_after);
+		if data.free > 0 && !can_dec_provider {
+			untouchable = untouchable.max(EXISTENTIAL_DEPOSIT);
+		}
+		let reducible = data.free.saturating_sub(untouchable);
 		if reducible == 0 {
 			return false;
 		}
-		let remaining =
-			<Balances as Inspect<AccountId>>::balance(account).saturating_sub(reducible);
+		let remaining = data.free.saturating_sub(reducible);
 		remaining == 0 || remaining >= EXISTENTIAL_DEPOSIT
 	}
 
@@ -847,6 +852,7 @@ impl HighSecurityConfig {
 			return false;
 		}
 		let mut cancelled: Vec<Hash> = Vec::new();
+		let mut cancelled_held_by: Vec<(AccountId, Balance)> = Vec::new();
 		let mut recovered: Vec<AccountId> = Vec::new();
 		for leaf in Self::leaves(call) {
 			match leaf {
@@ -865,6 +871,7 @@ impl HighSecurityConfig {
 						return false;
 					}
 					cancelled.push(*tx_id);
+					cancelled_held_by.push((pending.from, pending.amount));
 				},
 				RuntimeCall::ReversibleTransfers(
 					pallet_reversible_transfers::Call::recover_funds { account },
@@ -882,8 +889,14 @@ impl HighSecurityConfig {
 					>::get(account)
 					.iter()
 					.any(|tx_id| !cancelled.contains(tx_id));
-					if !has_pending && !Self::has_sweepable_balance(account) {
-						return false;
+					if !has_pending {
+						let cancelled_held = cancelled_held_by
+							.iter()
+							.filter(|(from, _)| from == account)
+							.fold(0u128, |acc, (_, amount)| acc.saturating_add(*amount));
+						if !Self::has_sweepable_balance(account, cancelled_held) {
+							return false;
+						}
 					}
 					recovered.push(account.clone());
 				},

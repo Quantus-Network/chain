@@ -2018,6 +2018,30 @@ mod tests {
 			] {
 				assert_eq!(validate_call(alice(), &call), Ok(0));
 			}
+
+			// A ward drained down to EXISTENTIAL_DEPOSIT by a single pending transfer
+			// can still be rescued atomically via batch_all([cancel(tx), recover_funds(ward)]),
+			// unless an unrelated consumer blocks reaping after the hold clears.
+			let ed_ward = AccountId32::from([8; 32]);
+			fund(&ed_ward);
+			assert_ok!(ReversibleTransfers::set_high_security(
+				RuntimeOrigin::signed(ed_ward.clone()),
+				delay,
+				charlie(),
+			));
+			assert_ok!(ReversibleTransfers::schedule_transfer(
+				RuntimeOrigin::signed(ed_ward.clone()),
+				MultiAddress::Id(bob()),
+				EXISTENTIAL_DEPOSIT * 99,
+			));
+			let ed_tx = pallet_reversible_transfers::PendingTransfersBySender::<Runtime>::get(
+				ed_ward.clone(),
+			)[0];
+			let ed_batch = batch(vec![cancel(ed_tx), recover(ed_ward.clone())]);
+			assert_eq!(validate_call(charlie(), &ed_batch), Ok(HIGH_SECURITY_GUARDIAN_PRIORITY));
+
+			assert_ok!(System::inc_consumers(&ed_ward));
+			assert_eq!(validate_call(charlie(), &ed_batch), Err(empty_err));
 		});
 	}
 

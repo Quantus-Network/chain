@@ -390,8 +390,39 @@ fn high_security_failed_recover_funds_cannot_drain_via_tip() {
 	let pair = pair();
 	let account = pair.public().into_account();
 	test_ext(&account).execute_with(|| {
-		// Owner is not the guardian; dispatch fails, but today's tip is still taken.
+		// Owner is not the guardian; rejected during validation with zero balance loss.
 		assert_tip_cannot_move_extra_value(&pair, &account, recover_own_funds(&account), 0);
+	});
+}
+
+#[test]
+fn high_security_live_recover_funds_nonzero_tip_is_rejected() {
+	let pair = pair();
+	let account = pair.public().into_account();
+	let ward = TestCommons::account_id(5);
+	test_ext(&account).execute_with(|| {
+		Balances::make_free_balance_be(&ward, STARTING_BALANCE);
+		assert_ok!(ReversibleTransfers::set_high_security(
+			RuntimeOrigin::signed(ward.clone()),
+			BlockNumberOrTimestamp::BlockNumber(HS_DELAY_BLOCKS),
+			account.clone(),
+		));
+		let recover =
+			RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::recover_funds {
+				account: ward.clone(),
+			});
+		let before = Balances::free_balance(&account);
+		let xt = signed_call(&pair, account.clone(), recover, 0, 50 * UNIT);
+
+		assert_eq!(
+			Executive::apply_extrinsic(xt).unwrap_err(),
+			TransactionValidityError::Invalid(InvalidTransaction::Custom(
+				HIGH_SECURITY_TIP_FORBIDDEN
+			))
+		);
+		assert_eq!(Balances::free_balance(&account), before);
+		assert_eq!(Balances::free_balance(&ward), STARTING_BALANCE);
+		assert_eq!(paid_tip(&account), None);
 	});
 }
 

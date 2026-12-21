@@ -10,7 +10,7 @@ use frame_support::{
 	assert_ok,
 	dispatch::{DispatchClass, GetDispatchInfo},
 	pallet_prelude::{InvalidTransaction, TransactionValidityError},
-	traits::Currency,
+	traits::{Currency, ReservableCurrency},
 };
 use qp_dilithium_crypto::Dilithium65Pair;
 use qp_scheduler::BlockNumberOrTimestamp;
@@ -613,5 +613,66 @@ fn unauthorized_stale_duplicate_mixed_and_non_hs_calls_behave_as_expected() {
 			0,
 		);
 		assert!(validated_priority(&plain_cancel) <= MAX_PAYMENT_PRIORITY);
+	});
+}
+
+/// Regression: when an attacker drains a ward down to `free == EXISTENTIAL_DEPOSIT`
+/// with a single `schedule_transfer` (`providers == 1`, `consumers == 1`), the
+/// canonical atomic `batch_all([cancel(tx), recover_funds(ward)])` must still
+/// receive guardian priority and sweep the remaining ED at dispatch once `cancel`
+/// clears the hold.
+#[test]
+fn batch_cancel_then_recover_funds_is_boosted_when_ward_has_only_existential_deposit() {
+	let ward_pair = keypair(0xA1);
+	let guardian_pair = keypair(0xB2);
+	let guardians_guardian = TestCommons::account_id(3);
+	let attacker_dest = TestCommons::account_id(9);
+
+	TestCommons::new_test_ext().execute_with(|| {
+		let mut now = FIRST_BLOCK_TIME;
+		let ward = account_of(&ward_pair);
+		let guardian = account_of(&guardian_pair);
+		Balances::make_free_balance_be(&ward, FUNDING);
+		Balances::make_free_balance_be(&guardian, FUNDING);
+
+		begin_block(now);
+		enroll_high_security(&ward, &guardian);
+		enroll_high_security(&guardian, &guardians_guardian);
+
+		let stolen = FUNDING - EXISTENTIAL_DEPOSIT;
+		assert_ok!(ReversibleTransfers::schedule_transfer(
+			RuntimeOrigin::signed(ward.clone()),
+			MultiAddress::Id(attacker_dest),
+			stolen,
+		));
+		let tx_id = pallet_reversible_transfers::PendingTransfersBySender::<Runtime>::get(&ward)[0];
+		end_block();
+
+		assert_eq!(Balances::free_balance(&ward), EXISTENTIAL_DEPOSIT);
+		assert_eq!(Balances::reserved_balance(&ward), stolen);
+		assert_eq!(System::providers(&ward), 1);
+		assert_eq!(System::consumers(&ward), 1);
+
+		let rescue_batch = RuntimeCall::Utility(pallet_utility::Call::batch_all {
+			calls: vec![
+				RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
+					tx_id,
+				}),
+				RuntimeCall::ReversibleTransfers(
+					pallet_reversible_transfers::Call::recover_funds { account: ward.clone() },
+				),
+			],
+		});
+		let rescue_xt = signed_call(&guardian_pair, rescue_batch, 0, 0);
+		assert!(validated_priority(&rescue_xt) >= HIGH_SECURITY_GUARDIAN_PRIORITY);
+
+		now += BLOCK_TIME;
+		begin_block(now);
+		assert_ok!(Executive::apply_extrinsic(rescue_xt).expect("atomic rescue must be included"));
+		end_block();
+
+		assert!(pallet_reversible_transfers::PendingTransfers::<Runtime>::get(tx_id).is_none());
+		assert_eq!(Balances::free_balance(&ward), 0);
+		assert_eq!(Balances::reserved_balance(&ward), 0);
 	});
 }
