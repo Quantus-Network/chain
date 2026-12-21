@@ -91,6 +91,7 @@ fn oversized_normal_extrinsic_is_rejected_at_pool_validation_and_capped_one_is_i
 	assert_eq!(max_extrinsic_normal, max_normal - MAX_INHERENT_BLOCK_LENGTH as usize);
 
 	TestCommons::new_test_ext().execute_with(|| {
+		System::set_block_number(1);
 		Balances::make_free_balance_be(&sender, 10_000 * UNIT);
 
 		let full_block_remark =
@@ -110,7 +111,7 @@ fn oversized_normal_extrinsic_is_rejected_at_pool_validation_and_capped_one_is_i
 		let at_cap = signed_remark_with_encoded_len(&signer_pair, &sender, 0, max_extrinsic_normal);
 		assert_ok!(validate_in_pool(&at_cap));
 
-		System::set_block_number(1);
+		System::set_block_number(2);
 		let inherent =
 			UncheckedExtrinsic::new_bare(RuntimeCall::Timestamp(pallet_timestamp::Call::set {
 				now: 1_000,
