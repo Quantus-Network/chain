@@ -582,9 +582,11 @@ pub fn run() -> sc_cli::Result<()> {
 			log::info!("Run until exit ....");
 			let runner = cli.create_runner(&cli.run)?;
 			runner.run_node_until_exit(|mut config| async move {
-				//Obligatory configuration for all node holders
-				config.blocks_pruning = BlocksPruning::KeepFinalized;
-				config.state_pruning = Some(PruningMode::ArchiveCanonical);
+				// Obligatory configuration for all node holders: QPoW never hard-finalizes blocks,
+				// so state and blocks must remain uncanonicalized to permit arbitrarily deep
+				// partition reconvergence.
+				config.blocks_pruning = BlocksPruning::KeepAll;
+				config.state_pruning = Some(PruningMode::ArchiveAll);
 
 				// Note: We parse node_key_file here to make a Dilithium keypair.
 				// We then override the net config object parsed by sc_cli so we don't have to

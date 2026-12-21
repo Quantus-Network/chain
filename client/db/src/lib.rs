@@ -43,7 +43,7 @@ mod upgrade;
 mod utils;
 
 use linked_hash_map::LinkedHashMap;
-use log::{debug, trace, warn};
+use log::{debug, info, trace, warn};
 use parking_lot::{Mutex, RwLock};
 use prometheus_endpoint::Registry;
 use std::{
@@ -1281,6 +1281,9 @@ impl<Block: BlockT> Backend<Block> {
 		let mut db_init_transaction = Transaction::new();
 
 		let requested_state_pruning = config.state_pruning.clone();
+		if !should_init && requested_state_pruning == Some(PruningMode::ArchiveAll) {
+			migrate_archive_canonical_to_archive_all::<Block>(&db)?;
+		}
 		let state_meta_db = StateMetaDb(db.clone());
 		let map_e = sp_blockchain::Error::from_state_db;
 
@@ -1400,8 +1403,9 @@ impl<Block: BlockT> Backend<Block> {
 
 		let meta = self.blockchain.meta.read();
 
-		if meta.best_number.saturating_sub(best_number).saturated_into::<u64>() >
-			self.canonicalization_delay
+		if self.storage.state_db.last_canonicalized() != LastCanonicalized::NotCanonicalizing &&
+			meta.best_number.saturating_sub(best_number).saturated_into::<u64>() >
+				self.canonicalization_delay
 		{
 			return Err(sp_blockchain::Error::SetHeadTooOld);
 		}
@@ -2119,6 +2123,105 @@ impl<Block: BlockT> Backend<Block> {
 		let state = RefTrackingState::new(db_state, self.storage.clone(), None);
 		RecordStatsState::new(state, None, self.state_usage.clone())
 	}
+}
+
+const STATE_DB_PRUNING_MODE_KEY: &[u8] = b"mode";
+const STATE_DB_LAST_CANONICAL_KEY: &[u8] = b"last_canonical";
+const STATE_DB_NON_CANONICAL_JOURNAL_SUFFIX: &[u8] = b"noncanonical_journal";
+const STATE_DB_MAX_BLOCKS_PER_LEVEL: u64 = 32;
+
+#[derive(Decode)]
+struct NonCanonicalJournalRecord<BlockHash> {
+	_hash: BlockHash,
+	_parent_hash: BlockHash,
+	inserted: Vec<(Vec<u8>, Vec<u8>)>,
+	_deleted: Vec<Vec<u8>>,
+}
+
+/// Migrate an existing `ArchiveCanonical` state database in-place to `ArchiveAll`.
+///
+/// Flushes all uncanonicalized journal entries from `columns::STATE_META` into `columns::STATE`,
+/// clears the non-canonical overlay metadata, and updates the stored pruning mode atomically.
+fn migrate_archive_canonical_to_archive_all<Block: BlockT>(
+	db: &Arc<dyn Database<DbHash>>,
+) -> ClientResult<()> {
+	if db.get(columns::STATE_META, STATE_DB_PRUNING_MODE_KEY).as_deref() !=
+		Some(PruningMode::ArchiveCanonical.id())
+	{
+		return Ok(());
+	}
+
+	info!(target: "db", "Migrating state database from ArchiveCanonical to ArchiveAll");
+
+	let mut tx = Transaction::new();
+	let mut pending_state: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+	let mut migrated_records: usize = 0;
+
+	let start_block = match db.get(columns::STATE_META, STATE_DB_LAST_CANONICAL_KEY) {
+		Some(raw) => {
+			let (_, last_canonical): (Block::Hash, u64) = Decode::decode(&mut raw.as_slice())
+				.map_err(|e| {
+					ClientError::Backend(format!(
+						"Failed to decode last_canonical during ArchiveAll migration: {e}"
+					))
+				})?;
+			tx.remove(columns::STATE_META, STATE_DB_LAST_CANONICAL_KEY);
+			last_canonical.saturating_add(1)
+		},
+		None => 0,
+	};
+
+	let mut block = start_block;
+	loop {
+		let mut found_in_level = false;
+		for index in 0..STATE_DB_MAX_BLOCKS_PER_LEVEL {
+			let mut journal_key = (block, index).encode();
+			journal_key.extend_from_slice(STATE_DB_NON_CANONICAL_JOURNAL_SUFFIX);
+
+			let Some(raw) = db.get(columns::STATE_META, &journal_key) else {
+				continue;
+			};
+
+			let record: NonCanonicalJournalRecord<Block::Hash> =
+				Decode::decode(&mut raw.as_slice()).map_err(|e| {
+					ClientError::Backend(format!(
+						"Failed to decode state-db journal entry ({block}, {index}) during ArchiveAll migration: {e}"
+					))
+				})?;
+
+			for (key, val) in record.inserted {
+				if !val.is_empty() || !pending_state.contains_key(&key) {
+					pending_state.insert(key, val);
+				}
+			}
+
+			tx.remove(columns::STATE_META, &journal_key);
+			migrated_records += 1;
+			found_in_level = true;
+		}
+
+		if !found_in_level {
+			break;
+		}
+		block = block.saturating_add(1);
+	}
+
+	let migrated_nodes = pending_state.len();
+	for (key, val) in pending_state {
+		if !val.is_empty() || db.get(columns::STATE, &key).is_none() {
+			tx.set_from_vec(columns::STATE, &key, val);
+		}
+	}
+
+	tx.set(columns::STATE_META, STATE_DB_PRUNING_MODE_KEY, PruningMode::ArchiveAll.id());
+	db.commit(tx)?;
+
+	info!(
+		target: "db",
+		"Completed ArchiveCanonical -> ArchiveAll migration ({migrated_records} journal records, {migrated_nodes} state nodes)"
+	);
+
+	Ok(())
 }
 
 fn apply_state_commit(
@@ -5228,6 +5331,223 @@ pub(crate) mod tests {
 		assert!(bc.body(fork_hash_3).unwrap().is_some());
 		backend.unpin_block(fork_hash_3);
 		assert!(bc.body(fork_hash_3).unwrap().is_none());
+	}
+
+	fn insert_state_block(
+		backend: &Backend<Block>,
+		number: u64,
+		parent_hash: H256,
+		storage: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+		new_block_state: NewBlockState,
+	) -> ClientResult<H256> {
+		let mut op = backend.begin_operation()?;
+		backend.begin_state_operation(
+			&mut op,
+			if number == 0 { Default::default() } else { parent_hash },
+		)?;
+		let (root, overlay) = op.old_state.storage_root(
+			storage.iter().map(|(k, v)| (k.as_slice(), v.as_ref().map(|v| &v[..]))),
+			StateVersion::V1,
+		);
+		op.update_db_storage(overlay)?;
+		op.update_storage(storage, Vec::new())?;
+		let header = Header {
+			number,
+			parent_hash,
+			state_root: root.into(),
+			digest: Default::default(),
+			extrinsics_root: Default::default(),
+		};
+		let hash = header.hash();
+		op.set_block_data(header, Some(Vec::new()), None, None, new_block_state)?;
+		backend.commit_operation(op)?;
+		Ok(hash)
+	}
+
+	#[test]
+	fn migrate_archive_canonical_to_archive_all_allows_deep_branch_import() {
+		let db = sp_database::as_database(kvdb_memorydb::create(crate::utils::NUM_COLUMNS));
+
+		// Start in ArchiveCanonical with canonicalization_delay = 3.
+		let backend_canon =
+			Backend::<Block>::new_test_with_db(db.clone(), BlocksPruning::KeepFinalized, 3, true);
+		let mut canonical = Vec::new();
+		let mut parent = Default::default();
+		for number in 0..=8u64 {
+			let key = format!("k{number}").into_bytes();
+			let val = format!("v{number}").into_bytes();
+			let hash = insert_state_block(
+				&backend_canon,
+				number,
+				parent,
+				vec![(key, Some(val))],
+				NewBlockState::Best,
+			)
+			.unwrap();
+			canonical.push(hash);
+			parent = hash;
+		}
+		assert_eq!(
+			backend_canon.storage.state_db.last_canonicalized(),
+			LastCanonicalized::Block(5)
+		);
+
+		// Add an uncanonicalized side fork at #6 so the migration also flushes fork journal
+		// entries.
+		let fork_6 = insert_state_block(
+			&backend_canon,
+			6,
+			canonical[5],
+			vec![(b"fork6".to_vec(), Some(b"fork6_val".to_vec()))],
+			NewBlockState::Normal,
+		)
+		.unwrap();
+
+		// Under ArchiveCanonical, importing a competing branch at height #2 (<= last_canonicalized)
+		// is permanently rejected.
+		let err = insert_state_block(
+			&backend_canon,
+			2,
+			canonical[1],
+			vec![(b"alt2".to_vec(), Some(b"alt2_val".to_vec()))],
+			NewBlockState::Normal,
+		)
+		.unwrap_err();
+		assert!(matches!(err, sp_blockchain::Error::StateDatabase(_)), "unexpected error: {err:?}");
+
+		drop(backend_canon);
+
+		// Reopen the same database as ArchiveAll; migration runs atomically before StateDb::open.
+		let backend_archive =
+			Backend::<Block>::new_test_with_db(db.clone(), BlocksPruning::KeepAll, 3, false);
+		assert_eq!(backend_archive.storage.state_db.pruning_mode(), PruningMode::ArchiveAll);
+		assert_eq!(
+			backend_archive.storage.state_db.last_canonicalized(),
+			LastCanonicalized::NotCanonicalizing
+		);
+		assert!(db.get(columns::STATE_META, STATE_DB_LAST_CANONICAL_KEY).is_none());
+
+		// Both previously canonicalized and previously journaled states remain readable.
+		assert_eq!(
+			backend_archive
+				.state_at(canonical[2], TrieCacheContext::Untrusted)
+				.unwrap()
+				.storage(b"k2")
+				.unwrap(),
+			Some(b"v2".to_vec())
+		);
+		assert_eq!(
+			backend_archive
+				.state_at(canonical[8], TrieCacheContext::Untrusted)
+				.unwrap()
+				.storage(b"k8")
+				.unwrap(),
+			Some(b"v8".to_vec())
+		);
+		assert_eq!(
+			backend_archive
+				.state_at(fork_6, TrieCacheContext::Untrusted)
+				.unwrap()
+				.storage(b"fork6")
+				.unwrap(),
+			Some(b"fork6_val".to_vec())
+		);
+
+		// Importing a competing branch below the old canonicalization boundary AND switching best
+		// to a shorter-height branch past canonicalization_delay both succeed.
+		let alt_2 = insert_state_block(
+			&backend_archive,
+			2,
+			canonical[1],
+			vec![(b"alt2".to_vec(), Some(b"alt2_val".to_vec()))],
+			NewBlockState::Normal,
+		)
+		.unwrap();
+		let alt_3 = insert_state_block(
+			&backend_archive,
+			3,
+			alt_2,
+			vec![(b"alt3".to_vec(), Some(b"alt3_val".to_vec()))],
+			NewBlockState::Normal,
+		)
+		.unwrap();
+		let alt_4 = insert_state_block(
+			&backend_archive,
+			4,
+			alt_3,
+			vec![(b"alt4".to_vec(), Some(b"alt4_val".to_vec()))],
+			NewBlockState::Best,
+		)
+		.unwrap();
+		assert_eq!(backend_archive.blockchain().info().best_hash, alt_4);
+		assert_eq!(
+			backend_archive
+				.state_at(alt_4, TrieCacheContext::Untrusted)
+				.unwrap()
+				.storage(b"alt4")
+				.unwrap(),
+			Some(b"alt4_val".to_vec())
+		);
+
+		// Reopening an already-migrated database is idempotent.
+		drop(backend_archive);
+		let reopened = Backend::<Block>::new_test_with_db(db, BlocksPruning::KeepAll, 3, false);
+		assert_eq!(reopened.storage.state_db.pruning_mode(), PruningMode::ArchiveAll);
+		assert_eq!(reopened.blockchain().info().best_hash, alt_4);
+	}
+
+	#[test]
+	fn archive_all_allows_reorg_past_production_canonicalization_delay() {
+		const PRODUCTION_DELAY: u64 = 4096;
+		let backend =
+			Backend::<Block>::new_test_with_tx_storage(BlocksPruning::KeepAll, PRODUCTION_DELAY);
+
+		let mut parent = Default::default();
+		let mut fork_base = Default::default();
+		for number in 0..=(PRODUCTION_DELAY + 10) {
+			let hash = insert_state_block(
+				&backend,
+				number,
+				parent,
+				vec![(b"tip".to_vec(), Some(number.to_le_bytes().to_vec()))],
+				NewBlockState::Best,
+			)
+			.unwrap();
+			if number == 5 {
+				fork_base = hash;
+			}
+			parent = hash;
+		}
+		assert_eq!(
+			backend.storage.state_db.last_canonicalized(),
+			LastCanonicalized::NotCanonicalizing
+		);
+
+		let alt_6 = insert_state_block(
+			&backend,
+			6,
+			fork_base,
+			vec![(b"tip".to_vec(), Some(b"alt6".to_vec()))],
+			NewBlockState::Normal,
+		)
+		.unwrap();
+		let alt_7 = insert_state_block(
+			&backend,
+			7,
+			alt_6,
+			vec![(b"tip".to_vec(), Some(b"alt7".to_vec()))],
+			NewBlockState::Best,
+		)
+		.unwrap();
+		assert_eq!(backend.blockchain().info().best_hash, alt_7);
+		assert_eq!(
+			backend
+				.state_at(alt_7, TrieCacheContext::Untrusted)
+				.unwrap()
+				.storage(b"tip")
+				.unwrap(),
+			Some(b"alt7".to_vec())
+		);
 	}
 
 	mod database_adapter_tests {

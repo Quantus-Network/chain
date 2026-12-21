@@ -37,7 +37,7 @@ mod chain_head_storage;
 mod subscription;
 
 pub use api::ChainHeadApiServer;
-pub use chain_head::{ChainHead, ChainHeadConfig};
+pub use chain_head::{ChainHead, ChainHeadConfig, DEFAULT_UNFINALIZED_INIT_WINDOW};
 pub use event::{
 	BestBlockChanged, ErrorEvent, Finalized, FollowEvent, Initialized, NewBlock, RuntimeEvent,
 	RuntimeVersionEvent,

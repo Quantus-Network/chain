@@ -103,6 +103,10 @@ const MAX_ONGOING_OPERATIONS: usize = 16;
 /// block is larger than this value.
 const MAX_LAGGING_DISTANCE: usize = 128;
 
+/// Default canonical lookback window used when initializing `chainHead_v1_follow`
+/// subscriptions on chains whose finality does not advance.
+pub const DEFAULT_UNFINALIZED_INIT_WINDOW: usize = 16;
+
 /// The maximum number of `chainHead_follow` subscriptions per connection.
 const MAX_FOLLOW_SUBSCRIPTIONS_PER_CONNECTION: usize = 4;
 
@@ -132,6 +136,9 @@ pub struct ChainHead<BE: Backend<Block>, Block: BlockT, Client> {
 	/// Stop all subscriptions if the distance between the leaves and the current finalized
 	/// block is larger than this value.
 	max_lagging_distance: usize,
+	/// Optional canonical lookback window for anchoring initialization near the best block
+	/// when finality does not advance.
+	unfinalized_init_window: Option<usize>,
 	/// Phantom member to pin the block type.
 	_phantom: PhantomData<Block>,
 	/// The maximum number of pending messages per subscription.
@@ -158,9 +165,17 @@ impl<BE: Backend<Block>, Block: BlockT, Client> ChainHead<BE, Block, Client> {
 				backend,
 			),
 			max_lagging_distance: config.max_lagging_distance,
+			unfinalized_init_window: None,
 			subscription_buffer_cap: config.subscription_buffer_cap,
 			_phantom: PhantomData,
 		}
+	}
+
+	/// Anchor `chainHead_v1_follow` initialization within `window` canonical blocks behind the
+	/// best block instead of stopping subscriptions when finality lags behind.
+	pub fn with_unfinalized_init_window(mut self, window: usize) -> Self {
+		self.unfinalized_init_window = Some(window);
+		self
 	}
 }
 
@@ -207,6 +222,7 @@ where
 		let backend = self.backend.clone();
 		let client = self.client.clone();
 		let max_lagging_distance = self.max_lagging_distance;
+		let unfinalized_init_window = self.unfinalized_init_window;
 		let subscription_buffer_cap = self.subscription_buffer_cap;
 
 		let fut = async move {
@@ -243,6 +259,7 @@ where
 				with_runtime,
 				sub_id.clone(),
 				max_lagging_distance,
+				unfinalized_init_window,
 				subscription_buffer_cap,
 			);
 			let result = chain_head_follow.generate_events(sink, sub_data).await;

@@ -3721,6 +3721,195 @@ async fn chain_head_stop_all_subscriptions() {
 }
 
 #[tokio::test]
+async fn chain_head_unfinalized_window_survives_past_lagging_distance() {
+	let builder = TestClientBuilder::new();
+	let backend = builder.backend();
+	let client = Arc::new(builder.build());
+
+	let api = ChainHead::new(
+		client.clone(),
+		backend,
+		Arc::new(TokioTestExecutor::default()),
+		ChainHeadConfig {
+			global_max_pinned_blocks: MAX_PINNED_BLOCKS,
+			subscription_max_pinned_duration: Duration::from_secs(MAX_PINNED_SECS),
+			subscription_max_ongoing_operations: MAX_OPERATIONS,
+			max_lagging_distance: 5,
+			max_follow_subscriptions_per_connection: MAX_FOLLOW_SUBSCRIPTIONS_PER_CONNECTION,
+			subscription_buffer_cap: MAX_PINNED_BLOCKS,
+		},
+	)
+	.with_unfinalized_init_window(4)
+	.into_rpc();
+
+	let mut sub1 = api.subscribe_unbounded("chainHead_v1_follow", [false]).await.unwrap();
+	assert_matches!(
+		get_next_event::<FollowEvent<String>>(&mut sub1).await,
+		FollowEvent::Initialized(_)
+	);
+	assert_matches!(
+		get_next_event::<FollowEvent<String>>(&mut sub1).await,
+		FollowEvent::BestBlockChanged(_)
+	);
+
+	// Import canonical blocks #1..=#12 without finalizing (well past max_lagging_distance = 5).
+	let mut hashes = vec![client.chain_info().genesis_hash];
+	for number in 0..12u64 {
+		let block = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(hashes[number as usize])
+			.with_parent_block_number(number)
+			.build()
+			.unwrap()
+			.build()
+			.unwrap()
+			.block;
+		let hash = block.hash();
+		client.import(BlockOrigin::Own, block).await.unwrap();
+		hashes.push(hash);
+
+		assert_matches!(
+			get_next_event::<FollowEvent<String>>(&mut sub1).await,
+			FollowEvent::NewBlock(_)
+		);
+		assert_matches!(
+			get_next_event::<FollowEvent<String>>(&mut sub1).await,
+			FollowEvent::BestBlockChanged(_)
+		);
+	}
+
+	// Add an old dead fork at #2 (below anchor #8) and a recent fork at #11 (above anchor #8).
+	let mut old_fork_builder = BlockBuilderBuilder::new(&*client)
+		.on_parent_block(hashes[1])
+		.with_parent_block_number(1)
+		.build()
+		.unwrap();
+	old_fork_builder
+		.push_transfer(Transfer {
+			from: Sr25519Keyring::Alice.into(),
+			to: Sr25519Keyring::Ferdie.into(),
+			amount: 41,
+			nonce: 0,
+		})
+		.unwrap();
+	let old_fork = old_fork_builder.build().unwrap().block;
+	let old_fork_hash = old_fork.hash();
+	client.import(BlockOrigin::Own, old_fork).await.unwrap();
+	assert_matches!(
+		get_next_event::<FollowEvent<String>>(&mut sub1).await,
+		FollowEvent::NewBlock(_)
+	);
+
+	let mut recent_fork_builder = BlockBuilderBuilder::new(&*client)
+		.on_parent_block(hashes[10])
+		.with_parent_block_number(10)
+		.build()
+		.unwrap();
+	recent_fork_builder
+		.push_transfer(Transfer {
+			from: Sr25519Keyring::Alice.into(),
+			to: Sr25519Keyring::Bob.into(),
+			amount: 42,
+			nonce: 0,
+		})
+		.unwrap();
+	let recent_fork = recent_fork_builder.build().unwrap().block;
+	let recent_fork_hash = recent_fork.hash();
+	client.import(BlockOrigin::Own, recent_fork).await.unwrap();
+	assert_matches!(
+		get_next_event::<FollowEvent<String>>(&mut sub1).await,
+		FollowEvent::NewBlock(_)
+	);
+
+	// Opening a new subscription past max_lagging_distance must succeed and must not stop sub1.
+	let mut sub2 = api.subscribe_unbounded("chainHead_v1_follow", [false]).await.unwrap();
+	let init_anchor = match get_next_event::<FollowEvent<String>>(&mut sub2).await {
+		FollowEvent::Initialized(init) => init.finalized_block_hashes.into_iter().last().unwrap(),
+		other => panic!("Expected Initialized, got {:?}", other),
+	};
+	assert_eq!(init_anchor, format!("{:?}", hashes[8]));
+
+	let mut announced = HashSet::new();
+	let best_hash = loop {
+		match get_next_event::<FollowEvent<String>>(&mut sub2).await {
+			FollowEvent::NewBlock(nb) => {
+				announced.insert(nb.block_hash);
+			},
+			FollowEvent::BestBlockChanged(best) => break best.best_block_hash,
+			other => panic!("Unexpected init event: {:?}", other),
+		}
+	};
+	assert_eq!(best_hash, format!("{:?}", hashes[12]));
+	for h in &hashes[9..=12] {
+		assert!(announced.contains(&format!("{:?}", h)));
+	}
+	assert!(announced.contains(&format!("{:?}", recent_fork_hash)));
+	assert!(!announced.contains(&format!("{:?}", old_fork_hash)));
+
+	// Both subscriptions continue receiving new blocks.
+	let block_13 = BlockBuilderBuilder::new(&*client)
+		.on_parent_block(hashes[12])
+		.with_parent_block_number(12)
+		.build()
+		.unwrap()
+		.build()
+		.unwrap()
+		.block;
+	let hash_13 = block_13.hash();
+	client.import(BlockOrigin::Own, block_13).await.unwrap();
+	hashes.push(hash_13);
+
+	for sub in [&mut sub1, &mut sub2] {
+		assert_matches!(
+			get_next_event::<FollowEvent<String>>(sub).await,
+			FollowEvent::NewBlock(nb) if nb.block_hash == format!("{:?}", hash_13)
+		);
+		assert_matches!(
+			get_next_event::<FollowEvent<String>>(sub).await,
+			FollowEvent::BestBlockChanged(best) if best.best_block_hash == format!("{:?}", hash_13)
+		);
+	}
+
+	drop(sub1);
+	drop(sub2);
+
+	// Simulate an upgraded database with a retained historical finalized block > lagging distance
+	// behind tip.
+	client.finalize_block(hashes[3], None).unwrap();
+	for number in 13..16u64 {
+		let block = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(hashes[number as usize])
+			.with_parent_block_number(number)
+			.build()
+			.unwrap()
+			.build()
+			.unwrap()
+			.block;
+		let hash = block.hash();
+		client.import(BlockOrigin::Own, block).await.unwrap();
+		hashes.push(hash);
+	}
+
+	let mut sub3 = api.subscribe_unbounded("chainHead_v1_follow", [false]).await.unwrap();
+	let init_anchor_3 = match get_next_event::<FollowEvent<String>>(&mut sub3).await {
+		FollowEvent::Initialized(init) => init.finalized_block_hashes.into_iter().last().unwrap(),
+		other => panic!("Expected Initialized, got {:?}", other),
+	};
+	assert_eq!(init_anchor_3, format!("{:?}", hashes[12]));
+	let mut seen_best = None;
+	for _ in 0..5 {
+		match get_next_event::<FollowEvent<String>>(&mut sub3).await {
+			FollowEvent::NewBlock(_) => {},
+			FollowEvent::BestBlockChanged(best) => {
+				seen_best = Some(best.best_block_hash);
+				break;
+			},
+			other => panic!("Unexpected event on sub3: {:?}", other),
+		}
+	}
+	assert_eq!(seen_best, Some(format!("{:?}", hashes[16])));
+}
+
+#[tokio::test]
 async fn chain_head_single_connection_context() {
 	let server_addr = run_server().await;
 	let server_url = format!("ws://{}", server_addr);

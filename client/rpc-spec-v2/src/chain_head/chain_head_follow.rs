@@ -74,6 +74,9 @@ pub struct ChainHeadFollower<BE: Backend<Block>, Block: BlockT, Client> {
 	/// Stop all subscriptions if the distance between the leaves and the current finalized
 	/// block is larger than this value.
 	max_lagging_distance: usize,
+	/// Optional canonical lookback window for anchoring initialization near the best block
+	/// when finality does not advance.
+	unfinalized_init_window: Option<usize>,
 	/// The maximum number of pending messages per subscription.
 	pub subscription_buffer_cap: usize,
 }
@@ -150,6 +153,7 @@ impl<BE: Backend<Block>, Block: BlockT, Client> ChainHeadFollower<BE, Block, Cli
 		with_runtime: bool,
 		sub_id: String,
 		max_lagging_distance: usize,
+		unfinalized_init_window: Option<usize>,
 		subscription_buffer_cap: usize,
 	) -> Self {
 		Self {
@@ -164,6 +168,7 @@ impl<BE: Backend<Block>, Block: BlockT, Client> ChainHeadFollower<BE, Block, Cli
 			)),
 			announced_blocks: AnnouncedBlocks::new(),
 			max_lagging_distance,
+			unfinalized_init_window,
 			subscription_buffer_cap,
 		}
 	}
@@ -211,9 +216,11 @@ struct InitialBlocks<Block: BlockT> {
 struct StartupPoint<Block: BlockT> {
 	/// Best block hash.
 	pub best_hash: Block::Hash,
-	/// The head of the finalized chain.
+	/// Best block number.
+	pub best_number: NumberFor<Block>,
+	/// The head of the finalized chain (or sliding anchor on non-finalizing chains).
 	pub finalized_hash: Block::Hash,
-	/// Last finalized block number.
+	/// Last finalized block number (or sliding anchor number on non-finalizing chains).
 	pub finalized_number: NumberFor<Block>,
 }
 
@@ -221,6 +228,7 @@ impl<Block: BlockT> From<Info<Block>> for StartupPoint<Block> {
 	fn from(info: Info<Block>) -> Self {
 		StartupPoint::<Block> {
 			best_hash: info.best_hash,
+			best_number: info.best_number,
 			finalized_hash: info.finalized_hash,
 			finalized_number: info.finalized_number,
 		}
@@ -302,6 +310,127 @@ where
 		Ok(())
 	}
 
+	fn collect_finalized_block_hashes(
+		&self,
+		anchor: Block::Hash,
+	) -> Result<VecDeque<Block::Hash>, SubscriptionManagementError> {
+		let blockchain = self.backend.blockchain();
+		let mut current_block = anchor;
+		// The header of the anchor block must not be pruned.
+		let Some(header) = blockchain.header(current_block)? else {
+			return Err(SubscriptionManagementError::BlockHeaderAbsent);
+		};
+
+		// Report at most `MAX_FINALIZED_BLOCKS`. Note: The node might not have that many blocks.
+		let mut finalized_block_hashes = VecDeque::with_capacity(MAX_FINALIZED_BLOCKS);
+
+		// Pin the anchor block.
+		self.sub_handle.pin_block(&self.sub_id, current_block)?;
+		finalized_block_hashes.push_front(current_block);
+		current_block = *header.parent_hash();
+
+		for _ in 0..MAX_FINALIZED_BLOCKS - 1 {
+			let Ok(Some(header)) = blockchain.header(current_block) else { break };
+			// Block cannot be reported if pinning fails.
+			if self.sub_handle.pin_block(&self.sub_id, current_block).is_err() {
+				break
+			};
+
+			finalized_block_hashes.push_front(current_block);
+			current_block = *header.parent_hash();
+		}
+
+		Ok(finalized_block_hashes)
+	}
+
+	/// Anchor initialization within `window` canonical blocks behind `best_hash` so subscriptions
+	/// keep working when finality does not advance past genesis or a pre-upgrade finalized block.
+	fn get_init_blocks_from_window_anchor(
+		&self,
+		startup_point: &mut StartupPoint<Block>,
+		window: usize,
+	) -> Result<InitialBlocks<Block>, SubscriptionManagementError> {
+		let blockchain = self.backend.blockchain();
+		let effective_window = window.min(self.max_lagging_distance);
+		let lag: usize = startup_point
+			.best_number
+			.saturating_sub(startup_point.finalized_number)
+			.saturated_into();
+		let steps = lag.min(effective_window);
+
+		let mut anchor_hash = startup_point.best_hash;
+		let mut best_chain = Vec::with_capacity(steps);
+		for _ in 0..steps {
+			let Some(header) = blockchain.header(anchor_hash)? else {
+				return Err(SubscriptionManagementError::BlockHeaderAbsent);
+			};
+			let parent_hash = *header.parent_hash();
+			best_chain.push((anchor_hash, parent_hash));
+			anchor_hash = parent_hash;
+		}
+		best_chain.reverse();
+
+		let Some(anchor_header) = blockchain.header(anchor_hash)? else {
+			return Err(SubscriptionManagementError::BlockHeaderAbsent);
+		};
+		let anchor_number = *anchor_header.number();
+		startup_point.finalized_hash = anchor_hash;
+		startup_point.finalized_number = anchor_number;
+
+		let mut finalized_block_descendants = Vec::new();
+		let mut unique_descendants = HashSet::new();
+
+		for pair @ (child, _) in best_chain {
+			if unique_descendants.insert(pair) {
+				self.sub_handle.pin_block(&self.sub_id, child)?;
+				finalized_block_descendants.push(pair);
+			}
+		}
+
+		for leaf in blockchain.leaves()? {
+			let Some(leaf_number) = self.client.number(leaf)? else { continue };
+			if leaf_number <= anchor_number {
+				continue;
+			}
+
+			let distance: usize = leaf_number.saturating_sub(anchor_number).saturated_into();
+			if distance > self.max_lagging_distance {
+				continue;
+			}
+
+			let mut path = Vec::with_capacity(distance);
+			let mut current = leaf;
+			let mut reached_anchor = false;
+			for _ in 0..distance {
+				let Some(header) = blockchain.header(current)? else { break };
+				let parent = *header.parent_hash();
+				path.push((current, parent));
+				current = parent;
+				if current == anchor_hash {
+					reached_anchor = true;
+					break;
+				}
+			}
+
+			if reached_anchor {
+				for pair @ (child, _) in path.into_iter().rev() {
+					if unique_descendants.insert(pair) {
+						self.sub_handle.pin_block(&self.sub_id, child)?;
+						finalized_block_descendants.push(pair);
+					}
+				}
+			}
+		}
+
+		let finalized_block_hashes = self.collect_finalized_block_hashes(anchor_hash)?;
+
+		Ok(InitialBlocks {
+			finalized_block_descendants,
+			finalized_block_hashes,
+			pruned_forks: HashSet::new(),
+		})
+	}
+
 	/// Get the in-memory blocks of the client, starting from the provided finalized hash.
 	///
 	/// The reported blocks are pinned by this function.
@@ -346,30 +475,7 @@ where
 			}
 		}
 
-		let mut current_block = finalized;
-		// The header of the finalized block must not be pruned.
-		let Some(header) = blockchain.header(current_block)? else {
-			return Err(SubscriptionManagementError::BlockHeaderAbsent);
-		};
-
-		// Report at most `MAX_FINALIZED_BLOCKS`. Note: The node might not have that many blocks.
-		let mut finalized_block_hashes = VecDeque::with_capacity(MAX_FINALIZED_BLOCKS);
-
-		// Pin the finalized block.
-		self.sub_handle.pin_block(&self.sub_id, current_block)?;
-		finalized_block_hashes.push_front(current_block);
-		current_block = *header.parent_hash();
-
-		for _ in 0..MAX_FINALIZED_BLOCKS - 1 {
-			let Ok(Some(header)) = blockchain.header(current_block) else { break };
-			// Block cannot be reported if pinning fails.
-			if self.sub_handle.pin_block(&self.sub_id, current_block).is_err() {
-				break
-			};
-
-			finalized_block_hashes.push_front(current_block);
-			current_block = *header.parent_hash();
-		}
+		let finalized_block_hashes = self.collect_finalized_block_hashes(finalized)?;
 
 		Ok(InitialBlocks { finalized_block_descendants, finalized_block_hashes, pruned_forks })
 	}
@@ -379,9 +485,12 @@ where
 	/// Returns the initial events that should be reported directly.
 	fn generate_init_events(
 		&mut self,
-		startup_point: &StartupPoint<Block>,
+		startup_point: &mut StartupPoint<Block>,
 	) -> Result<Vec<FollowEvent<Block::Hash>>, SubscriptionManagementError> {
-		let init = self.get_init_blocks_with_forks(startup_point.finalized_hash)?;
+		let init = match self.unfinalized_init_window {
+			Some(window) => self.get_init_blocks_from_window_anchor(startup_point, window)?,
+			None => self.get_init_blocks_with_forks(startup_point.finalized_hash)?,
+		};
 
 		// The initialized event is the first one sent.
 		let initial_blocks = init.finalized_block_descendants;
@@ -765,8 +874,8 @@ where
 			.response_receiver
 			.map(|response| NotificationType::MethodResponse(response));
 
-		let startup_point = StartupPoint::from(self.client.info());
-		let initial_events = match self.generate_init_events(&startup_point) {
+		let mut startup_point = StartupPoint::from(self.client.info());
+		let initial_events = match self.generate_init_events(&mut startup_point) {
 			Ok(blocks) => blocks,
 			Err(err) => {
 				debug!(

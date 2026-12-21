@@ -332,7 +332,7 @@ mod tests {
 		backend::{Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext},
 		StateBackend,
 	};
-	use sc_client_db::Backend;
+	use sc_client_db::{Backend, BlocksPruning};
 	use sp_blockchain::CachedHeaderMetadata;
 	use sp_runtime::{
 		testing::{Block as RawBlock, Header, MockCallU64, TestXt},
@@ -615,11 +615,13 @@ mod tests {
 	}
 
 	/// Two partitions that diverge after a common ancestor and each mine past
-	/// the 100-block reorg depth reconverge onto the heavier branch when no
-	/// depth-based hard finalization runs.
+	/// both the 100-block reorg depth and the database canonicalization delay
+	/// reconverge onto the heavier branch (including when the heavier branch is
+	/// shorter in height than the incumbent best) when no depth-based hard
+	/// finalization runs.
 	#[test]
 	fn partition_reconverges_past_reorg_depth_without_finalization() {
-		let backend = Backend::<TestBlock>::new_test(1024, 1024);
+		let backend = Backend::<TestBlock>::new_test_with_tx_storage(BlocksPruning::KeepAll, 16);
 		let common = canonical_chain(&backend, 5);
 
 		let mut partition_a_tip = common[5];

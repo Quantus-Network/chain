@@ -186,7 +186,7 @@ pub const ZKTREE_GET_MERKLE_PROOF_RUNTIME_CALL: &str = "ZkTreeApi_get_merkle_pro
 /// Trust follows the per-connection `DenyUnsafe` policy, which the RPC server
 /// sets from the listener address and `--rpc-methods`. A trusted caller keeps
 /// the node's full functionality: any runtime API at any historical block.
-/// Every node here is forced to `ArchiveCanonical`, so history-reading
+/// Every node here is forced to `ArchiveAll`, so history-reading
 /// operators (indexers, explorers) that run their own node still get the deep
 /// reads they run an archive node for.
 ///
@@ -376,7 +376,7 @@ where
 /// window as [`GatedStateCall`] before the executor loads historical state.
 ///
 /// The service crate merges the RPC-v2 archive module on archive nodes — and
-/// this node forces `ArchiveCanonical` + `KeepFinalized`, so that is every
+/// this node forces `ArchiveAll` + `KeepAll`, so that is every
 /// node. Its `archive_v1_call` reaches `client.executor().call(..)` with a
 /// caller-chosen block hash and no `Extensions`, so it cannot read
 /// `DenyUnsafe`: an untrusted caller could rebuild the exact deep-history
