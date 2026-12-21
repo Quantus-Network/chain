@@ -1,0 +1,66 @@
+# Vendored from https://github.com/paritytech/jsonrpsee at v0.24.11 (crates.io
+# jsonrpsee-server 0.24.11) and applied through `[patch.crates-io]` in the
+# workspace manifest. `src/` is byte-identical to the published crate except
+# where noted below (the upstream `src/tests/` directory, which depended on the
+# unpublished path crate `jsonrpsee-test-utils`, is replaced by self-contained
+# regression tests in `src/tests.rs`).
+#
+# Local changes on top of upstream:
+# - src/transport/ws.rs, src/server.rs: cap per-connection in-flight WebSocket
+#   calls, bound buffered outbound WebSocket responses by both message count and
+#   `max_response_body_size` bytes (applying backpressure to the read loop before
+#   further frames are read), and enforce `PingConfig` write-stall timeouts and
+#   shutdown cancellation in `send_task`.
+# - src/transport/http.rs, src/server.rs, src/utils.rs: keep the HTTP
+#   `ConnectionState` permit alive across chunked response streaming until the
+#   socket accepts the body, and cap HTTP/2 `max_concurrent_streams` and
+#   keep-alive timeouts on `hyper_util::server::conn::auto::Builder`.
+[package]
+authors = [
+	"Parity Technologies <admin@parity.io>",
+	"Pierre Krieger <pierre.krieger1708@gmail.com>",
+]
+description = "JSON-RPC server that supports HTTP and WebSocket transports"
+edition = "2021"
+homepage = "https://www.parity.io/"
+keywords = [
+	"WASM",
+	"http",
+	"json",
+	"jsonrpc",
+	"websocket",
+]
+license = "MIT"
+name = "jsonrpsee-server"
+publish = false
+repository = "https://github.com/paritytech/jsonrpsee"
+rust-version = "1.74.0"
+version = "0.24.11"
+
+[lib]
+name = "jsonrpsee_server"
+path = "src/lib.rs"
+
+[dependencies]
+futures-util = { version = "0.3.14", default-features = false, features = ["async-await-macro", "io"] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1.0"
+hyper = { version = "1.3", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
+jsonrpsee-core = { version = "0.24.11", features = ["http-helpers", "server"] }
+jsonrpsee-types = "0.24.11"
+pin-project = "1.1.3"
+route-recognizer = "0.3.1"
+serde = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+soketto = { version = "0.8", features = ["http"] }
+thiserror = "1"
+tokio = { version = "1.23.1", features = ["macros", "net", "rt-multi-thread", "time"] }
+tokio-stream = { version = "0.1.7", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+tower = { version = "0.4", features = ["util"] }
+tracing = "0.1.34"
+
+[lints]
+workspace = true

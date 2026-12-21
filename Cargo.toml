@@ -58,6 +58,7 @@ members = [
 	"pallets/vesting",
 	"pallets/wormhole",
 	"pallets/zk-tree",
+	"patches/jsonrpsee-server",
 	"patches/quickcheck-ext",
 	"patches/sp-maybe-compressed-blob",
 	"patches/yamux",
@@ -373,6 +374,7 @@ frame-system = { path = "./pallets/frame-system" }
 frame-system-benchmarking = { path = "./frame/system-benchmarking" }
 frame-system-rpc-runtime-api = { path = "./frame/system-rpc-runtime-api" }
 frame-try-runtime = { path = "./frame/try-runtime" }
+jsonrpsee-server = { path = "./patches/jsonrpsee-server" }
 litep2p = { path = "./client/litep2p" }
 pallet-transaction-payment = { path = "./pallets/transaction-payment" }
 pallet-transaction-payment-rpc = { path = "./pallets/transaction-payment-rpc" }
