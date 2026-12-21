@@ -159,8 +159,9 @@ impl Mdns {
 		}
 
 		for address in listen_addresses {
+			let formatted = format!("dnsaddr={address}");
 			let mut record = TXT::new();
-			if record.add_string(&format!("dnsaddr={address}")).is_err() {
+			if record.add_string(&formatted).is_err() {
 				continue;
 			}
 
@@ -168,7 +169,7 @@ impl Mdns {
 				name: Name::new_unchecked(username),
 				class: CLASS::IN,
 				ttl: 360,
-				rdata: RData::TXT(record),
+				rdata: RData::TXT(record.into_owned()),
 				cache_flush: false,
 			});
 
