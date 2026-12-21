@@ -527,8 +527,8 @@ impl FullBlockDownloader {
 
 const MAX_PROTOBUF_GROUP_DEPTH: u8 = 64;
 
-fn max_blocks_for_request<B: BlockT>(request: &BlockRequest<B>) -> usize {
-	match request.max {
+fn max_blocks_for_request(max: Option<u32>) -> usize {
+	match max {
 		None | Some(0) => MAX_BLOCKS_IN_RESPONSE,
 		Some(max) => (max as usize).min(MAX_BLOCKS_IN_RESPONSE),
 	}
@@ -627,7 +627,7 @@ fn prescan_block_response<B: BlockT>(
 	request: &BlockRequest<B>,
 	mut bytes: &[u8],
 ) -> Result<(), String> {
-	let max_blocks = max_blocks_for_request(request);
+	let max_blocks = max_blocks_for_request(request.max);
 	let mut block_count = 0usize;
 	let mut total_extrinsics = 0usize;
 	let mut total_indexed_body = 0usize;
@@ -727,7 +727,7 @@ fn blocks_from_schema<B: BlockT>(
 	request: &BlockRequest<B>,
 	response: BlockResponseSchema,
 ) -> Result<Vec<BlockData<B>>, String> {
-	let max_blocks = max_blocks_for_request(request);
+	let max_blocks = max_blocks_for_request(request.max);
 	if response.blocks.len() > max_blocks {
 		return Err(format!(
 			"block response contains {} blocks, exceeding limit of {max_blocks}",
@@ -1162,7 +1162,7 @@ mod tests {
 	#[test]
 	fn request_max_zero_matches_unspecified_limit() {
 		let request = block_request(BlockAttributes::HEADER, Some(0));
-		assert_eq!(max_blocks_for_request(&request), MAX_BLOCKS_IN_RESPONSE);
+		assert_eq!(max_blocks_for_request(request.max), MAX_BLOCKS_IN_RESPONSE);
 
 		let blocks = (0..2)
 			.map(|_| schema_block(header_with_digest(Vec::new()), Vec::new()))
