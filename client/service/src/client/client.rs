@@ -1945,7 +1945,7 @@ where
 			break current_hash == info.finalized_hash;
 		}
 		let current_key = AncestryHashKey::from_hash(&current_hash);
-		if let Some(&cached) = finalized_ancestry_cache()
+		if let Some(&mut cached) = finalized_ancestry_cache()
 			.lock()
 			.get(&(finalized_key.clone(), current_key.clone()))
 		{
