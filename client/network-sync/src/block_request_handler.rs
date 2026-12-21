@@ -525,15 +525,209 @@ impl FullBlockDownloader {
 	}
 }
 
+const MAX_PROTOBUF_GROUP_DEPTH: u8 = 64;
+
+fn max_blocks_for_request<B: BlockT>(request: &BlockRequest<B>) -> usize {
+	match request.max {
+		None | Some(0) => MAX_BLOCKS_IN_RESPONSE,
+		Some(max) => (max as usize).min(MAX_BLOCKS_IN_RESPONSE),
+	}
+}
+
+fn decode_protobuf_varint(input: &mut &[u8]) -> Result<u64, String> {
+	let mut value = 0u64;
+	for shift in (0..64).step_by(7) {
+		let (&byte, rest) =
+			input.split_first().ok_or_else(|| "truncated protobuf varint".to_string())?;
+		*input = rest;
+		if shift == 63 && byte > 1 {
+			return Err("protobuf varint overflow".to_string());
+		}
+		value |= u64::from(byte & 0x7f) << shift;
+		if byte & 0x80 == 0 {
+			return Ok(value);
+		}
+	}
+	Err("protobuf varint overflow".to_string())
+}
+
+fn decode_protobuf_key(input: &mut &[u8]) -> Result<(u32, u8), String> {
+	let key = decode_protobuf_varint(input)?;
+	let field_number = key >> 3;
+	if field_number == 0 || field_number > u32::MAX as u64 {
+		return Err(format!("invalid protobuf field number {field_number}"));
+	}
+	Ok((field_number as u32, (key & 0x7) as u8))
+}
+
+fn read_length_delimited<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], String> {
+	let length = usize::try_from(decode_protobuf_varint(input)?)
+		.map_err(|_| "protobuf length exceeds usize".to_string())?;
+	if input.len() < length {
+		return Err("truncated protobuf length-delimited field".to_string());
+	}
+	let (chunk, rest) = input.split_at(length);
+	*input = rest;
+	Ok(chunk)
+}
+
+fn skip_protobuf_field(
+	wire_type: u8,
+	field_number: u32,
+	input: &mut &[u8],
+	depth: u8,
+) -> Result<(), String> {
+	match wire_type {
+		0 => {
+			decode_protobuf_varint(input)?;
+			Ok(())
+		},
+		1 => {
+			if input.len() < 8 {
+				return Err("truncated protobuf 64-bit field".to_string());
+			}
+			*input = &input[8..];
+			Ok(())
+		},
+		2 => {
+			read_length_delimited(input)?;
+			Ok(())
+		},
+		3 => {
+			if depth >= MAX_PROTOBUF_GROUP_DEPTH {
+				return Err("protobuf group nesting limit exceeded".to_string());
+			}
+			loop {
+				let (nested_field, nested_wire_type) = decode_protobuf_key(input)?;
+				if nested_wire_type == 4 {
+					if nested_field != field_number {
+						return Err("mismatched protobuf end-group tag".to_string());
+					}
+					return Ok(());
+				}
+				skip_protobuf_field(nested_wire_type, nested_field, input, depth + 1)?;
+			}
+		},
+		4 => Err("unexpected protobuf end-group tag".to_string()),
+		5 => {
+			if input.len() < 4 {
+				return Err("truncated protobuf 32-bit field".to_string());
+			}
+			*input = &input[4..];
+			Ok(())
+		},
+		_ => Err(format!("invalid protobuf wire type {wire_type}")),
+	}
+}
+
+/// Validates wire-level element counts and header sizes without allocating before
+/// `BlockResponseSchema::decode` runs, preventing empty repeated entries from amplifying a
+/// 16 MiB response into multi-GiB `Vec` allocations.
+fn prescan_block_response<B: BlockT>(
+	request: &BlockRequest<B>,
+	mut bytes: &[u8],
+) -> Result<(), String> {
+	let max_blocks = max_blocks_for_request(request);
+	let mut block_count = 0usize;
+	let mut total_extrinsics = 0usize;
+	let mut total_indexed_body = 0usize;
+
+	while !bytes.is_empty() {
+		let (field_number, wire_type) = decode_protobuf_key(&mut bytes)?;
+		if field_number != 1 {
+			skip_protobuf_field(wire_type, field_number, &mut bytes, 0)?;
+			continue;
+		}
+		if wire_type != 2 {
+			return Err(format!("unexpected wire type {wire_type} for BlockResponse.blocks"));
+		}
+
+		block_count = block_count.saturating_add(1);
+		if block_count > max_blocks {
+			return Err(format!("block response contains more than {max_blocks} blocks",));
+		}
+
+		let mut block_bytes = read_length_delimited(&mut bytes)?;
+		let mut block_extrinsics = 0usize;
+		let mut block_indexed_body = 0usize;
+
+		while !block_bytes.is_empty() {
+			let (block_field, block_wire_type) = decode_protobuf_key(&mut block_bytes)?;
+			match block_field {
+				// BlockData.header
+				2 => {
+					if block_wire_type != 2 {
+						return Err(format!(
+							"unexpected wire type {block_wire_type} for BlockData.header",
+						));
+					}
+					let header_bytes = read_length_delimited(&mut block_bytes)?;
+					if request.fields.contains(BlockAttributes::HEADER) &&
+						header_bytes.len() > MAX_ENCODED_HEADER_SIZE
+					{
+						return Err(format!(
+							"encoded block header is {} bytes, exceeding limit of {MAX_ENCODED_HEADER_SIZE}",
+							header_bytes.len(),
+						));
+					}
+				},
+				// BlockData.body (repeated bytes)
+				3 => {
+					if block_wire_type != 2 {
+						return Err(format!(
+							"unexpected wire type {block_wire_type} for BlockData.body",
+						));
+					}
+					read_length_delimited(&mut block_bytes)?;
+					block_extrinsics = block_extrinsics.saturating_add(1);
+					if block_extrinsics > MAX_EXTRINSICS_PER_BLOCK {
+						return Err(format!(
+							"block body exceeds limit of {MAX_EXTRINSICS_PER_BLOCK} extrinsics",
+						));
+					}
+					total_extrinsics = total_extrinsics.saturating_add(1);
+					if total_extrinsics > MAX_EXTRINSICS_PER_RESPONSE {
+						return Err(format!(
+							"block response exceeds limit of {MAX_EXTRINSICS_PER_RESPONSE} extrinsics",
+						));
+					}
+				},
+				// BlockData.indexed_body (repeated bytes)
+				9 => {
+					if block_wire_type != 2 {
+						return Err(format!(
+							"unexpected wire type {block_wire_type} for BlockData.indexed_body",
+						));
+					}
+					read_length_delimited(&mut block_bytes)?;
+					block_indexed_body = block_indexed_body.saturating_add(1);
+					if block_indexed_body > MAX_EXTRINSICS_PER_BLOCK {
+						return Err(format!(
+							"block indexed body exceeds limit of {MAX_EXTRINSICS_PER_BLOCK} entries",
+						));
+					}
+					total_indexed_body = total_indexed_body.saturating_add(1);
+					if total_indexed_body > MAX_EXTRINSICS_PER_RESPONSE {
+						return Err(format!(
+							"block response exceeds limit of {MAX_EXTRINSICS_PER_RESPONSE} indexed body entries",
+						));
+					}
+				},
+				_ => skip_protobuf_field(block_wire_type, block_field, &mut block_bytes, 0)?,
+			}
+		}
+	}
+
+	Ok(())
+}
+
 /// Extracts the blocks from the response schema while enforcing bounds before decoding
 /// attacker-controlled headers and bodies.
 fn blocks_from_schema<B: BlockT>(
 	request: &BlockRequest<B>,
 	response: BlockResponseSchema,
 ) -> Result<Vec<BlockData<B>>, String> {
-	let max_blocks = request
-		.max
-		.map_or(MAX_BLOCKS_IN_RESPONSE, |max| (max as usize).min(MAX_BLOCKS_IN_RESPONSE));
+	let max_blocks = max_blocks_for_request(request);
 	if response.blocks.len() > max_blocks {
 		return Err(format!(
 			"block response contains {} blocks, exceeding limit of {max_blocks}",
@@ -543,11 +737,27 @@ fn blocks_from_schema<B: BlockT>(
 
 	let mut total_extrinsics = 0usize;
 	let mut total_indexed_body = 0usize;
+	let mut stripped_unrequested = false;
 	let mut blocks = Vec::with_capacity(response.blocks.len());
 
 	for block_data in response.blocks {
 		let hash =
 			Decode::decode(&mut block_data.hash.as_ref()).map_err(|error| error.to_string())?;
+
+		let has_unrequested = (!request.fields.contains(BlockAttributes::HEADER) &&
+			!block_data.header.is_empty()) ||
+			(!request.fields.contains(BlockAttributes::BODY) && !block_data.body.is_empty()) ||
+			(!request.fields.contains(BlockAttributes::INDEXED_BODY) &&
+				!block_data.indexed_body.is_empty()) ||
+			(!request.fields.contains(BlockAttributes::RECEIPT) &&
+				!block_data.receipt.is_empty()) ||
+			(!request.fields.contains(BlockAttributes::MESSAGE_QUEUE) &&
+				!block_data.message_queue.is_empty()) ||
+			(!request.fields.contains(BlockAttributes::JUSTIFICATION) &&
+				(!block_data.justification.is_empty() ||
+					block_data.is_empty_justification ||
+					!block_data.justifications.is_empty()));
+		stripped_unrequested |= has_unrequested;
 
 		let header =
 			if request.fields.contains(BlockAttributes::HEADER) && !block_data.header.is_empty() {
@@ -662,6 +872,14 @@ fn blocks_from_schema<B: BlockT>(
 		});
 	}
 
+	if stripped_unrequested {
+		debug!(
+			target: LOG_TARGET,
+			"Ignored unrequested non-empty block response fields (requested={:?})",
+			request.fields,
+		);
+	}
+
 	Ok(blocks)
 }
 
@@ -705,6 +923,9 @@ impl<B: BlockT> BlockDownloader<B> for FullBlockDownloader {
 		request: &BlockRequest<B>,
 		response: Vec<u8>,
 	) -> Result<Vec<BlockData<B>>, BlockResponseError> {
+		prescan_block_response::<B>(request, response.as_slice())
+			.map_err(BlockResponseError::DecodeFailed)?;
+
 		// Decode the response protobuf
 		let response_schema = BlockResponseSchema::decode(response.as_slice())
 			.map_err(|error| BlockResponseError::DecodeFailed(error.to_string()))?;
@@ -872,6 +1093,8 @@ mod tests {
 		]);
 		let extrinsic = test_xt(42);
 		let block = schema_block(header.clone(), vec![extrinsic.encode()]);
+		let wire = BlockResponseSchema { blocks: vec![block.clone()] }.encode_to_vec();
+		assert!(prescan_block_response::<TestBlock>(&request, &wire).is_ok());
 
 		let decoded =
 			blocks_from_schema::<TestBlock>(&request, BlockResponseSchema { blocks: vec![block] })
@@ -879,5 +1102,74 @@ mod tests {
 		assert_eq!(decoded.len(), 1);
 		assert_eq!(decoded[0].header, Some(header));
 		assert_eq!(decoded[0].body, Some(vec![extrinsic]));
+	}
+
+	#[test]
+	fn prescan_rejects_excessive_empty_block_data_entries_before_decode() {
+		let request = block_request(BlockAttributes::HEADER, Some(64));
+		// 2-byte empty `BlockData` wire entries (`0x0a 0x00`) that would amplify into huge `Vec`
+		// allocations if handed directly to `BlockResponseSchema::decode`.
+		let mut wire = Vec::with_capacity(200_000 * 2);
+		for _ in 0..200_000 {
+			wire.extend_from_slice(&[0x0a, 0x00]);
+		}
+
+		let err = prescan_block_response::<TestBlock>(&request, &wire).unwrap_err();
+		assert!(err.contains("more than 64 blocks"));
+	}
+
+	#[test]
+	fn prescan_rejects_excessive_unrequested_body_entries_before_decode() {
+		// Even on a HEADER-only request, repeated `body` entries must be bounded before prost
+		// allocates a `Vec<Vec<u8>>` for them.
+		let request = block_request(BlockAttributes::HEADER, Some(1));
+		let count = MAX_EXTRINSICS_PER_BLOCK + 1;
+		let mut block_payload = Vec::with_capacity(count * 2);
+		for _ in 0..count {
+			// field 3 (`body`), wire type 2, length 0
+			block_payload.extend_from_slice(&[0x1a, 0x00]);
+		}
+		let mut wire = vec![0x0a];
+		let mut length = block_payload.len() as u64;
+		loop {
+			let mut byte = (length & 0x7f) as u8;
+			length >>= 7;
+			if length != 0 {
+				byte |= 0x80;
+			}
+			wire.push(byte);
+			if length == 0 {
+				break;
+			}
+		}
+		wire.extend_from_slice(&block_payload);
+
+		let err = prescan_block_response::<TestBlock>(&request, &wire).unwrap_err();
+		assert!(err.contains("extrinsics"));
+	}
+
+	#[test]
+	fn prescan_rejects_oversized_encoded_header() {
+		let request = block_request(BlockAttributes::HEADER, Some(1));
+		let mut block = schema_block(header_with_digest(Vec::new()), Vec::new());
+		block.header = vec![0u8; MAX_ENCODED_HEADER_SIZE + 1];
+		let wire = BlockResponseSchema { blocks: vec![block] }.encode_to_vec();
+
+		let err = prescan_block_response::<TestBlock>(&request, &wire).unwrap_err();
+		assert!(err.contains("encoded block header"));
+	}
+
+	#[test]
+	fn request_max_zero_matches_unspecified_limit() {
+		let request = block_request(BlockAttributes::HEADER, Some(0));
+		assert_eq!(max_blocks_for_request(&request), MAX_BLOCKS_IN_RESPONSE);
+
+		let blocks = (0..2)
+			.map(|_| schema_block(header_with_digest(Vec::new()), Vec::new()))
+			.collect();
+		let wire = BlockResponseSchema { blocks }.encode_to_vec();
+		assert!(prescan_block_response::<TestBlock>(&request, &wire).is_ok());
+		let schema = BlockResponseSchema::decode(wire.as_slice()).unwrap();
+		assert_eq!(blocks_from_schema::<TestBlock>(&request, schema).unwrap().len(), 2);
 	}
 }

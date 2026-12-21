@@ -144,8 +144,8 @@ where
 		self.chain_sync.status().state.is_major_syncing()
 	}
 
-	fn is_peer_drop_gated(&self, peer_id: &PeerId) -> bool {
-		self.chain_sync.is_peer_drop_gated(peer_id)
+	fn is_peer_drop_gated(&self, peer_id: &PeerId, failure: &RequestFailure) -> bool {
+		self.chain_sync.is_peer_drop_gated(peer_id, failure)
 	}
 
 	fn num_peers(&self) -> usize {

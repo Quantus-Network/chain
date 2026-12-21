@@ -981,7 +981,7 @@ where
 				debug!(target: LOG_TARGET, "Pending responses len after failure: {}", self.pending_responses.len());
 
 				let is_major = self.strategy.is_major_syncing();
-				let should_gate = self.strategy.is_peer_drop_gated(&peer_id) &&
+				let should_gate = self.strategy.is_peer_drop_gated(&peer_id, &e) &&
 					!self.strategy.disable_major_sync_gating();
 				let threshold = self.strategy.peer_drop_threshold();
 				// A peer that already disconnected has nothing left to count against.

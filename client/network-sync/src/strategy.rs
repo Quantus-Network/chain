@@ -107,8 +107,8 @@ where
 	// Are we in major sync mode?
 	fn is_major_syncing(&self) -> bool;
 
-	/// Whether request failures from this peer should use the catch-up threshold.
-	fn is_peer_drop_gated(&self, _peer_id: &PeerId) -> bool {
+	/// Whether a failed request from this peer should use the catch-up threshold.
+	fn is_peer_drop_gated(&self, _peer_id: &PeerId, _failure: &RequestFailure) -> bool {
 		self.is_major_syncing()
 	}
 

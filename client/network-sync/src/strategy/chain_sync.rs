@@ -132,8 +132,9 @@ fn catch_up_request_is_gated<N: Ord>(
 	peer_best: N,
 	local_best: N,
 	request_in_flight: bool,
+	can_shrink_timeout: bool,
 ) -> bool {
-	major_syncing && request_in_flight && peer_best > local_best
+	can_shrink_timeout || (major_syncing && request_in_flight && peer_best > local_best)
 }
 
 /// Mirrors Bitcoin's IBD philosophy: only locally-held blocks (the import
@@ -930,15 +931,25 @@ where
 		self.status().state.is_major_syncing()
 	}
 
-	fn is_peer_drop_gated(&self, peer_id: &PeerId) -> bool {
+	fn is_peer_drop_gated(&self, peer_id: &PeerId, failure: &RequestFailure) -> bool {
 		let best_block = self.client.info().best_number;
 		let major_syncing = self.is_major_syncing();
+		let is_timeout = matches!(failure, RequestFailure::Network(OutboundFailure::Timeout));
 		self.peers.get(peer_id).is_some_and(|peer| {
+			let can_shrink_timeout = is_timeout &&
+				peer.blocks_requested > 1 &&
+				matches!(
+					peer.state,
+					PeerSyncState::DownloadingNew(_) |
+						PeerSyncState::DownloadingGap(_) |
+						PeerSyncState::DownloadingStale(_)
+				);
 			catch_up_request_is_gated(
 				major_syncing,
 				peer.best_number,
 				best_block,
 				!peer.state.is_available(),
+				can_shrink_timeout,
 			)
 		})
 	}
@@ -1915,11 +1926,13 @@ where
 		if let Some(gap_sync) = &mut self.gap_sync {
 			if number > gap_sync.best_queued_number && number <= gap_sync.target {
 				gap_sync.best_queued_number = number;
+				gap_sync.blocks.set_next_ready_block(number + One::one());
 			}
 		}
 		if number > self.best_queued_number {
 			self.best_queued_number = number;
 			self.best_queued_hash = *hash;
+			self.blocks.set_next_ready_block(number + One::one());
 			// Update common blocks
 			for (n, peer) in self.peers.iter_mut() {
 				if let PeerSyncState::AncestorSearch { .. } = peer.state {
@@ -2013,14 +2026,15 @@ where
 			}
 		}
 
+		self.blocks.set_next_ready_block(self.best_queued_number + One::one());
+
 		let old_gap = self.gap_sync.take().map(|g| (g.best_queued_number, g.target));
 		if let Some(BlockGap { start, end, .. }) = info.block_gap {
 			debug!(target: LOG_TARGET, "Starting gap sync #{start} - #{end} (old gap best and target: {old_gap:?})");
-			self.gap_sync = Some(GapSync {
-				best_queued_number: start - One::one(),
-				target: end,
-				blocks: BlockCollection::new(),
-			});
+			let mut blocks = BlockCollection::new();
+			blocks.set_next_ready_block(start);
+			self.gap_sync =
+				Some(GapSync { best_queued_number: start - One::one(), target: end, blocks });
 		}
 		trace!(
 			target: LOG_TARGET,
@@ -2714,6 +2728,42 @@ pub(crate) fn extrinsics_match_header<Block: BlockT>(
 	})
 }
 
+/// Computes the SCALE-encoded size of `digest` without allocating.
+///
+/// `sp-runtime`'s `DigestItem::encode` allocates when called via `Header::encoded_size`, so
+/// checking this first rejects oversized digests before any hashing or heap allocation.
+fn digest_encoded_size(digest: &sp_runtime::generic::Digest) -> usize {
+	let Ok(item_count) = u32::try_from(digest.logs.len()) else {
+		return usize::MAX;
+	};
+	let mut size = codec::Compact(item_count).encoded_size();
+	for item in &digest.logs {
+		let item_size = match item {
+			sp_runtime::generic::DigestItem::Other(data) => {
+				let Ok(length) = u32::try_from(data.len()) else {
+					return usize::MAX;
+				};
+				1usize
+					.saturating_add(codec::Compact(length).encoded_size())
+					.saturating_add(data.len())
+			},
+			sp_runtime::generic::DigestItem::Consensus(_, data) |
+			sp_runtime::generic::DigestItem::Seal(_, data) |
+			sp_runtime::generic::DigestItem::PreRuntime(_, data) => {
+				let Ok(length) = u32::try_from(data.len()) else {
+					return usize::MAX;
+				};
+				5usize
+					.saturating_add(codec::Compact(length).encoded_size())
+					.saturating_add(data.len())
+			},
+			sp_runtime::generic::DigestItem::RuntimeEnvironmentUpdated => 1,
+		};
+		size = size.saturating_add(item_size);
+	}
+	size
+}
+
 /// Validate that the given `blocks` are correct.
 /// Returns the number of the first block in the sequence.
 ///
@@ -2723,7 +2773,7 @@ pub fn validate_blocks<Block: BlockT>(
 	peer_id: &PeerId,
 	request: Option<BlockRequest<Block>>,
 ) -> Result<Option<NumberFor<Block>>, BadPeer> {
-	if let Some(request) = request {
+	if let Some(request) = &request {
 		if Some(blocks.len() as _) > request.max {
 			debug!(
 				target: LOG_TARGET,
@@ -2735,7 +2785,29 @@ pub fn validate_blocks<Block: BlockT>(
 
 			return Err(BadPeer(*peer_id, rep::NOT_REQUESTED));
 		}
+	}
 
+	for b in blocks {
+		if let Some(header) = &b.header {
+			let digest_items = header.digest().logs.len();
+			let digest_bytes = digest_encoded_size(header.digest());
+			if digest_items > MAX_HEADER_DIGEST_ITEMS ||
+				digest_bytes > MAX_ENCODED_HEADER_SIZE ||
+				header.encoded_size() > MAX_ENCODED_HEADER_SIZE
+			{
+				debug!(
+					target: LOG_TARGET,
+					"Oversized header received from {} ({} digest bytes, {} digest items).",
+					peer_id,
+					digest_bytes,
+					digest_items,
+				);
+				return Err(BadPeer(*peer_id, rep::BAD_BLOCK));
+			}
+		}
+	}
+
+	if let Some(request) = request {
 		let block_header =
 			if request.direction == Direction::Descending { blocks.last() } else { blocks.first() }
 				.and_then(|b| b.header.as_ref());
@@ -2806,18 +2878,6 @@ pub fn validate_blocks<Block: BlockT>(
 
 	for b in blocks {
 		if let Some(header) = &b.header {
-			if header.digest().logs.len() > MAX_HEADER_DIGEST_ITEMS ||
-				header.encoded_size() > MAX_ENCODED_HEADER_SIZE
-			{
-				debug!(
-					target: LOG_TARGET,
-					"Oversized header received from {} ({} bytes, {} digest items).",
-					peer_id,
-					header.encoded_size(),
-					header.digest().logs.len(),
-				);
-				return Err(BadPeer(*peer_id, rep::BAD_BLOCK));
-			}
 			let hash = header.hash();
 			if hash != b.hash {
 				debug!(
@@ -3146,20 +3206,42 @@ pub(crate) mod security_tests {
 	}
 
 	#[test]
-	fn peer_drop_gating_requires_major_sync_backlog() {
-		assert!(!catch_up_request_is_gated(false, 100u64, 0, true));
-		assert!(catch_up_request_is_gated(true, 100u64, 0, true));
-		assert!(!catch_up_request_is_gated(true, 100u64, 0, false));
-		assert!(!catch_up_request_is_gated(true, 0u64, 0, true));
+	fn peer_drop_gating_requires_major_sync_backlog_or_shrinkable_timeout() {
+		assert!(!catch_up_request_is_gated(false, 100u64, 0, true, false));
+		assert!(catch_up_request_is_gated(false, 100u64, 0, true, true));
+		assert!(catch_up_request_is_gated(true, 100u64, 0, true, false));
+		assert!(!catch_up_request_is_gated(true, 100u64, 0, false, false));
+		assert!(!catch_up_request_is_gated(true, 0u64, 0, true, false));
+
+		let timeout = RequestFailure::Network(OutboundFailure::Timeout);
+		let refused = RequestFailure::Refused;
 
 		let mut sync = chain_sync(GenesisClient::new(), 1);
 		let peer_id = PeerId::random();
 		sync.add_peer(peer_id, H256::random(), 10_000);
 		assert!(!sync.block_requests().is_empty());
-		assert!(!sync.is_peer_drop_gated(&peer_id));
 
+		// During IBD bootstrap from genesis (`best_queued_number == 0`, not major-syncing yet),
+		// a non-timeout failure drops immediately, while a multi-block timeout is gated so
+		// `blocks_per_request` can halve down to 1 before disconnecting.
+		assert!(!sync.is_peer_drop_gated(&peer_id, &refused));
+		assert!(sync.is_peer_drop_gated(&peer_id, &timeout));
+
+		// Step down 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1; once a 1-block request times out outside
+		// major sync, drop gating turns off.
+		while sync.peers[&peer_id].blocks_requested > 1 {
+			assert!(sync.is_peer_drop_gated(&peer_id, &timeout));
+			sync.on_request_failed(&peer_id, &timeout);
+			assert!(!sync.block_requests().is_empty());
+		}
+		assert_eq!(sync.peers[&peer_id].blocks_requested, 1);
+		assert!(!sync.is_peer_drop_gated(&peer_id, &timeout));
+
+		// With an actual major-sync import backlog, both timeout and non-timeout catch-up
+		// failures use the threshold.
 		sync.best_queued_number = u64::from(MAJOR_SYNC_BLOCKS) + 1;
-		assert!(sync.is_peer_drop_gated(&peer_id));
+		assert!(sync.is_peer_drop_gated(&peer_id, &timeout));
+		assert!(sync.is_peer_drop_gated(&peer_id, &refused));
 	}
 
 	#[test]
@@ -4735,10 +4817,28 @@ pub(crate) mod security_tests {
 				])],
 			},
 		);
-		let blocks = vec![block_data(oversized_header)];
+		let blocks = vec![block_data(oversized_header.clone())];
 		assert_eq!(
 			validate_blocks::<TestBlock>(&blocks, &peer, Some(descending_request(1, 1))),
 			Err(BadPeer(peer, rep::BAD_BLOCK)),
+		);
+
+		// Digest/header bounds run before `h.hash()` checks `FromBlock::Hash`, so even an
+		// unrelated hash request fails with `BAD_BLOCK` rather than `NOT_REQUESTED`.
+		let hash_request = BlockRequest::<TestBlock> {
+			id: 0,
+			fields: BlockAttributes::HEADER | BlockAttributes::BODY,
+			from: FromBlock::Hash(H256::random()),
+			direction: Direction::Descending,
+			max: Some(1),
+		};
+		assert_eq!(
+			validate_blocks::<TestBlock>(&blocks, &peer, Some(hash_request)),
+			Err(BadPeer(peer, rep::BAD_BLOCK)),
+		);
+		assert_eq!(
+			digest_encoded_size(oversized_header.digest()),
+			oversized_header.digest().encode().len(),
 		);
 	}
 

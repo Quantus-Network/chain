@@ -33,8 +33,17 @@ use std::{
 	ops::Range,
 };
 
+/// Soft per-peer decoded block buffer watermark above which upper ranges are no longer assigned.
+///
+/// Leaves 20 MiB of headroom below [`MAX_BUFFERED_BYTES_PER_PEER`] (more than the worst-case
+/// decoded size of a single 16 MiB response), preventing an assign/evict/re-request thrash loop.
+pub(crate) const SOFT_BUFFERED_BYTES_PER_PEER: usize = 12 * 1024 * 1024;
+
 /// Maximum decoded block bytes held before import for a single peer.
 pub(crate) const MAX_BUFFERED_BYTES_PER_PEER: usize = 32 * 1024 * 1024;
+
+/// Soft total decoded block buffer watermark above which upper ranges are no longer assigned.
+pub(crate) const SOFT_BUFFERED_BYTES: usize = 96 * 1024 * 1024;
 
 /// Maximum decoded block bytes held before import across all peers combined.
 pub(crate) const MAX_BUFFERED_BYTES: usize = 128 * 1024 * 1024;
@@ -108,8 +117,12 @@ pub struct BlockCollection<B: BlockT> {
 	peer_bytes: HashMap<PeerId, usize>,
 	/// Total estimated decoded bytes currently held in `Complete` ranges.
 	total_bytes: usize,
+	soft_bytes_per_peer: usize,
 	max_bytes_per_peer: usize,
+	soft_total_bytes: usize,
 	max_total_bytes: usize,
+	/// Lowest block number not yet queued for import, when known from the caller.
+	next_ready_block: Option<NumberFor<B>>,
 }
 
 impl<B: BlockT> Default for BlockCollection<B> {
@@ -121,19 +134,40 @@ impl<B: BlockT> Default for BlockCollection<B> {
 impl<B: BlockT> BlockCollection<B> {
 	/// Create a new instance.
 	pub fn new() -> Self {
-		Self::with_byte_limits(MAX_BUFFERED_BYTES_PER_PEER, MAX_BUFFERED_BYTES)
+		Self::with_byte_limits(
+			SOFT_BUFFERED_BYTES_PER_PEER,
+			MAX_BUFFERED_BYTES_PER_PEER,
+			SOFT_BUFFERED_BYTES,
+			MAX_BUFFERED_BYTES,
+		)
 	}
 
-	pub(crate) fn with_byte_limits(max_bytes_per_peer: usize, max_total_bytes: usize) -> Self {
+	pub(crate) fn with_byte_limits(
+		soft_bytes_per_peer: usize,
+		max_bytes_per_peer: usize,
+		soft_total_bytes: usize,
+		max_total_bytes: usize,
+	) -> Self {
+		debug_assert!(soft_bytes_per_peer <= max_bytes_per_peer);
+		debug_assert!(soft_total_bytes <= max_total_bytes);
 		Self {
 			blocks: BTreeMap::new(),
 			peer_requests: HashMap::new(),
 			queued_blocks: HashMap::new(),
 			peer_bytes: HashMap::new(),
 			total_bytes: 0,
+			soft_bytes_per_peer,
 			max_bytes_per_peer,
+			soft_total_bytes,
 			max_total_bytes,
+			next_ready_block: None,
 		}
+	}
+
+	/// Record the lowest block number that still needs to be imported so eviction can tell when
+	/// a buffered range sits above an unclaimed lower gap.
+	pub fn set_next_ready_block(&mut self, next: NumberFor<B>) {
+		self.next_ready_block = Some(next);
 	}
 
 	pub(crate) fn peer_buffered_bytes(&self, who: &PeerId) -> usize {
@@ -180,9 +214,20 @@ impl<B: BlockT> BlockCollection<B> {
 	}
 
 	fn has_unimported_below(&self, start: NumberFor<B>) -> bool {
-		self.blocks
-			.range(..start)
-			.any(|(_, state)| !matches!(state, BlockRangeState::Queued { .. }))
+		if self.next_ready_block.is_some_and(|next| start > next) {
+			return true
+		}
+		let mut prev_end: Option<NumberFor<B>> = None;
+		for (&range_start, state) in self.blocks.range(..start) {
+			if !matches!(state, BlockRangeState::Queued { .. }) {
+				return true
+			}
+			if prev_end.is_some_and(|end| range_start > end) {
+				return true
+			}
+			prev_end = Some(range_start.saturating_add(state.len()));
+		}
+		prev_end.is_some_and(|end| start > end)
 	}
 
 	fn highest_evictable_range_of(&self, peer: &PeerId) -> Option<NumberFor<B>> {
@@ -230,6 +275,7 @@ impl<B: BlockT> BlockCollection<B> {
 		self.peer_requests.clear();
 		self.peer_bytes.clear();
 		self.total_bytes = 0;
+		self.next_ready_block = None;
 	}
 
 	/// Insert a set of blocks into collection.
@@ -390,12 +436,13 @@ impl<B: BlockT> BlockCollection<B> {
 			return None
 		}
 
-		let at_byte_limit = self.peer_buffered_bytes(&who) >= self.max_bytes_per_peer ||
-			self.total_bytes >= self.max_total_bytes;
-		if at_byte_limit && self.has_unimported_below(range.start) {
+		let at_byte_limit = self.peer_buffered_bytes(&who) >= self.soft_bytes_per_peer ||
+			self.total_bytes >= self.soft_total_bytes;
+		let has_lower_gap = range.start > first_different || self.has_unimported_below(range.start);
+		if at_byte_limit && has_lower_gap {
 			trace!(
 				target: LOG_TARGET,
-				"Buffered byte limit reached for peer {} (peer={} total={})",
+				"Buffered byte watermark reached for peer {} (peer={} total={})",
 				who,
 				self.peer_buffered_bytes(&who),
 				self.total_bytes,
@@ -499,6 +546,7 @@ impl<B: BlockT> BlockCollection<B> {
 			},
 			_ => None,
 		});
+		self.next_ready_block = Some(prev);
 		trace!(target: LOG_TARGET, "{} blocks ready for import", ready.len());
 		(ready, disconnected_peer)
 	}
@@ -1164,8 +1212,14 @@ mod test {
 	#[test]
 	fn per_peer_byte_limit_gates_upper_ranges_and_evicts_overshoot() {
 		let unit = super::block_memory_size::<Block>(&sized_blocks(1, 1024)[0]);
-		let per_peer = unit * 2;
-		let mut bc = BlockCollection::<Block>::with_byte_limits(per_peer, unit * 8);
+		let soft_per_peer = unit * 2;
+		let hard_per_peer = unit * 3;
+		let mut bc = BlockCollection::<Block>::with_byte_limits(
+			soft_per_peer,
+			hard_per_peer,
+			unit * 6,
+			unit * 8,
+		);
 		let holder = PeerId::random();
 		let attacker = PeerId::random();
 
@@ -1179,13 +1233,16 @@ mod test {
 		assert_eq!(bc.needed_blocks(attacker, 10, 1000, 0, 1, 200), Some(11..20));
 		bc.clear_peer_download(&attacker);
 		bc.insert(19, sized_blocks(1, 1024), attacker);
-		assert_eq!(bc.peer_buffered_bytes(&attacker), per_peer);
+		assert_eq!(bc.peer_buffered_bytes(&attacker), soft_per_peer);
 
-		// At its byte limit, the peer is refused further upper ranges.
+		// At its soft watermark, the peer is refused further upper ranges.
 		assert_eq!(bc.needed_blocks(attacker, 10, 1000, 0, 1, 200), None);
-		// Even if an extra upper range arrives, eviction keeps the peer within its cap.
+		// An extra in-flight range fits up to the hard cap without eviction; pushing past hard
+		// evicts the highest upper range back within the hard cap.
 		bc.insert(18, sized_blocks(1, 1024), attacker);
-		assert!(bc.peer_buffered_bytes(&attacker) <= per_peer);
+		assert_eq!(bc.peer_buffered_bytes(&attacker), hard_per_peer);
+		bc.insert(17, sized_blocks(1, 1024), attacker);
+		assert!(bc.peer_buffered_bytes(&attacker) <= hard_per_peer);
 		assert!(!bc.blocks.contains_key(&20));
 
 		// The lowest missing range is still handed out so syncing cannot deadlock.
@@ -1194,9 +1251,80 @@ mod test {
 	}
 
 	#[test]
+	fn non_multiple_byte_cap_does_not_thrash_evict_and_rerequest() {
+		let unit = super::block_memory_size::<Block>(&sized_blocks(1, 1024)[0]);
+		// Response size is 3 units; hard caps (5 and 8 units) are not multiples of 3.
+		// Hysteresis keeps soft <= hard - response_size so eviction never re-opens scheduling.
+		let response_size = unit * 3;
+		let soft_per_peer = unit * 2;
+		let hard_per_peer = unit * 5;
+		let soft_total = unit * 5;
+		let hard_total = unit * 8;
+		let mut bc = BlockCollection::<Block>::with_byte_limits(
+			soft_per_peer,
+			hard_per_peer,
+			soft_total,
+			hard_total,
+		);
+		let holder = PeerId::random();
+		let peer_a = PeerId::random();
+		let peer_b = PeerId::random();
+
+		assert_eq!(bc.needed_blocks(holder, 10, 1000, 0, 1, 200), Some(1..11));
+
+		// `peer_a` receives a 3-unit response, crossing its 2-unit soft watermark while staying
+		// below its 5-unit hard cap — no eviction and no further upper range is assigned.
+		let range_a = bc.needed_blocks(peer_a, 10, 1000, 0, 1, 200).unwrap();
+		bc.clear_peer_download(&peer_a);
+		bc.insert(range_a.start, sized_blocks(3, 1024), peer_a);
+		assert_eq!(bc.peer_buffered_bytes(&peer_a), response_size);
+		assert_eq!(bc.needed_blocks(peer_a, 10, 1000, 0, 1, 200), None);
+
+		// Even if an overshoot occurs globally (e.g. concurrent in-flight responses), eviction
+		// leaves `total_bytes >= soft_total`, so `needed_blocks` does not re-request the evicted
+		// range in a loop.
+		let range_b1 = bc.needed_blocks(peer_b, 10, 1000, 0, 1, 200).unwrap();
+		bc.clear_peer_download(&peer_b);
+		bc.insert(range_b1.start, sized_blocks(3, 1024), peer_b);
+		assert_eq!(bc.buffered_bytes(), unit * 6);
+		assert_eq!(bc.needed_blocks(PeerId::random(), 10, 1000, 0, 1, 200), None);
+
+		// Force a global overshoot of 9 > 8 units; evicting one 3-unit range lands at 6 >= 5.
+		bc.insert(51, sized_blocks(3, 1024), PeerId::random());
+		assert_eq!(bc.buffered_bytes(), unit * 6);
+		assert_eq!(bc.needed_blocks(PeerId::random(), 10, 1000, 0, 1, 200), None);
+	}
+
+	#[test]
+	fn unclaimed_lower_gap_still_allows_evicting_buffered_upper_range() {
+		let unit = super::block_memory_size::<Block>(&sized_blocks(1, 1024)[0]);
+		let mut bc = BlockCollection::<Block>::with_byte_limits(unit, unit * 2, unit * 4, unit * 8);
+		let holder = PeerId::random();
+		let peer = PeerId::random();
+
+		bc.set_next_ready_block(1);
+		assert_eq!(bc.needed_blocks(holder, 10, 1000, 0, 1, 200), Some(1..11));
+		bc.insert(11, sized_blocks(2, 1024), peer);
+		assert_eq!(bc.peer_buffered_bytes(&peer), unit * 2);
+
+		// `holder` disconnects before delivering 1..11, leaving an unclaimed lower gap.
+		bc.clear_peer_download(&holder);
+		assert!(!bc.blocks.contains_key(&1));
+
+		// Range 11..13 is now the sole entry in `self.blocks`, yet still sits above the
+		// unclaimed 1..11 gap, so inserting an oversized upper range evicts it instead of
+		// treating the lowest buffered range as unevictable.
+		bc.clear_peer(&peer);
+		bc.insert(11, sized_blocks(3, 1024), peer);
+		assert_eq!(bc.peer_buffered_bytes(&peer), 0);
+		assert!(!bc.blocks.contains_key(&11));
+	}
+
+	#[test]
 	fn total_byte_limit_evicts_heaviest_peer_upper_range_first() {
 		let unit = super::block_memory_size::<Block>(&sized_blocks(1, 1024)[0]);
-		let mut bc = BlockCollection::<Block>::with_byte_limits(unit * 4, unit * 3);
+		let mut bc =
+			BlockCollection::<Block>::with_byte_limits(unit * 4, unit * 4, unit * 3, unit * 3);
 		let holder = PeerId::random();
 		let honest = PeerId::random();
 		let heavy = PeerId::random();
