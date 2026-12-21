@@ -1413,13 +1413,18 @@ mod tests {
 		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
 		let (spawner, live_tasks) = CountingSpawner::new();
 
-		let module = RpcTransactionBroadcast::new(
-			Arc::clone(&client_mock),
-			rpc_pool,
-			Arc::new(CallerSpawner(spawner)),
-			16,
-		)
-		.into_rpc();
+		let mut module = RpcModule::new(());
+		module
+			.merge(
+				RpcTransactionBroadcast::new(
+					Arc::clone(&client_mock),
+					rpc_pool,
+					Arc::new(CallerSpawner(spawner)),
+					16,
+				)
+				.into_rpc(),
+			)
+			.unwrap();
 		let server = serve(module).await;
 		let url = format!("ws://{}", server.listen_addrs()[0]);
 
@@ -1452,13 +1457,18 @@ mod tests {
 		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
 		let (spawner, live_tasks) = CountingSpawner::new();
 
-		let module = RpcTransactionBroadcast::new(
-			Arc::clone(&client_mock),
-			rpc_pool,
-			Arc::new(CallerSpawner(spawner)),
-			16,
-		)
-		.into_rpc();
+		let mut module = RpcModule::new(());
+		module
+			.merge(
+				RpcTransactionBroadcast::new(
+					Arc::clone(&client_mock),
+					rpc_pool,
+					Arc::new(CallerSpawner(spawner)),
+					16,
+				)
+				.into_rpc(),
+			)
+			.unwrap();
 		let server = serve(module).await;
 		let addr = server.listen_addrs()[0];
 
@@ -1498,14 +1508,19 @@ mod tests {
 		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
 		let (spawner, live_tasks) = CountingSpawner::new();
 
-		let module = RpcTransactionBroadcast::new(
-			Arc::clone(&client_mock),
-			rpc_pool,
-			Arc::new(CallerSpawner(spawner)),
-			4,
-		)
-		.with_max_total_transactions(2)
-		.into_rpc();
+		let mut module = RpcModule::new(());
+		module
+			.merge(
+				RpcTransactionBroadcast::new(
+					Arc::clone(&client_mock),
+					rpc_pool,
+					Arc::new(CallerSpawner(spawner)),
+					4,
+				)
+				.with_max_total_transactions(2)
+				.into_rpc(),
+			)
+			.unwrap();
 		let server = serve(module).await;
 		let url = format!("ws://{}", server.listen_addrs()[0]);
 
@@ -1550,13 +1565,18 @@ mod tests {
 		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
 		let (spawner, live_tasks) = CountingSpawner::new();
 
-		let module = RpcTransactionBroadcast::new(
-			Arc::clone(&client_mock),
-			rpc_pool,
-			Arc::new(CallerSpawner(spawner)),
-			16,
-		)
-		.into_rpc();
+		let mut module = RpcModule::new(());
+		module
+			.merge(
+				RpcTransactionBroadcast::new(
+					Arc::clone(&client_mock),
+					rpc_pool,
+					Arc::new(CallerSpawner(spawner)),
+					16,
+				)
+				.into_rpc(),
+			)
+			.unwrap();
 		let server = serve(module).await;
 		let url = format!("ws://{}", server.listen_addrs()[0]);
 
@@ -1592,13 +1612,18 @@ mod tests {
 		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
 		let (spawner, live_tasks) = CountingSpawner::new();
 
-		let module = RpcTransaction::new(
-			Arc::clone(&client_mock),
-			rpc_pool,
-			Arc::new(CallerSpawner(spawner)),
-			None,
-		)
-		.into_rpc();
+		let mut module = RpcModule::new(());
+		module
+			.merge(
+				RpcTransaction::new(
+					Arc::clone(&client_mock),
+					rpc_pool,
+					Arc::new(CallerSpawner(spawner)),
+					None,
+				)
+				.into_rpc(),
+			)
+			.unwrap();
 		let server = serve(module).await;
 		let url = format!("ws://{}", server.listen_addrs()[0]);
 
