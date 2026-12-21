@@ -43,7 +43,6 @@ use std::{
 	collections::HashSet,
 	net,
 	net::{IpAddr, Ipv4Addr, SocketAddr},
-	sync::Arc,
 	time::Duration,
 };
 
@@ -111,8 +110,8 @@ pub(crate) struct Mdns {
 	/// Buffer for incoming messages.
 	receive_buffer: Vec<u8>,
 
-	/// Listen addresses.
-	listen_addresses: Vec<Arc<str>>,
+	/// Pre-serialized mDNS response trimmed to [`MAX_MDNS_PACKET_SIZE`].
+	response_template: Option<Vec<u8>>,
 
 	/// Discovered addresses.
 	discovered: HashSet<Multiaddr>,
@@ -127,6 +126,9 @@ impl Mdns {
 	) -> Self {
 		let mut query_interval = tokio::time::interval(config.query_interval);
 		query_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+		let username: String =
+			rand::thread_rng().sample_iter(&Alphanumeric).take(32).map(char::from).collect();
+		let response_template = Self::build_response_template(&username, &listen_addresses);
 
 		Self {
 			_transport_handle,
@@ -135,16 +137,48 @@ impl Mdns {
 			discovered: HashSet::new(),
 			query_interval,
 			receive_buffer: vec![0u8; MAX_MDNS_PACKET_SIZE],
-			username: rand::thread_rng()
-				.sample_iter(&Alphanumeric)
-				.take(32)
-				.map(char::from)
-				.collect(),
-			listen_addresses: listen_addresses
-				.into_iter()
-				.map(|address| format!("dnsaddr={address}").into())
-				.collect(),
+			username,
+			response_template,
 		}
+	}
+
+	fn build_response_template(username: &str, listen_addresses: &[Multiaddr]) -> Option<Vec<u8>> {
+		let mut packet = Packet::new_reply(0);
+		let srv_name = Name::new_unchecked(SERVICE_NAME);
+
+		packet.answers.push(ResourceRecord::new(
+			srv_name,
+			CLASS::IN,
+			360,
+			RData::PTR(PTR(Name::new_unchecked(username))),
+		));
+
+		let mut response = packet.build_bytes_vec().ok()?;
+		if response.len() > MAX_MDNS_PACKET_SIZE {
+			return None;
+		}
+
+		for address in listen_addresses {
+			let mut record = TXT::new();
+			if record.add_string(&format!("dnsaddr={address}")).is_err() {
+				continue;
+			}
+
+			packet.additional_records.push(ResourceRecord {
+				name: Name::new_unchecked(username),
+				class: CLASS::IN,
+				ttl: 360,
+				rdata: RData::TXT(record),
+				cache_flush: false,
+			});
+
+			match packet.build_bytes_vec() {
+				Ok(bytes) if bytes.len() <= MAX_MDNS_PACKET_SIZE => response = bytes,
+				_ => break,
+			}
+		}
+
+		Some(response)
 	}
 
 	/// Get next query ID.
@@ -182,36 +216,21 @@ impl Mdns {
 	fn on_inbound_request(&self, packet: Packet) -> Option<Vec<u8>> {
 		tracing::debug!(target: LOG_TARGET, ?packet, "handle inbound request");
 
-		let mut packet = Packet::new_reply(packet.id());
 		let srv_name = Name::new_unchecked(SERVICE_NAME);
-
-		packet.answers.push(ResourceRecord::new(
-			srv_name.clone(),
-			CLASS::IN,
-			360,
-			RData::PTR(PTR(Name::new_unchecked(&self.username))),
-		));
-
-		for address in &self.listen_addresses {
-			let mut record = TXT::new();
-			if record.add_string(address).is_err() {
-				continue;
-			}
-
-			packet.additional_records.push(ResourceRecord {
-				name: Name::new_unchecked(&self.username),
-				class: CLASS::IN,
-				ttl: 360,
-				rdata: RData::TXT(record),
-				cache_flush: false,
+		let is_service_query = !packet.has_flags(PacketFlag::RESPONSE) &&
+			packet.questions.iter().any(|question| {
+				question.qname == srv_name &&
+					matches!(question.qtype, QTYPE::TYPE(TYPE::PTR) | QTYPE::ANY) &&
+					matches!(question.qclass, QCLASS::CLASS(CLASS::IN) | QCLASS::ANY)
 			});
 
-			if !packet.build_bytes_vec().is_ok_and(|bytes| bytes.len() <= MAX_MDNS_PACKET_SIZE) {
-				packet.additional_records.pop();
-			}
+		if !is_service_query {
+			return None;
 		}
 
-		packet.build_bytes_vec().ok()
+		let mut response = self.response_template.clone()?;
+		response.get_mut(..2)?.copy_from_slice(&packet.id().to_be_bytes());
+		Some(response)
 	}
 
 	/// Handle inbound response.
@@ -489,12 +508,32 @@ mod tests {
 		}
 
 		let mdns = Mdns::new(manager.transport_manager_handle(), config, addresses);
-		let response = mdns
-			.on_inbound_request(Packet::new_query(42))
-			.expect("mDNS response should be built");
+
+		// Empty queries, unrelated service queries, and response packets must be ignored.
+		assert!(mdns.on_inbound_request(Packet::new_query(1)).is_none());
+		let mut other_query = Packet::new_query(2);
+		other_query.questions.push(Question {
+			qname: Name::new_unchecked("_http._tcp.local"),
+			qtype: QTYPE::TYPE(TYPE::PTR),
+			qclass: QCLASS::CLASS(CLASS::IN),
+			unicast_response: false,
+		});
+		assert!(mdns.on_inbound_request(other_query).is_none());
+		assert!(mdns.on_inbound_request(Packet::new_reply(3)).is_none());
+
+		let mut service_query = Packet::new_query(42);
+		service_query.questions.push(Question {
+			qname: Name::new_unchecked(SERVICE_NAME),
+			qtype: QTYPE::TYPE(TYPE::PTR),
+			qclass: QCLASS::CLASS(CLASS::IN),
+			unicast_response: false,
+		});
+		let response =
+			mdns.on_inbound_request(service_query).expect("mDNS response should be built");
 
 		assert!(response.len() <= MAX_MDNS_PACKET_SIZE);
 		let parsed = Packet::parse(&response).expect("trimmed mDNS response must parse");
+		assert_eq!(parsed.id(), 42);
 		assert!(!parsed.additional_records.is_empty());
 		assert!(parsed.additional_records.len() < 120);
 	}

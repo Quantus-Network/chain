@@ -19,7 +19,7 @@
 // DEALINGS IN THE SOFTWARE.
 
 use crate::{
-	addresses::PublicAddresses,
+	addresses::{PublicAddresses, MAX_MULTIADDR_SIZE},
 	crypto::noise::AuthenticKeypair,
 	error::ImmediateDialError,
 	executor::Executor,
@@ -286,7 +286,7 @@ impl TransportManagerHandle {
 			}
 
 			// Check the peer ID if present.
-			if let Some(Protocol::P2p(addr_peer_id)) = address.iter().last() {
+			let address = if let Some(Protocol::P2p(addr_peer_id)) = address.iter().last() {
 				// This can correspond to the provided peerID or to a different one.
 				if addr_peer_id.as_ref() != peer.as_ref() {
 					tracing::debug!(
@@ -299,12 +299,17 @@ impl TransportManagerHandle {
 					continue;
 				}
 
-				peer_addresses.insert(address);
+				address
 			} else {
 				// Add the provided peer ID to the address.
-				let address = address.with(Protocol::P2p(peer.into()));
-				peer_addresses.insert(address);
+				address.with(Protocol::P2p(peer.into()))
+			};
+
+			if address.as_ref().len() > MAX_MULTIADDR_SIZE {
+				continue;
 			}
+
+			peer_addresses.insert(address);
 		}
 
 		let num_added = peer_addresses.len();
@@ -880,5 +885,24 @@ mod tests {
 			.is_local_address(&"/ip4/127.0.0.1/tcp/9999".parse().expect("valid multiaddress")));
 		assert!(!handle
 			.is_local_address(&"/ip4/127.0.0.1/tcp/7777".parse().expect("valid multiaddress")));
+	}
+
+	#[test]
+	fn oversized_address_after_peer_id_is_rejected_before_admission() {
+		let (mut handle, _rx) = make_transport_manager_handle();
+		handle.supported_transport.insert(SupportedTransport::Tcp);
+
+		let peer = PeerId::random();
+		let raw_address = Multiaddr::empty()
+			.with(Protocol::Dns("a".repeat(MAX_MULTIADDR_SIZE - 20).into()))
+			.with(Protocol::Tcp(30333));
+		assert!(raw_address.as_ref().len() <= MAX_MULTIADDR_SIZE);
+
+		let oversized = raw_address.with(Protocol::P2p(peer.into()));
+		assert!(oversized.as_ref().len() > MAX_MULTIADDR_SIZE);
+		assert!(handle.supported_transport(&oversized));
+
+		assert_eq!(handle.add_known_address(&peer, std::iter::once(oversized)), 0);
+		assert!(!handle.peers.read().contains_key(&peer));
 	}
 }

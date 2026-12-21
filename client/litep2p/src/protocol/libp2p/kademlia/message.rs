@@ -286,6 +286,9 @@ impl KademliaMessage {
 		closer_peers: &[KademliaPeer],
 		max_message_size: usize,
 	) -> Vec<u8> {
+		let closer_limit =
+			if providers.is_empty() { max_message_size } else { max_message_size / 2 };
+
 		let provider_peers = providers.into_iter().map(|provider| {
 			let peer = KademliaPeer::new(
 				provider.peer,
@@ -302,15 +305,15 @@ impl KademliaMessage {
 			..Default::default()
 		};
 
-		push_peers_within_limit(&mut message, provider_peers, max_message_size, |message| {
-			&mut message.provider_peers
-		});
 		push_peers_within_limit(
 			&mut message,
 			closer_peers.iter().map(Into::into),
-			max_message_size,
+			closer_limit,
 			|message| &mut message.closer_peers,
 		);
+		push_peers_within_limit(&mut message, provider_peers, max_message_size, |message| {
+			&mut message.provider_peers
+		});
 
 		let mut buf = Vec::with_capacity(message.encoded_len());
 		message.encode(&mut buf).expect("Vec<u8> to provide needed capacity");
@@ -610,9 +613,11 @@ mod tests {
 		let decoded = KademliaMessage::from_bytes(BytesMut::from(&encoded[..]), 20)
 			.expect("trimmed GET_PROVIDERS response must decode");
 		match decoded {
-			KademliaMessage::GetProviders { providers, .. } => {
+			KademliaMessage::GetProviders { providers, peers, .. } => {
 				assert!(!providers.is_empty());
 				assert!(providers.iter().all(|provider| !provider.addresses().is_empty()));
+				assert!(!peers.is_empty());
+				assert!(peers.iter().all(|peer| !peer.addresses().is_empty()));
 			},
 			other => panic!("unexpected message: {other:?}"),
 		}
