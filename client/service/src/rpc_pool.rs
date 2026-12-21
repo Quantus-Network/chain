@@ -432,7 +432,17 @@ where
 		NOTIFY,
 		UNSUBSCRIBE,
 		move |params, pending, _, extensions| {
-			let extrinsic = match params.one::<Bytes>() {
+			#[derive(serde::Deserialize)]
+			struct WatchExtrinsicParams {
+				bytes: Bytes,
+			}
+
+			let extrinsic = if params.is_object() {
+				params.parse::<WatchExtrinsicParams>().map(|parsed| parsed.bytes)
+			} else {
+				params.sequence().next::<Bytes>()
+			};
+			let extrinsic = match extrinsic {
 				Ok(extrinsic) => extrinsic,
 				Err(err) => {
 					sc_rpc::utils::spawn_subscription_task(&executor, pending.reject(err));
@@ -611,7 +621,7 @@ mod tests {
 		/// Number of ready transactions that the iterators of `ready` have yielded.
 		ready_yielded: Arc<AtomicUsize>,
 		/// Optional error returned from `submit_and_watch`.
-		fail_submit_and_watch: Option<fn() -> PoolError>,
+		fail_submission: Option<fn() -> PoolError>,
 	}
 
 	impl CountingPool {
@@ -628,7 +638,7 @@ mod tests {
 				ready: Vec::new(),
 				ready_bytes: 0,
 				ready_yielded: Arc::default(),
-				fail_submit_and_watch: None,
+				fail_submission: None,
 			}
 		}
 
@@ -693,6 +703,9 @@ mod tests {
 					.verified();
 			}
 			self.finished.notify_one();
+			if let Some(err) = self.fail_submission {
+				return Err(err());
+			}
 			Ok(BlakeTwo256::hash_of(&xt))
 		}
 
@@ -708,7 +721,7 @@ mod tests {
 				self.entered.notify_one();
 				release.notified().await;
 			}
-			if let Some(err) = self.fail_submit_and_watch {
+			if let Some(err) = self.fail_submission {
 				return Err(err());
 			}
 			Ok(Box::pin(stream::iter(vec![TransactionStatus::Ready])))
@@ -1546,32 +1559,10 @@ mod tests {
 		.await;
 	}
 
-	#[tokio::test]
-	async fn broadcast_task_does_not_outlive_http_request() {
+	async fn post_http_broadcast(addr: std::net::SocketAddr, xt: Bytes) -> serde_json::Value {
 		use std::io::{Read, Write};
 
-		let client_mock = Arc::new(MockClient::default());
-		let inner = Arc::new(CountingPool::new());
-		let budget = Arc::new(ValidationBudget::new(16, Duration::from_secs(60)));
-		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
-		let (spawner, live_tasks) = CountingSpawner::new();
-
-		let mut module = RpcModule::new(());
-		module
-			.merge(
-				RpcTransactionBroadcast::new(
-					Arc::clone(&client_mock),
-					rpc_pool,
-					Arc::new(CallerSpawner(spawner)),
-					16,
-				)
-				.into_rpc(),
-			)
-			.unwrap();
-		let server = serve(module).await;
-		let addr = server.listen_addrs()[0];
-
-		let xt_json = serde_json::to_string(&Bytes::from(signed_opaque_xt(2).encode())).unwrap();
+		let xt_json = serde_json::to_string(&xt).unwrap();
 		let body = format!(
 			r#"{{"jsonrpc":"2.0","id":1,"method":"transaction_v1_broadcast","params":[{xt_json}]}}"#
 		);
@@ -1594,7 +1585,35 @@ mod tests {
 		let (_, response_body) = response.split_once("\r\n\r\n").unwrap();
 		let json_slice =
 			&response_body[response_body.find('{').unwrap()..=response_body.rfind('}').unwrap()];
-		let json: serde_json::Value = serde_json::from_str(json_slice).unwrap();
+		serde_json::from_str(json_slice).unwrap()
+	}
+
+	#[tokio::test]
+	async fn broadcast_task_does_not_outlive_http_request() {
+		let client_mock = Arc::new(MockClient::default());
+		let inner = Arc::new(CountingPool::new());
+		let budget = Arc::new(ValidationBudget::new(16, Duration::from_secs(60)));
+		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
+		let (spawner, live_tasks) = CountingSpawner::new();
+
+		let mut module = RpcModule::new(());
+		module
+			.merge(
+				RpcTransactionBroadcast::new(
+					Arc::clone(&client_mock),
+					rpc_pool,
+					Arc::new(CallerSpawner(spawner)),
+					16,
+				)
+				.into_rpc(),
+			)
+			.unwrap();
+		let server = serve(module).await;
+		let json = post_http_broadcast(
+			server.listen_addrs()[0],
+			Bytes::from(signed_opaque_xt(2).encode()),
+		)
+		.await;
 		assert!(json["result"].is_string(), "HTTP broadcast must return an operation id: {json}");
 		assert_eq!(
 			inner.total_submissions(),
@@ -1611,6 +1630,53 @@ mod tests {
 			1,
 			"HTTP broadcast must not retry after the HTTP response completes"
 		);
+	}
+
+	#[tokio::test]
+	async fn http_broadcast_returns_operation_id_on_pool_rejection_with_capacity() {
+		let rejections: [fn() -> PoolError; 2] = [
+			|| PoolError::AlreadyImported(Box::new(H256::zero())),
+			|| {
+				PoolError::InvalidTransaction(
+					sp_runtime::transaction_validity::InvalidTransaction::Stale,
+				)
+			},
+		];
+
+		for (idx, make_err) in rejections.into_iter().enumerate() {
+			let client_mock = Arc::new(MockClient::default());
+			let inner =
+				Arc::new(CountingPool { fail_submission: Some(make_err), ..CountingPool::new() });
+			let budget = Arc::new(ValidationBudget::new(16, Duration::from_secs(60)));
+			let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
+			let (spawner, live_tasks) = CountingSpawner::new();
+
+			let mut module = RpcModule::new(());
+			module
+				.merge(
+					RpcTransactionBroadcast::new(
+						Arc::clone(&client_mock),
+						rpc_pool,
+						Arc::new(CallerSpawner(spawner)),
+						16,
+					)
+					.into_rpc(),
+				)
+				.unwrap();
+			let server = serve(module).await;
+			let json = post_http_broadcast(
+				server.listen_addrs()[0],
+				Bytes::from(signed_opaque_xt(10 + idx as u8).encode()),
+			)
+			.await;
+			assert!(
+				json["result"].is_string(),
+				"HTTP broadcast pool rejection with capacity must return an opaque id, not null: {json}"
+			);
+			assert_eq!(inner.total_submissions(), 1);
+			assert_eq!(live_tasks.load(Ordering::SeqCst), 0);
+			assert_eq!(client_mock.active_import_sinks(), 0);
+		}
 	}
 
 	#[tokio::test]
@@ -1671,7 +1737,7 @@ mod tests {
 	async fn broadcast_stops_on_temporarily_banned_without_retrying_new_best_blocks() {
 		let client_mock = Arc::new(MockClient::default());
 		let inner = Arc::new(CountingPool {
-			fail_submit_and_watch: Some(|| PoolError::TemporarilyBanned),
+			fail_submission: Some(|| PoolError::TemporarilyBanned),
 			..CountingPool::new()
 		});
 		let budget = Arc::new(ValidationBudget::new(16, Duration::from_secs(60)));
@@ -1812,5 +1878,44 @@ mod tests {
 			"author_submitAndWatchExtrinsic must exit on disconnect while submit is pending",
 		)
 		.await;
+	}
+
+	#[tokio::test]
+	async fn legacy_author_watch_accepts_named_bytes_parameter() {
+		let client_mock = Arc::new(MockClient::default());
+		let inner = Arc::new(CountingPool::new());
+		let budget = Arc::new(ValidationBudget::new(16, Duration::from_secs(60)));
+		let rpc_pool = Arc::new(RpcTransactionPool::new(Arc::clone(&inner), budget));
+		let (spawner, _live_tasks) = CountingSpawner::new();
+		let executor: sc_rpc::SubscriptionTaskExecutor = Arc::new(CallerSpawner(spawner));
+		let keystore = Arc::new(LocalKeystore::in_memory());
+
+		let mut author = Author::new(
+			Arc::clone(&client_mock),
+			Arc::clone(&rpc_pool),
+			keystore,
+			Arc::clone(&executor),
+		)
+		.into_rpc();
+		bound_watch_extrinsic(&mut author, Arc::clone(&client_mock), rpc_pool, executor).unwrap();
+		let mut module = RpcModule::new(());
+		module.merge(author).unwrap();
+		let server = serve(module).await;
+		let url = format!("ws://{}", server.listen_addrs()[0]);
+
+		let ws_client = WsClientBuilder::default().build(&url).await.unwrap();
+		let mut params = jsonrpsee::core::params::ObjectParams::new();
+		params.insert("bytes", Bytes::from(signed_opaque_xt(7).encode())).unwrap();
+		let mut sub = ws_client
+			.subscribe::<TransactionStatus<H256, H256>, _>(
+				"author_submitAndWatchExtrinsic",
+				params,
+				"author_unwatchExtrinsic",
+			)
+			.await
+			.unwrap();
+
+		assert_eq!(sub.next().await.unwrap().unwrap(), TransactionStatus::Ready);
+		assert_eq!(inner.total_submissions(), 1);
 	}
 }
