@@ -8989,6 +8989,7 @@ dependencies = [
  "parity-scale-codec",
  "prost 0.12.6",
  "prost-build 0.13.5",
+ "qp-header",
  "quickcheck",
  "sc-client-api",
  "sc-consensus",

@@ -11,7 +11,7 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
-use codec::{Codec, Decode, DecodeWithMemTracking, Encode};
+use codec::{Codec, Compact, Decode, DecodeWithMemTracking, Encode, Output};
 use qp_poseidon_core::{
 	hash_to_bytes,
 	serialization::{bytes_to_digest_lossy, bytes_to_felts},
@@ -88,6 +88,70 @@ pub fn max_encoded_digest_size(block_number: u64) -> usize {
 	}
 }
 
+/// Returns `true` if `digest`'s SCALE-encoded length is at most
+/// [`max_encoded_digest_size`]`(block_number)`.
+///
+/// Inspects item sizes without allocating and exits early once the bound is
+/// exceeded, so it is safe to run on unverified peer input before hashing.
+pub fn digest_within_max_size(digest: &Digest, block_number: u64) -> bool {
+	let max_size = max_encoded_digest_size(block_number);
+	let Ok(item_count) = u32::try_from(digest.logs.len()) else {
+		return false;
+	};
+	let mut size = Compact(item_count).encoded_size();
+	if size > max_size || digest.logs.len() > max_size - size {
+		return false;
+	}
+	for item in &digest.logs {
+		size = size.saturating_add(item.encoded_size());
+		if size > max_size {
+			return false;
+		}
+	}
+	true
+}
+
+/// Fixed-width `codec::Output` that captures only the first `DIGEST_LOGS_SIZE`
+/// encoded bytes on the stack, discarding the rest without heap allocation.
+struct DigestWindowOutput {
+	buf: [u8; DIGEST_LOGS_SIZE],
+	written: usize,
+}
+
+impl DigestWindowOutput {
+	fn new() -> Self {
+		Self { buf: [0u8; DIGEST_LOGS_SIZE], written: 0 }
+	}
+
+	fn is_full(&self) -> bool {
+		self.written >= DIGEST_LOGS_SIZE
+	}
+}
+
+impl Output for DigestWindowOutput {
+	fn write(&mut self, bytes: &[u8]) {
+		let remaining = DIGEST_LOGS_SIZE.saturating_sub(self.written);
+		let to_copy = remaining.min(bytes.len());
+		if to_copy > 0 {
+			self.buf[self.written..self.written + to_copy].copy_from_slice(&bytes[..to_copy]);
+			self.written += to_copy;
+		}
+	}
+}
+
+fn encode_digest_window(digest: &Digest) -> [u8; DIGEST_LOGS_SIZE] {
+	let mut out = DigestWindowOutput::new();
+	let count = u32::try_from(digest.logs.len()).expect("digest log count fits in u32");
+	Compact(count).encode_to(&mut out);
+	for item in &digest.logs {
+		if out.is_full() {
+			break;
+		}
+		item.encode_to(&mut out);
+	}
+	out.buf
+}
+
 /// Returns `Ok(())` if `digest` may be imported at `block_number`, or
 /// `Err(encoded_len)` if it is not a permitted commitment-window shape.
 ///
@@ -103,18 +167,19 @@ pub fn max_encoded_digest_size(block_number: u64) -> usize {
 /// not exactly one `RuntimeEnvironmentUpdated` is also rejected, even below
 /// the cutoff.
 pub fn check_digest_commitment_window(digest: &Digest, block_number: u64) -> Result<(), usize> {
-	let encoded_len = digest.encode().len();
+	let encoded_len = digest.encoded_size();
 	if encoded_len == DIGEST_LOGS_SIZE {
 		return Ok(());
 	}
-	let reu_count = digest
-		.logs
-		.iter()
-		.filter(|item| matches!(item, DigestItem::RuntimeEnvironmentUpdated))
-		.count();
-	if reu_count == 1 && encoded_len == DIGEST_LOGS_SIZE + 1 && block_number <= LEGACY_DIGEST_CUTOFF
-	{
-		return Ok(());
+	if encoded_len == DIGEST_LOGS_SIZE + 1 && block_number <= LEGACY_DIGEST_CUTOFF {
+		let reu_count = digest
+			.logs
+			.iter()
+			.filter(|item| matches!(item, DigestItem::RuntimeEnvironmentUpdated))
+			.count();
+		if reu_count == 1 {
+			return Ok(());
+		}
 	}
 	Err(encoded_len)
 }
@@ -326,21 +391,14 @@ where
 			self.zk_tree_root.as_ref().try_into().expect("hash is 32 bytes"),
 		));
 
-		// digest – SCALE encode then pad to the fixed DIGEST_LOGS_SIZE window to
+		// digest – SCALE encode into the fixed DIGEST_LOGS_SIZE window to
 		// match circuit expectation. Bytes past the window are NOT committed by
 		// this hash: an encoded digest longer than the window would let two
-		// distinct headers collide, which is why the import path rejects such
-		// headers outright (see [`check_digest_commitment_window`]).
-		// No assertion here, not even a debug one: generic network code hashes
-		// completely unverified headers long before any consensus check runs
-		// (e.g. block-announce validation in `sc-network-sync` hashes the
-		// announced header on receipt), so `hash()` must accept arbitrary
-		// adversarial input and the saturating copy below is the required
-		// behavior, not a backstop.
-		let digest_encoded = self.digest.encode();
-		let mut digest_padded = [0u8; DIGEST_LOGS_SIZE];
-		let copy_len = digest_encoded.len().min(DIGEST_LOGS_SIZE);
-		digest_padded[..copy_len].copy_from_slice(&digest_encoded[..copy_len]);
+		// distinct headers collide, which is why network sync and import reject
+		// oversized digests (see `digest_within_max_size` and
+		// `check_digest_commitment_window`). Keep `hash()` infallible and
+		// bounded without allocating the full digest even on adversarial input.
+		let digest_padded = encode_digest_window(&self.digest);
 
 		// injective encoding (4 bytes/felt + terminator)
 		felts.extend(bytes_to_felts(&digest_padded));
@@ -642,5 +700,46 @@ mod tests {
 		let digest = Digest::default();
 		assert!(digest.encode().len() < DIGEST_LOGS_SIZE);
 		assert_eq!(check_digest_commitment_window(&digest, 1), Err(digest.encode().len()));
+	}
+
+	#[test]
+	fn digest_within_max_size_enforces_height_bounds() {
+		assert!(digest_within_max_size(&Digest::default(), 0));
+		assert!(digest_within_max_size(&canonical_pow_digest(), 1));
+		assert!(digest_within_max_size(&canonical_pow_digest(), LEGACY_DIGEST_CUTOFF + 1));
+
+		let mut legacy = canonical_pow_digest();
+		legacy.logs.insert(1, DigestItem::RuntimeEnvironmentUpdated);
+		assert_eq!(legacy.encode().len(), DIGEST_LOGS_SIZE + 1);
+		assert!(digest_within_max_size(&legacy, LEGACY_DIGEST_CUTOFF));
+		assert!(!digest_within_max_size(&legacy, LEGACY_DIGEST_CUTOFF + 1));
+
+		let large_single_item = Digest { logs: vec![DigestItem::Other(vec![0x41; 900 * 1024])] };
+		assert!(!digest_within_max_size(&large_single_item, 1));
+
+		let many_items = Digest { logs: vec![DigestItem::RuntimeEnvironmentUpdated; 500] };
+		assert!(!digest_within_max_size(&many_items, 1));
+	}
+
+	#[test]
+	fn encode_digest_window_matches_truncated_scale_encoding() {
+		let mut legacy = canonical_pow_digest();
+		legacy.logs.insert(1, DigestItem::RuntimeEnvironmentUpdated);
+
+		let cases = [
+			Digest::default(),
+			canonical_pow_digest(),
+			legacy,
+			Digest { logs: vec![DigestItem::Other(vec![0x41; 900 * 1024])] },
+			Digest { logs: vec![DigestItem::RuntimeEnvironmentUpdated; 500] },
+		];
+
+		for digest in cases {
+			let full = digest.encode();
+			let mut expected = [0u8; DIGEST_LOGS_SIZE];
+			let copy_len = full.len().min(DIGEST_LOGS_SIZE);
+			expected[..copy_len].copy_from_slice(&full[..copy_len]);
+			assert_eq!(encode_digest_window(&digest), expected);
+		}
 	}
 }

@@ -461,8 +461,6 @@ where
 		peer_id: PeerId,
 		announce: BlockAnnounce<B::Header>,
 	) {
-		let hash = announce.header.hash();
-
 		let peer = match self.peers.get_mut(&peer_id) {
 			Some(p) => p,
 			None => {
@@ -474,6 +472,20 @@ where
 				return;
 			},
 		};
+
+		if !crate::header_digest_within_max_size(&announce.header) {
+			log::debug!(
+				target: LOG_TARGET,
+				"Rejecting block announce (#{}) from {peer_id}: digest exceeds maximum allowed size",
+				announce.header.number(),
+			);
+			self.network_service
+				.disconnect_peer(peer_id, self.block_announce_protocol_name.clone());
+			self.network_service.report_peer(peer_id, rep::BAD_BLOCK_ANNOUNCEMENT);
+			return;
+		}
+
+		let hash = announce.header.hash();
 		peer.known_blocks.insert(hash);
 
 		if peer.info.roles.is_full() {

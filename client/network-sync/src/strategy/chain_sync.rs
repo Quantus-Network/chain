@@ -504,6 +504,15 @@ where
 		announce: &BlockAnnounce<B::Header>,
 	) -> Option<(B::Hash, NumberFor<B>)> {
 		let number = *announce.header.number();
+		if !crate::header_digest_within_max_size(&announce.header) {
+			debug!(
+				target: LOG_TARGET,
+				"Rejecting block announce (#{number}) from {peer_id}: digest exceeds maximum allowed size",
+			);
+			self.actions.push(SyncingAction::DropPeer(BadPeer(peer_id, rep::BAD_BLOCK)));
+			return None;
+		}
+
 		let hash = announce.header.hash();
 		let parent_status =
 			self.block_status(announce.header.parent_hash()).unwrap_or(BlockStatus::Unknown);
@@ -2709,7 +2718,7 @@ pub fn validate_blocks<Block: BlockT>(
 	peer_id: &PeerId,
 	request: Option<BlockRequest<Block>>,
 ) -> Result<Option<NumberFor<Block>>, BadPeer> {
-	if let Some(request) = request {
+	if let Some(request) = &request {
 		if Some(blocks.len() as _) > request.max {
 			debug!(
 				target: LOG_TARGET,
@@ -2721,7 +2730,22 @@ pub fn validate_blocks<Block: BlockT>(
 
 			return Err(BadPeer(*peer_id, rep::NOT_REQUESTED));
 		}
+	}
 
+	for b in blocks {
+		if let Some(header) = &b.header {
+			if !crate::header_digest_within_max_size(header) {
+				debug!(
+					target: LOG_TARGET,
+					"Bad header received from {peer_id}: digest for block #{} exceeds maximum allowed size",
+					header.number(),
+				);
+				return Err(BadPeer(*peer_id, rep::BAD_BLOCK));
+			}
+		}
+	}
+
+	if let Some(request) = request {
 		let block_header =
 			if request.direction == Direction::Descending { blocks.last() } else { blocks.first() }
 				.and_then(|b| b.header.as_ref());
@@ -4655,5 +4679,94 @@ pub(crate) mod security_tests {
 
 		sync.on_request_failed(&peer, &RequestFailure::Network(OutboundFailure::Timeout));
 		assert_eq!(requested_block_counts(&sync.block_requests()), vec![32]);
+	}
+
+	#[test]
+	fn block_announce_with_oversized_digest_is_rejected() {
+		let mut sync = chain_sync(GenesisClient::new(), 1);
+		let peer = PeerId::random();
+		sync.add_peer(peer, sync.client.genesis.hash(), 0);
+		sync.actions.clear();
+
+		let oversized = <<TestBlock as BlockT>::Header as HeaderT>::new(
+			1,
+			Default::default(),
+			Default::default(),
+			sync.client.genesis.hash(),
+			sp_runtime::Digest {
+				logs: vec![sp_runtime::DigestItem::Other(vec![
+					0x41;
+					qp_header::MAX_ENCODED_DIGEST_SIZE
+				])],
+			},
+		);
+		let announce = BlockAnnounce { header: oversized, state: None, data: None };
+
+		assert_eq!(sync.on_validated_block_announce(true, peer, &announce), None);
+		assert_eq!(sync.peers[&peer].best_number, 0);
+		assert_eq!(sync.client.block_status_calls.load(Ordering::Relaxed), 0);
+		assert!(sync.actions.iter().any(|action| matches!(
+			action,
+			SyncingAction::DropPeer(BadPeer(p, change)) if *p == peer && *change == rep::BAD_BLOCK
+		)));
+	}
+
+	#[test]
+	fn validate_blocks_rejects_oversized_digest() {
+		let peer = PeerId::random();
+		let oversized = <<TestBlock as BlockT>::Header as HeaderT>::new(
+			1,
+			Default::default(),
+			Default::default(),
+			H256::zero(),
+			sp_runtime::Digest {
+				logs: vec![sp_runtime::DigestItem::Other(vec![
+					0x41;
+					qp_header::MAX_ENCODED_DIGEST_SIZE
+				])],
+			},
+		);
+		let blocks = vec![BlockData::<TestBlock> {
+			hash: H256::zero(),
+			header: Some(oversized),
+			body: None,
+			indexed_body: None,
+			receipt: None,
+			message_queue: None,
+			justification: None,
+			justifications: None,
+		}];
+
+		assert_eq!(validate_blocks(&blocks, &peer, None), Err(BadPeer(peer, rep::BAD_BLOCK)));
+
+		// Above the legacy cutoff, even a 111-byte digest is rejected.
+		let above_cutoff = <<TestBlock as BlockT>::Header as HeaderT>::new(
+			qp_header::LEGACY_DIGEST_CUTOFF + 1,
+			Default::default(),
+			Default::default(),
+			H256::zero(),
+			sp_runtime::Digest {
+				logs: vec![
+					sp_runtime::DigestItem::PreRuntime([112, 111, 119, 95], vec![0u8; 32]),
+					sp_runtime::DigestItem::RuntimeEnvironmentUpdated,
+					sp_runtime::DigestItem::Seal([112, 111, 119, 95], vec![0u8; 64]),
+				],
+			},
+		);
+		let legacy_blocks = vec![BlockData::<TestBlock> {
+			hash: H256::zero(),
+			header: Some(above_cutoff),
+			body: None,
+			indexed_body: None,
+			receipt: None,
+			message_queue: None,
+			justification: None,
+			justifications: None,
+		}];
+
+		assert_eq!(
+			validate_blocks(&legacy_blocks, &peer, None),
+			Err(BadPeer(peer, rep::BAD_BLOCK))
+		);
 	}
 }

@@ -68,6 +68,10 @@ version = "0.17.7"
 [dependencies.prost]
 version = "0.12.4"
 
+[dependencies.qp-header]
+default-features = true
+path = "../../primitives/header"
+
 [dependencies.sc-client-api]
 default-features = true
 version = "44.0.0"

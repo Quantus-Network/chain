@@ -52,3 +52,11 @@ pub fn set_block_request_timeout(timeout: Duration) {
 pub(crate) fn block_request_timeout() -> Duration {
 	BLOCK_REQUEST_TIMEOUT.get().copied().unwrap_or(Duration::from_secs(30))
 }
+
+/// Returns `true` if `header`'s SCALE-encoded digest fits within the maximum
+/// allowed commitment window for its block height.
+pub(crate) fn header_digest_within_max_size<H: sp_runtime::traits::Header>(header: &H) -> bool {
+	use sp_runtime::traits::SaturatedConversion;
+	let block_number = (*header.number()).saturated_into::<u64>();
+	qp_header::digest_within_max_size(header.digest(), block_number)
+}
