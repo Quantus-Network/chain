@@ -10,7 +10,24 @@ use http_body::Body as _;
 use http_body_util::BodyExt as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio_util::compat::TokioAsyncReadCompatExt;
+
+async fn try_connect_ws(
+	addr: std::net::SocketAddr,
+) -> Option<(
+	soketto::Sender<BufReader<BufWriter<tokio_util::compat::Compat<TcpStream>>>>,
+	soketto::Receiver<BufReader<BufWriter<tokio_util::compat::Compat<TcpStream>>>>,
+)> {
+	let stream = TcpStream::connect(addr).await.ok()?;
+	let io = BufReader::new(BufWriter::new(stream.compat()));
+	let host = addr.to_string();
+	let mut client = soketto::handshake::Client::new(io, &host, "/");
+	match client.handshake().await.ok()? {
+		soketto::handshake::ServerResponse::Accepted { .. } => Some(client.into_builder().finish()),
+		_ => None,
+	}
+}
 
 async fn connect_ws(
 	addr: std::net::SocketAddr,
@@ -18,14 +35,7 @@ async fn connect_ws(
 	soketto::Sender<BufReader<BufWriter<tokio_util::compat::Compat<TcpStream>>>>,
 	soketto::Receiver<BufReader<BufWriter<tokio_util::compat::Compat<TcpStream>>>>,
 ) {
-	let stream = TcpStream::connect(addr).await.unwrap();
-	let io = BufReader::new(BufWriter::new(stream.compat()));
-	let host = addr.to_string();
-	let mut client = soketto::handshake::Client::new(io, &host, "/");
-	match client.handshake().await.unwrap() {
-		soketto::handshake::ServerResponse::Accepted { .. } => client.into_builder().finish(),
-		other => panic!("unexpected handshake response: {other:?}"),
-	}
+	try_connect_ws(addr).await.expect("expected accepted WebSocket handshake")
 }
 
 #[tokio::test]
@@ -217,6 +227,214 @@ async fn ws_stalled_non_reading_client_closes_after_inactive_limit() {
 }
 
 #[tokio::test]
+async fn ws_inactivity_timeout_fires_while_all_call_permits_are_occupied() {
+	let entered = Arc::new(AtomicUsize::new(0));
+	let release = Arc::new(Notify::new());
+
+	let mut module = RpcModule::new(());
+	let entered_clone = entered.clone();
+	let release_clone = release.clone();
+	module
+		.register_async_method("hold", move |_, _, _| {
+			let entered = entered_clone.clone();
+			let release = release_clone.clone();
+			async move {
+				entered.fetch_add(1, Ordering::SeqCst);
+				release.notified().await;
+				"ok"
+			}
+		})
+		.unwrap();
+
+	let server = ServerBuilder::default()
+		.max_connections(1)
+		.enable_ws_ping(
+			PingConfig::new()
+				.ping_interval(Duration::from_millis(50))
+				.inactive_limit(Duration::from_millis(100))
+				.max_failures(1),
+		)
+		.build("127.0.0.1:0")
+		.await
+		.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let (mut tx1, rx1) = connect_ws(addr).await;
+	for id in 0..MAX_IN_FLIGHT_CALLS_PER_CONN {
+		let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"hold"}}"#);
+		tx1.send_text(req).await.unwrap();
+	}
+	tx1.flush().await.unwrap();
+
+	tokio::time::timeout(Duration::from_secs(2), async {
+		while entered.load(Ordering::SeqCst) < MAX_IN_FLIGHT_CALLS_PER_CONN {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("all call permits should be occupied");
+
+	// Client 1 sends no pongs; the connection must expire and free the single slot.
+	let client2 = tokio::time::timeout(Duration::from_secs(2), async {
+		loop {
+			if let Some(conn) = try_connect_ws(addr).await {
+				break conn;
+			}
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+	})
+	.await
+	.expect("timed-out saturated connection should release its slot");
+
+	release.notify_waiters();
+	drop(client2);
+	drop((tx1, rx1));
+	handle.stop().unwrap();
+	handle.stopped().await;
+}
+
+#[tokio::test]
+async fn ws_disconnect_releases_slot_while_all_call_permits_are_occupied() {
+	let entered = Arc::new(AtomicUsize::new(0));
+	let release = Arc::new(Notify::new());
+
+	let mut module = RpcModule::new(());
+	let entered_clone = entered.clone();
+	let release_clone = release.clone();
+	module
+		.register_async_method("hold", move |_, _, _| {
+			let entered = entered_clone.clone();
+			let release = release_clone.clone();
+			async move {
+				entered.fetch_add(1, Ordering::SeqCst);
+				release.notified().await;
+				"ok"
+			}
+		})
+		.unwrap();
+
+	let server = ServerBuilder::default().max_connections(1).build("127.0.0.1:0").await.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let (mut tx1, rx1) = connect_ws(addr).await;
+	for id in 0..MAX_IN_FLIGHT_CALLS_PER_CONN {
+		let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"hold"}}"#);
+		tx1.send_text(req).await.unwrap();
+	}
+	tx1.flush().await.unwrap();
+
+	tokio::time::timeout(Duration::from_secs(2), async {
+		while entered.load(Ordering::SeqCst) < MAX_IN_FLIGHT_CALLS_PER_CONN {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("all call permits should be occupied");
+
+	drop((tx1, rx1));
+
+	// Even with pings disabled and handlers still blocked, disconnect must free the slot.
+	let client2 = tokio::time::timeout(Duration::from_secs(2), async {
+		loop {
+			if let Some(conn) = try_connect_ws(addr).await {
+				break conn;
+			}
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+	})
+	.await
+	.expect("disconnected saturated client should release its slot");
+
+	release.notify_waiters();
+	drop(client2);
+	handle.stop().unwrap();
+	handle.stopped().await;
+}
+
+#[tokio::test]
+async fn ws_inactivity_timeout_fires_during_outbound_backpressure() {
+	let payload = Arc::new("c".repeat(512 * 1024));
+	let mut module = RpcModule::new(());
+	module.register_method("big_reply", move |_, _, _| (*payload).clone()).unwrap();
+
+	let server = ServerBuilder::default()
+		.max_connections(1)
+		.max_response_body_size(1024 * 1024)
+		.set_message_buffer_capacity(64)
+		.enable_ws_ping(
+			PingConfig::new()
+				.ping_interval(Duration::from_millis(50))
+				.inactive_limit(Duration::from_millis(100))
+				.max_failures(1),
+		)
+		.build("127.0.0.1:0")
+		.await
+		.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let (mut tx1, rx1) = connect_ws(addr).await;
+	for id in 0..80 {
+		let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"big_reply"}}"#);
+		if tx1.send_text(req).await.is_err() {
+			break;
+		}
+	}
+	let _ = tx1.flush().await;
+
+	let client2 = tokio::time::timeout(Duration::from_secs(2), async {
+		loop {
+			if let Some(conn) = try_connect_ws(addr).await {
+				break conn;
+			}
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+	})
+	.await
+	.expect("backpressured silent client should expire and free its slot");
+
+	drop(client2);
+	drop((tx1, rx1));
+	handle.stop().unwrap();
+	handle.stopped().await;
+}
+
+#[tokio::test]
+async fn ws_stop_completes_while_backpressured_with_pings_disabled() {
+	let payload = Arc::new("d".repeat(512 * 1024));
+	let mut module = RpcModule::new(());
+	module.register_method("big_reply", move |_, _, _| (*payload).clone()).unwrap();
+
+	let server = ServerBuilder::default()
+		.max_response_body_size(1024 * 1024)
+		.set_message_buffer_capacity(64)
+		.build("127.0.0.1:0")
+		.await
+		.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let (mut tx, rx) = connect_ws(addr).await;
+	for id in 0..80 {
+		let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"big_reply"}}"#);
+		if tx.send_text(req).await.is_err() {
+			break;
+		}
+	}
+	let _ = tx.flush().await;
+
+	tokio::time::sleep(Duration::from_millis(250)).await;
+
+	handle.stop().unwrap();
+	let stopped = tokio::time::timeout(Duration::from_secs(7), handle.stopped()).await;
+	assert!(stopped.is_ok(), "server shutdown should not hang on a backpressured non-reading client");
+
+	drop((tx, rx));
+}
+
+#[tokio::test]
 async fn http_response_holds_connection_permit_until_chunks_are_drained() {
 	let guard = ConnectionGuard::new(1);
 	let permit = guard.try_acquire().unwrap();
@@ -225,25 +443,32 @@ async fn http_response_holds_connection_permit_until_chunks_are_drained() {
 	let (stop_handle, _server_handle) = crate::stop_channel();
 	let conn = ConnectionState::new(stop_handle, 1, permit);
 
-	let body_size = 256 * 1024;
+	let body_size = 256 * 1024 + 36;
 	let response = HttpResponse::new(HttpBody::from("x".repeat(body_size)));
 	let mut guarded = attach_connection_guard(response, conn).into_body();
 
 	assert_eq!(guarded.size_hint().exact(), Some(body_size as u64));
 	assert!(!guarded.is_end_stream());
 
-	// Polling the first 64 KiB chunk must leave the connection permit held.
+	// Polling the first 64 KiB chunk must leave the connection permit held and update size_hint.
 	let first = guarded.frame().await.unwrap().unwrap().into_data().unwrap();
 	assert_eq!(first.len(), 64 * 1024);
+	let mut remaining = body_size - first.len();
+	assert_eq!(guarded.size_hint().exact(), Some(remaining as u64));
 	assert!(!guarded.is_end_stream());
 	assert_eq!(guard.available_connections(), 0);
 
-	// Drain remaining chunks and drop the body to release the permit.
+	// Drain remaining chunks, checking size_hint after every chunk, then drop to release permit.
 	let mut total = first.len();
 	while let Some(frame) = guarded.frame().await {
-		total += frame.unwrap().into_data().unwrap().len();
+		let len = frame.unwrap().into_data().unwrap().len();
+		total += len;
+		remaining -= len;
+		assert_eq!(guarded.size_hint().exact(), Some(remaining as u64));
 	}
 	assert_eq!(total, body_size);
+	assert_eq!(remaining, 0);
+	assert!(guarded.is_end_stream());
 	drop(guarded);
 	assert_eq!(guard.available_connections(), 1);
 }

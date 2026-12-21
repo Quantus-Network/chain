@@ -8,7 +8,6 @@ use crate::server::{handle_rpc_call, ConnectionState, ServerConfig};
 use crate::utils::MAX_IN_FLIGHT_CALLS_PER_CONN;
 use crate::{HttpBody, HttpRequest, HttpResponse, PingConfig, LOG_TARGET};
 
-use futures_util::future::Either;
 use futures_util::io::{BufReader, BufWriter};
 use futures_util::{Future, StreamExt, TryStreamExt};
 use hyper::upgrade::Upgraded;
@@ -20,7 +19,7 @@ use soketto::connection::Error as SokettoError;
 use soketto::data::ByteSlice125;
 
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
-use tokio::time::{interval, interval_at};
+use tokio::time::{interval, interval_at, MissedTickBehavior};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
@@ -94,22 +93,22 @@ where
 	let (backpressured_tx, mut backpressured_rx) = watch::channel(false);
 
 	// Spawn another task that sends out the responses on the Websocket.
-	let send_task_handle = tokio::spawn(send_task(
+	let send_task_handle = tokio::spawn(send_task(SendTaskParams {
 		rx,
 		ws_sender,
 		ping_config,
-		conn_rx,
-		message_buffer_capacity as usize,
-		max_response_body_size as usize,
+		server_stopped: conn.stop_handle.clone().shutdown(),
+		stop: conn_rx,
+		max_buffered_messages: message_buffer_capacity as usize,
+		max_buffered_bytes: max_response_body_size as usize,
 		backpressured_tx,
-	));
+	}));
 
 	let max_in_flight = (message_buffer_capacity as usize).clamp(1, MAX_IN_FLIGHT_CALLS_PER_CONN);
 	let in_flight = Arc::new(Semaphore::new(max_in_flight));
 
 	let stopped = conn.stop_handle.clone().shutdown();
 	let rpc_service = Arc::new(rpc_service);
-	let mut missed_pings = 0;
 
 	tokio::pin!(stopped);
 
@@ -127,15 +126,21 @@ where
 	.fuse();
 
 	tokio::pin!(ws_stream);
+	let mut monitor = ReadMonitor::new(ws_stream, ping_config);
 
 	let result = loop {
-		let permit = match wait_for_read_capacity(&in_flight, &sink, &mut backpressured_rx, &mut stopped).await {
-			ReadCapacity::Ready(permit) => permit,
-			ReadCapacity::ConnectionClosed => break Ok(Shutdown::ConnectionClosed),
-			ReadCapacity::Stopped => break Ok(Shutdown::Stopped),
-		};
+		let permit =
+			match wait_for_read_capacity(&in_flight, &sink, &mut backpressured_rx, &mut stopped, &mut monitor).await {
+				ReadCapacity::Ready(permit) => permit,
+				ReadCapacity::ConnectionClosed => break Ok(Shutdown::ConnectionClosed),
+				ReadCapacity::Stopped => break Ok(Shutdown::Stopped),
+				ReadCapacity::Err(err) => {
+					tracing::debug!(target: LOG_TARGET, "WS error: {}; terminate connection: {}", err, conn.conn_id);
+					break Err(err);
+				}
+			};
 
-		let data = match try_recv(&mut ws_stream, &mut stopped, ping_config, &mut missed_pings).await {
+		let data = match try_recv(&sink, &mut stopped, &mut monitor).await {
 			Receive::ConnectionClosed => break Ok(Shutdown::ConnectionClosed),
 			Receive::Stopped => break Ok(Shutdown::Stopped),
 			Receive::Ok(data) => data,
@@ -222,7 +227,7 @@ where
 	// **NOTE** Do not return early in this function. This `await` needs to run to guarantee
 	// proper drop behaviour.
 	drop(rpc_service);
-	graceful_shutdown(result, pending_calls_completed, ws_stream, conn_tx, send_task_handle).await;
+	graceful_shutdown(result, pending_calls_completed, monitor.ws_stream, conn_tx, send_task_handle).await;
 
 	drop(conn);
 
@@ -231,57 +236,132 @@ where
 	}
 }
 
+struct ReadMonitor<T> {
+	ws_stream: T,
+	inactivity_check: IntervalStream,
+	ping_config: Option<PingConfig>,
+	last_active: Instant,
+	missed_pings: usize,
+	pending_frame: Option<Result<Vec<u8>, SokettoError>>,
+}
+
+impl<T> ReadMonitor<T> {
+	fn new(ws_stream: T, ping_config: Option<PingConfig>) -> Self {
+		let inactivity_check = match ping_config {
+			Some(p) => {
+				let mut ticker = interval_at(tokio::time::Instant::now() + p.ping_interval, p.ping_interval);
+				ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+				IntervalStream::new(ticker)
+			}
+			None => IntervalStream::pending(),
+		};
+
+		Self {
+			ws_stream,
+			inactivity_check,
+			ping_config,
+			last_active: Instant::now(),
+			missed_pings: 0,
+			pending_frame: None,
+		}
+	}
+
+	fn inactivity_exceeded(&mut self) -> bool {
+		let Some(p) = self.ping_config else {
+			return false;
+		};
+		if self.last_active.elapsed() > p.inactive_limit {
+			self.missed_pings += 1;
+
+			if self.missed_pings >= p.max_failures {
+				tracing::debug!(
+					target: LOG_TARGET,
+					"WS ping/pong inactivity limit `{}` exceeded; closing connection",
+					p.max_failures,
+				);
+				return true;
+			}
+		}
+		false
+	}
+}
+
 enum ReadCapacity {
 	Ready(OwnedSemaphorePermit),
 	ConnectionClosed,
 	Stopped,
+	Err(SokettoError),
 }
 
-async fn wait_for_read_capacity<S>(
+async fn acquire_read_capacity(
 	in_flight: &Arc<Semaphore>,
 	sink: &MethodSink,
 	backpressured: &mut watch::Receiver<bool>,
-	stopped: &mut S,
-) -> ReadCapacity
-where
-	S: Future<Output = ()> + Unpin,
-{
+) -> Option<OwnedSemaphorePermit> {
 	let permit = tokio::select! {
 		biased;
-		_ = &mut *stopped => return ReadCapacity::Stopped,
-		_ = sink.closed() => return ReadCapacity::ConnectionClosed,
-		res = in_flight.clone().acquire_owned() => match res {
-			Ok(permit) => permit,
-			Err(_) => return ReadCapacity::ConnectionClosed,
-		},
+		_ = sink.closed() => return None,
+		res = in_flight.clone().acquire_owned() => res.ok()?,
 	};
 
 	loop {
 		if *backpressured.borrow_and_update() {
-			tokio::select! {
-				biased;
-				_ = &mut *stopped => return ReadCapacity::Stopped,
-				res = backpressured.changed() => {
-					if res.is_err() {
-						return ReadCapacity::ConnectionClosed;
-					}
-				}
+			if backpressured.changed().await.is_err() {
+				return None;
 			}
 			continue;
 		}
 
-		tokio::select! {
-			biased;
-			_ = &mut *stopped => return ReadCapacity::Stopped,
-			res = sink.has_capacity() => {
-				if res.is_err() {
-					return ReadCapacity::ConnectionClosed;
-				}
-			}
+		if sink.has_capacity().await.is_err() {
+			return None;
 		}
 
 		if !*backpressured.borrow_and_update() {
-			return ReadCapacity::Ready(permit);
+			return Some(permit);
+		}
+	}
+}
+
+async fn wait_for_read_capacity<T, S>(
+	in_flight: &Arc<Semaphore>,
+	sink: &MethodSink,
+	backpressured: &mut watch::Receiver<bool>,
+	stopped: &mut S,
+	monitor: &mut ReadMonitor<T>,
+) -> ReadCapacity
+where
+	S: Future<Output = ()> + Unpin,
+	T: StreamExt<Item = Result<Incoming, SokettoError>> + Unpin,
+{
+	let capacity_fut = acquire_read_capacity(in_flight, sink, backpressured);
+	tokio::pin!(capacity_fut);
+
+	loop {
+		tokio::select! {
+			biased;
+			_ = &mut *stopped => return ReadCapacity::Stopped,
+			maybe_permit = &mut capacity_fut => match maybe_permit {
+				Some(permit) => return ReadCapacity::Ready(permit),
+				None => return ReadCapacity::ConnectionClosed,
+			},
+			item = monitor.ws_stream.next(), if monitor.pending_frame.is_none() => match item {
+				None | Some(Err(SokettoError::Closed)) => return ReadCapacity::ConnectionClosed,
+				Some(Ok(Incoming::Pong)) => {
+					monitor.last_active = Instant::now();
+				}
+				Some(Ok(Incoming::Data(data))) => {
+					monitor.pending_frame = Some(Ok(data));
+				}
+				Some(Err(err @ SokettoError::MessageTooLarge { .. })) => {
+					monitor.pending_frame = Some(Err(err));
+				}
+				Some(Err(err)) => return ReadCapacity::Err(err),
+			},
+			_ = monitor.inactivity_check.next(), if monitor.ping_config.is_some() => {
+				if monitor.inactivity_exceeded() {
+					return ReadCapacity::ConnectionClosed;
+				}
+			}
 		}
 	}
 }
@@ -304,23 +384,62 @@ fn update_backpressure(
 	});
 }
 
-/// A task that waits for new messages via the `rx` handoff channel and sends them out on the
-/// WebSocket, buffering at most `max_buffered_messages` messages and `max_buffered_bytes` bytes.
-async fn send_task(
-	mut rx: mpsc::Receiver<String>,
-	mut ws_sender: Sender,
+enum SendTaskShutdown {
+	Drain,
+	Abort,
+}
+
+struct SendTaskParams<S> {
+	rx: mpsc::Receiver<String>,
+	ws_sender: Sender,
 	ping_config: Option<PingConfig>,
-	mut stop: oneshot::Receiver<()>,
+	server_stopped: S,
+	stop: oneshot::Receiver<SendTaskShutdown>,
 	max_buffered_messages: usize,
 	max_buffered_bytes: usize,
 	backpressured_tx: watch::Sender<bool>,
-) {
+}
+
+fn compute_write_deadline(
+	stall_timeout: Option<Duration>,
+	shutdown_deadline: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+	let stall_deadline = stall_timeout.map(|d| tokio::time::Instant::now() + d);
+	match (stall_deadline, shutdown_deadline) {
+		(Some(a), Some(b)) => Some(a.min(b)),
+		(Some(a), None) => Some(a),
+		(None, Some(b)) => Some(b),
+		(None, None) => None,
+	}
+}
+
+/// A task that waits for new messages via the `rx` handoff channel and sends them out on the
+/// WebSocket, buffering at most `max_buffered_messages` messages and `max_buffered_bytes` bytes.
+async fn send_task<S>(params: SendTaskParams<S>)
+where
+	S: Future<Output = ()> + Send,
+{
+	let SendTaskParams {
+		mut rx,
+		mut ws_sender,
+		ping_config,
+		server_stopped,
+		mut stop,
+		max_buffered_messages,
+		max_buffered_bytes,
+		backpressured_tx,
+	} = params;
+
 	let ping_interval = match ping_config {
 		None => IntervalStream::pending(),
 		// NOTE: we are emitted a tick here immediately to sync
 		// with how the receive task work because it starts measuring the pong
 		// when it starts up.
-		Some(p) => IntervalStream::new(interval(p.ping_interval)),
+		Some(p) => {
+			let mut ticker = interval(p.ping_interval);
+			ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+			IntervalStream::new(ticker)
+		}
 	};
 	let stall_timeout = ping_config.map(|p| p.inactive_limit.max(p.ping_interval));
 	let max_buffered_messages = max_buffered_messages.max(1);
@@ -329,16 +448,18 @@ async fn send_task(
 	let mut queue: VecDeque<String> = VecDeque::new();
 	let mut buffered_bytes: usize = 0;
 	let mut rx_closed = false;
-	let mut stop_received = false;
+	let mut drain_requested = false;
+	let mut server_stopped_fired = false;
+	let mut shutdown_deadline: Option<tokio::time::Instant> = None;
 	let mut clean_close = true;
 
-	tokio::pin!(ping_interval);
+	tokio::pin!(ping_interval, server_stopped);
 
 	'outer: loop {
 		let next_message = if let Some(queued) = queue.pop_front() {
 			update_backpressure(&backpressured_tx, queue.len(), buffered_bytes, max_buffered_messages, max_buffered_bytes);
 			queued
-		} else if stop_received {
+		} else if drain_requested {
 			match rx.try_recv() {
 				Ok(message) => {
 					buffered_bytes = buffered_bytes.saturating_add(message.len());
@@ -352,6 +473,22 @@ async fn send_task(
 			loop {
 				tokio::select! {
 					biased;
+					res = &mut stop => match res {
+						Ok(SendTaskShutdown::Abort) => {
+							clean_close = false;
+							break 'outer;
+						}
+						Ok(SendTaskShutdown::Drain) | Err(_) => {
+							drain_requested = true;
+							shutdown_deadline
+								.get_or_insert_with(|| tokio::time::Instant::now() + POST_STOP_DRAIN_TIMEOUT);
+							if let Ok(message) = rx.try_recv() {
+								buffered_bytes = buffered_bytes.saturating_add(message.len());
+								break message;
+							}
+							break 'outer;
+						}
+					},
 					msg = rx.recv() => match msg {
 						Some(message) => {
 							buffered_bytes = buffered_bytes.saturating_add(message.len());
@@ -364,67 +501,93 @@ async fn send_task(
 							);
 							break message;
 						}
-						None => {
-							rx_closed = true;
-							break 'outer;
-						}
+						None => break 'outer,
 					},
+					_ = &mut server_stopped, if !server_stopped_fired => {
+						server_stopped_fired = true;
+						shutdown_deadline
+							.get_or_insert_with(|| tokio::time::Instant::now() + POST_STOP_DRAIN_TIMEOUT);
+					}
 					_ = ping_interval.next(), if ping_config.is_some() => {
 						let ping_fut = send_ping(&mut ws_sender);
-						let stall_sleep = tokio::time::sleep(stall_timeout.unwrap_or(POST_STOP_DRAIN_TIMEOUT));
+						let write_deadline = compute_write_deadline(stall_timeout, shutdown_deadline)
+							.unwrap_or_else(|| tokio::time::Instant::now() + POST_STOP_DRAIN_TIMEOUT);
+						let stall_sleep = tokio::time::sleep_until(write_deadline);
 						tokio::pin!(ping_fut, stall_sleep);
 
-						tokio::select! {
-							res = &mut ping_fut => {
-								if let Err(err) = res {
-									tracing::debug!(target: LOG_TARGET, "WS send ping error: {}", err);
+						loop {
+							tokio::select! {
+								biased;
+								_ = &mut stop => {
+									clean_close = false;
+									break 'outer;
+								}
+								res = &mut ping_fut => {
+									if let Err(err) = res {
+										tracing::debug!(target: LOG_TARGET, "WS send ping error: {}", err);
+										clean_close = false;
+										break 'outer;
+									}
+									break;
+								}
+								_ = &mut server_stopped, if !server_stopped_fired => {
+									server_stopped_fired = true;
+									let deadline = *shutdown_deadline.get_or_insert_with(|| {
+										tokio::time::Instant::now() + POST_STOP_DRAIN_TIMEOUT
+									});
+									if deadline < stall_sleep.deadline() {
+										stall_sleep.as_mut().reset(deadline);
+									}
+								}
+								_ = &mut stall_sleep => {
+									tracing::debug!(target: LOG_TARGET, "WS ping stalled past deadline; closing connection");
 									clean_close = false;
 									break 'outer;
 								}
 							}
-							_ = &mut stall_sleep, if stall_timeout.is_some() => {
-								tracing::debug!(target: LOG_TARGET, "WS ping stalled past inactivity limit; closing connection");
-								clean_close = false;
-								break 'outer;
-							}
-							_ = &mut stop => {
-								clean_close = false;
-								break 'outer;
-							}
 						}
-					}
-					_ = &mut stop => {
-						stop_received = true;
-						if let Ok(message) = rx.try_recv() {
-							buffered_bytes = buffered_bytes.saturating_add(message.len());
-							break message;
-						}
-						break 'outer;
 					}
 				}
 			}
 		};
 
+		if shutdown_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+			clean_close = false;
+			break 'outer;
+		}
+
 		let message_len = next_message.len();
 		let send_fut = send_message(&mut ws_sender, next_message);
-		let active_timeout = match (stall_timeout, stop_received) {
-			(Some(stall), true) => Some(stall.min(POST_STOP_DRAIN_TIMEOUT)),
-			(Some(stall), false) => Some(stall),
-			(None, true) => Some(POST_STOP_DRAIN_TIMEOUT),
-			(None, false) => None,
-		};
-		let stall_sleep = tokio::time::sleep(active_timeout.unwrap_or(POST_STOP_DRAIN_TIMEOUT));
+		let write_deadline = compute_write_deadline(stall_timeout, shutdown_deadline);
+		let stall_sleep = tokio::time::sleep_until(
+			write_deadline.unwrap_or_else(|| tokio::time::Instant::now() + POST_STOP_DRAIN_TIMEOUT),
+		);
+		let mut timeout_enabled = write_deadline.is_some();
 		tokio::pin!(send_fut, stall_sleep);
-		let mut timeout_enabled = active_timeout.is_some();
 
 		loop {
 			let can_buffer = !rx_closed
-				&& !stop_received
+				&& !drain_requested
 				&& queue.len() < max_buffered_messages
 				&& buffered_bytes < max_buffered_bytes;
 
 			tokio::select! {
 				biased;
+				res = &mut stop, if !drain_requested => match res {
+					Ok(SendTaskShutdown::Abort) => {
+						clean_close = false;
+						break 'outer;
+					}
+					Ok(SendTaskShutdown::Drain) | Err(_) => {
+						drain_requested = true;
+						let deadline = *shutdown_deadline
+							.get_or_insert_with(|| tokio::time::Instant::now() + POST_STOP_DRAIN_TIMEOUT);
+						if !timeout_enabled || deadline < stall_sleep.deadline() {
+							stall_sleep.as_mut().reset(deadline);
+							timeout_enabled = true;
+						}
+					}
+				},
 				res = &mut send_fut => {
 					buffered_bytes = buffered_bytes.saturating_sub(message_len);
 					if let Err(err) = res {
@@ -457,21 +620,19 @@ async fn send_task(
 						rx_closed = true;
 					}
 				},
-				_ = &mut stall_sleep, if timeout_enabled => {
-					tracing::debug!(target: LOG_TARGET, "WS send stalled past inactivity limit; closing connection");
-					clean_close = false;
-					break 'outer;
-				}
-				_ = &mut stop, if !stop_received => {
-					stop_received = true;
-					let drain_deadline = tokio::time::Instant::now() + match stall_timeout {
-						Some(stall) => stall.min(POST_STOP_DRAIN_TIMEOUT),
-						None => POST_STOP_DRAIN_TIMEOUT,
-					};
-					if !timeout_enabled || drain_deadline < stall_sleep.deadline() {
-						stall_sleep.as_mut().reset(drain_deadline);
+				_ = &mut server_stopped, if !server_stopped_fired => {
+					server_stopped_fired = true;
+					let deadline = *shutdown_deadline
+						.get_or_insert_with(|| tokio::time::Instant::now() + POST_STOP_DRAIN_TIMEOUT);
+					if !timeout_enabled || deadline < stall_sleep.deadline() {
+						stall_sleep.as_mut().reset(deadline);
 						timeout_enabled = true;
 					}
+				}
+				_ = &mut stall_sleep, if timeout_enabled => {
+					tracing::debug!(target: LOG_TARGET, "WS send stalled past deadline; closing connection");
+					clean_close = false;
+					break 'outer;
 				}
 			}
 		}
@@ -491,61 +652,41 @@ enum Receive {
 	Ok(Vec<u8>),
 }
 
-/// Attempts to read data from WebSocket fails if the server was stopped.
-async fn try_recv<T, S>(
-	ws_stream: &mut T,
-	stopped: &mut S,
-	ping_config: Option<PingConfig>,
-	missed_pings: &mut usize,
-) -> Receive
+/// Attempts to read data from WebSocket; stops if the server shuts down or the connection closes.
+async fn try_recv<T, S>(sink: &MethodSink, stopped: &mut S, monitor: &mut ReadMonitor<T>) -> Receive
 where
 	S: Future<Output = ()> + Unpin,
 	T: StreamExt<Item = Result<Incoming, SokettoError>> + Unpin,
 {
-	let mut last_active = Instant::now();
-	let inactivity_check = match ping_config {
-		Some(p) => IntervalStream::new(interval_at(tokio::time::Instant::now() + p.ping_interval, p.ping_interval)),
-		None => IntervalStream::pending(),
-	};
-
-	tokio::pin!(inactivity_check);
-
-	let mut futs = futures_util::future::select(ws_stream.next(), inactivity_check.next());
+	if let Some(pending) = monitor.pending_frame.take() {
+		monitor.last_active = Instant::now();
+		return match pending {
+			Ok(data) => Receive::Ok(data),
+			Err(err) => Receive::Err(err),
+		};
+	}
 
 	loop {
-		match futures_util::future::select(futs, &mut *stopped).await {
-			// The connection is closed.
-			Either::Left((Either::Left((None, _)), _)) => break Receive::ConnectionClosed,
-			// The message has been received, we are done
-			Either::Left((Either::Left((Some(Ok(Incoming::Data(d))), _)), _)) => break Receive::Ok(d),
-			// Got a pong response, update our "last seen" timestamp.
-			Either::Left((Either::Left((Some(Ok(Incoming::Pong)), inactive)), _)) => {
-				last_active = Instant::now();
-				futs = futures_util::future::select(ws_stream.next(), inactive);
-			}
-			// Received an error, terminate the connection.
-			Either::Left((Either::Left((Some(Err(e)), _)), _)) => break Receive::Err(e),
-			// Max inactivity timeout fired, check if the connection has been idle too long.
-			Either::Left((Either::Right((_instant, rcv)), _)) => {
-				if let Some(p) = ping_config {
-					if last_active.elapsed() > p.inactive_limit {
-						*missed_pings += 1;
-
-						if *missed_pings >= p.max_failures {
-							tracing::debug!(
-								target: LOG_TARGET,
-								"WS ping/pong inactivity limit `{}` exceeded; closing connection",
-								p.max_failures,
-							);
-							break Receive::ConnectionClosed;
-						}
-					}
+		tokio::select! {
+			biased;
+			_ = &mut *stopped => break Receive::Stopped,
+			_ = sink.closed() => break Receive::ConnectionClosed,
+			item = monitor.ws_stream.next() => match item {
+				None => break Receive::ConnectionClosed,
+				Some(Ok(Incoming::Data(data))) => {
+					monitor.last_active = Instant::now();
+					break Receive::Ok(data);
 				}
-
-				futs = futures_util::future::select(rcv, inactivity_check.next());
+				Some(Ok(Incoming::Pong)) => {
+					monitor.last_active = Instant::now();
+				}
+				Some(Err(err)) => break Receive::Err(err),
+			},
+			_ = monitor.inactivity_check.next(), if monitor.ping_config.is_some() => {
+				if monitor.inactivity_exceeded() {
+					break Receive::ConnectionClosed;
+				}
 			}
-			// Server has been stopped.
-			Either::Right(_) => break Receive::Stopped,
 		}
 	}
 }
@@ -563,30 +704,33 @@ async fn graceful_shutdown<S>(
 	result: Result<Shutdown, SokettoError>,
 	pending_calls: mpsc::Receiver<()>,
 	ws_stream: S,
-	mut conn_tx: oneshot::Sender<()>,
+	mut conn_tx: oneshot::Sender<SendTaskShutdown>,
 	send_task_handle: tokio::task::JoinHandle<()>,
 ) where
 	S: StreamExt<Item = Result<Incoming, SokettoError>> + Unpin,
 {
 	let pending_calls = ReceiverStream::new(pending_calls);
 
-	if let Ok(Shutdown::Stopped) = result {
+	let shutdown_mode = if let Ok(Shutdown::Stopped) = result {
 		let graceful_shutdown = pending_calls.for_each(|_| async {});
 		let disconnect = ws_stream.try_for_each(|_| async { Ok(()) });
 
 		tokio::select! {
-			_ = graceful_shutdown => {}
+			_ = graceful_shutdown => SendTaskShutdown::Drain,
 			res = disconnect => {
 				if let Err(err) = res {
 					tracing::warn!(target: LOG_TARGET, "Graceful shutdown terminated because of error: `{err}`");
 				}
+				SendTaskShutdown::Abort
 			}
-			_ = conn_tx.closed() => {}
+			_ = conn_tx.closed() => SendTaskShutdown::Abort,
 		}
-	}
+	} else {
+		SendTaskShutdown::Abort
+	};
 
 	// Send a message to close down the "send task".
-	_ = conn_tx.send(());
+	_ = conn_tx.send(shutdown_mode);
 	// Ensure that send task has been closed.
 	_ = send_task_handle.await;
 }

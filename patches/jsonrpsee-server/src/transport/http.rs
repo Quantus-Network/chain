@@ -62,10 +62,11 @@ impl Body for ChunkedGuardBody {
 		let mut hint = self.inner.size_hint();
 		let pending_len = self.pending.len() as u64;
 		if pending_len > 0 {
-			hint.set_lower(hint.lower().saturating_add(pending_len));
+			let lower = hint.lower().saturating_add(pending_len);
 			if let Some(upper) = hint.upper() {
 				hint.set_upper(upper.saturating_add(pending_len));
 			}
+			hint.set_lower(lower);
 		}
 		hint
 	}

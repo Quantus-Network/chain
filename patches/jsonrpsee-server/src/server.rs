@@ -707,15 +707,13 @@ impl<HttpMiddleware, RpcMiddleware> Builder<HttpMiddleware, RpcMiddleware> {
 	/// # Examples
 	///
 	/// ```rust
-	///
-	/// use std::time::Duration;
 	/// use std::net::SocketAddr;
 	///
 	/// #[tokio::main]
 	/// async fn main() {
-	///     let builder = tower::ServiceBuilder::new().timeout(Duration::from_secs(2));
+	///     let builder = tower::ServiceBuilder::new();
 	///
-	///     let server = jsonrpsee_server::ServerBuilder::new()
+	///     let _server = jsonrpsee_server::ServerBuilder::new()
 	///         .set_http_middleware(builder)
 	///         .build("127.0.0.1:0".parse::<SocketAddr>().unwrap())
 	///         .await
@@ -894,22 +892,14 @@ impl<HttpMiddleware, RpcMiddleware> Builder<HttpMiddleware, RpcMiddleware> {
 	///
 	/// ```rust
 	/// use jsonrpsee_server::Server;
-	/// use socket2::{Domain, Socket, Type};
-	/// use std::time::Duration;
+	/// use std::net::TcpListener;
 	///
 	/// #[tokio::main]
 	/// async fn main() {
-	///   let addr = "127.0.0.1:0".parse().unwrap();
-	///   let domain = Domain::for_address(addr);
-	///   let socket = Socket::new(domain, Type::STREAM, None).unwrap();
-	///   socket.set_nonblocking(true).unwrap();
+	///   let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+	///   listener.set_nonblocking(true).unwrap();
 	///
-	///   let address = addr.into();
-	///   socket.bind(&address).unwrap();
-	///
-	///   socket.listen(4096).unwrap();
-	///
-	///   let server = Server::builder().build_from_tcp(socket).unwrap();
+	///   let _server = Server::builder().build_from_tcp(listener).unwrap();
 	/// }
 	/// ```
 	pub fn build_from_tcp(
@@ -977,7 +967,7 @@ where
 	for<'a> <RpcMiddleware as Layer<RpcService>>::Service: RpcServiceT<'a>,
 	HttpMiddleware: Layer<TowerServiceNoHttp<RpcMiddleware>> + Send + 'static,
 	<HttpMiddleware as Layer<TowerServiceNoHttp<RpcMiddleware>>>::Service:
-		Send + Service<HttpRequest<RequestBody>, Response = HttpResponse<ResponseBody>, Error = Box<(dyn StdError + Send + Sync + 'static)>>,
+		Send + Service<HttpRequest<RequestBody>, Response = HttpResponse<ResponseBody>, Error = Box<dyn StdError + Send + Sync + 'static>>,
 	<<HttpMiddleware as Layer<TowerServiceNoHttp<RpcMiddleware>>>::Service as Service<HttpRequest<RequestBody>>>::Future:
 		Send + 'static,
 	RequestBody: http_body::Body<Data = Bytes> + Send + 'static,
@@ -1176,7 +1166,7 @@ struct ProcessConnection<'a, HttpMiddleware, RpcMiddleware> {
 }
 
 #[instrument(name = "connection", skip_all, fields(remote_addr = %params.remote_addr, conn_id = %params.conn_id), level = "INFO")]
-fn process_connection<'a, RpcMiddleware, HttpMiddleware, Body>(params: ProcessConnection<HttpMiddleware, RpcMiddleware>)
+fn process_connection<RpcMiddleware, HttpMiddleware, Body>(params: ProcessConnection<'_, HttpMiddleware, RpcMiddleware>)
 where
 	RpcMiddleware: 'static,
 	HttpMiddleware: Layer<TowerServiceNoHttp<RpcMiddleware>> + Send + 'static,
