@@ -40,11 +40,6 @@ pub struct BlockLength {
 	/// In the worst case, the total block length is going to be:
 	/// `MAX(max)`
 	pub max: PerDispatchClass<u32>,
-	/// Maximal length in bytes for a single extrinsic of each class.
-	///
-	/// When `Some`, enforced during transaction validation so an extrinsic that cannot fit
-	/// alongside mandatory inherents is rejected at pool admission instead of staying ready.
-	pub max_extrinsic: PerDispatchClass<Option<u32>>,
 }
 
 impl Default for BlockLength {
@@ -56,7 +51,7 @@ impl Default for BlockLength {
 impl BlockLength {
 	/// Create new `BlockLength` with `max` for every class.
 	pub fn max(max: u32) -> Self {
-		Self { max: PerDispatchClass::new(|_| max), max_extrinsic: PerDispatchClass::new(|_| None) }
+		Self { max: PerDispatchClass::new(|_| max) }
 	}
 
 	/// Create new `BlockLength` with `max` for `Operational` & `Mandatory`
@@ -70,19 +65,7 @@ impl BlockLength {
 					max
 				}
 			}),
-			max_extrinsic: PerDispatchClass::new(|_| None),
 		}
-	}
-
-	/// Reserve `reserve` bytes for mandatory inherents by capping single `Normal` and
-	/// `Operational` extrinsics to `max[class] - reserve`.
-	pub fn with_inherent_length_reserve(mut self, reserve: u32) -> Self {
-		self.max_extrinsic = PerDispatchClass::new(|class| match class {
-			DispatchClass::Normal | DispatchClass::Operational =>
-				Some(self.max.get(class).saturating_sub(reserve)),
-			DispatchClass::Mandatory => None,
-		});
-		self
 	}
 }
 
@@ -504,14 +487,5 @@ mod tests {
 			"an extrinsic at the derived cap must fit in the block: {consumed:?} > {:?}",
 			weights.max_block,
 		);
-	}
-
-	#[test]
-	fn block_length_inherent_reserve_caps_non_mandatory_extrinsics() {
-		let limits = BlockLength::max_with_normal_ratio(1_000, Perbill::from_percent(75))
-			.with_inherent_length_reserve(64);
-		assert_eq!(*limits.max_extrinsic.get(DispatchClass::Normal), Some(686));
-		assert_eq!(*limits.max_extrinsic.get(DispatchClass::Operational), Some(936));
-		assert_eq!(*limits.max_extrinsic.get(DispatchClass::Mandatory), None);
 	}
 }

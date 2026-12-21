@@ -2923,8 +2923,14 @@ mod tests {
 			};
 
 			// Admission: CheckWeight accrues the full declared weight.
-			let (_, next_len) = CheckWeight::<Runtime>::do_validate(&info, 0).unwrap();
-			assert_ok!(CheckWeight::<Runtime>::do_prepare(&info, 0, next_len));
+			let (_, next_len) =
+				CheckWeight::<Runtime, crate::configs::MaxInherentBlockLength>::do_validate(
+					&info, 0,
+				)
+				.unwrap();
+			assert_ok!(CheckWeight::<Runtime, crate::configs::MaxInherentBlockLength>::do_prepare(
+				&info, 0, next_len,
+			));
 			let admitted = frame_system::Pallet::<Runtime>::block_weight().total();
 
 			let origin = RuntimeOrigin::signed(alice());
@@ -2951,13 +2957,15 @@ mod tests {
 			post_info.set_extension_weight(&info);
 			let events_at_scan = frame_system::Pallet::<Runtime>::event_count();
 			let event_bytes_at_scan = frame_system::Pallet::<Runtime>::event_bytes();
-			assert_ok!(CheckWeight::<Runtime>::post_dispatch_details(
-				(),
-				&info,
-				&post_info,
-				0,
-				&Ok(())
-			));
+			assert_ok!(
+				CheckWeight::<Runtime, crate::configs::MaxInherentBlockLength>::post_dispatch_details(
+					(),
+					&info,
+					&post_info,
+					0,
+					&Ok(())
+				)
+			);
 			<WormholeProofRecorderExtension<Runtime> as TransactionExtension<RuntimeCall>>::post_dispatch(
 				pre,
 				&info,

@@ -230,7 +230,7 @@ mod benchmarks {
 			.get(DispatchClass::Normal)
 			.base_extrinsic;
 
-		let ext = CheckWeight::<T>::new();
+		let ext = <CheckWeight<T>>::new();
 
 		let initial_block_weight = Weight::from_parts(base_extrinsic.ref_time() * 2, 0);
 		frame_system::BlockWeight::<T>::mutate(|current_weight| {

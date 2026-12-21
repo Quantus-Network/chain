@@ -15,15 +15,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{
-	limits::{BlockLength, BlockWeights},
-	Config, Pallet, LOG_TARGET,
-};
+use crate::{limits::BlockWeights, Config, Pallet, LOG_TARGET};
 use codec::{Decode, DecodeWithMemTracking, Encode};
 use frame_support::{
-	dispatch::{DispatchInfo, PostDispatchInfo},
+	dispatch::{DispatchClass, DispatchInfo, PostDispatchInfo},
 	pallet_prelude::TransactionSource,
-	traits::Get,
+	traits::{ConstU32, Get},
+	CloneNoBound, DefaultNoBound, EqNoBound, PartialEqNoBound,
 };
 use scale_info::TypeInfo;
 use sp_runtime::{
@@ -41,11 +39,24 @@ use sp_weights::Weight;
 ///
 /// This extension does not influence any fields of `TransactionValidity` in case the
 /// transaction is valid.
-#[derive(Encode, Decode, DecodeWithMemTracking, Clone, Eq, PartialEq, Default, TypeInfo)]
-#[scale_info(skip_type_params(T))]
-pub struct CheckWeight<T: Config + Send + Sync>(core::marker::PhantomData<T>);
+#[derive(
+	Encode,
+	Decode,
+	DecodeWithMemTracking,
+	CloneNoBound,
+	EqNoBound,
+	PartialEqNoBound,
+	DefaultNoBound,
+	TypeInfo,
+)]
+#[scale_info(skip_type_params(T, InherentLengthReserve))]
+pub struct CheckWeight<
+	T: Config + Send + Sync,
+	InherentLengthReserve: Get<u32> + Send + Sync + 'static = ConstU32<0>,
+>(core::marker::PhantomData<(T, InherentLengthReserve)>);
 
-impl<T: Config + Send + Sync> CheckWeight<T>
+impl<T: Config + Send + Sync, InherentLengthReserve: Get<u32> + Send + Sync + 'static>
+	CheckWeight<T, InherentLengthReserve>
 where
 	T::RuntimeCall: Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
 {
@@ -73,13 +84,32 @@ where
 		}
 	}
 
-	/// Checks if the current extrinsic does not exceed the maximum length a single extrinsic
-	/// with given `DispatchClass` can have.
+	/// Checks if a single `Normal` or `Operational` extrinsic leaves `InherentLengthReserve` bytes
+	/// within its class block length limit so it remains includable alongside mandatory inherents.
 	fn check_extrinsic_length(
 		info: &DispatchInfoOf<T::RuntimeCall>,
 		len: usize,
 	) -> Result<(), TransactionValidityError> {
-		check_extrinsic_length_against(&T::BlockLength::get(), info, len)
+		let reserve = match info.class {
+			DispatchClass::Normal | DispatchClass::Operational => InherentLengthReserve::get(),
+			DispatchClass::Mandatory => 0,
+		};
+		let length_limit = T::BlockLength::get();
+		let effective_len =
+			u64::try_from(len).unwrap_or(u64::MAX).saturating_add(u64::from(reserve));
+		if effective_len > u64::from(*length_limit.max.get(info.class)) {
+			log::debug!(
+				target: LOG_TARGET,
+				"Extrinsic length {} with inherent reserve {} exceeds block length limit {}",
+				len,
+				reserve,
+				length_limit.max.get(info.class),
+			);
+
+			Err(InvalidTransaction::ExhaustsResources.into())
+		} else {
+			Ok(())
+		}
 	}
 
 	/// Checks if the current extrinsic can fit into the block with respect to block length limits.
@@ -160,28 +190,6 @@ where
 	}
 }
 
-/// Checks if a single extrinsic does not exceed `BlockLength::max_extrinsic` for its class.
-fn check_extrinsic_length_against(
-	length_limit: &BlockLength,
-	info: &DispatchInfo,
-	len: usize,
-) -> Result<(), TransactionValidityError> {
-	let added_len = u32::try_from(len).unwrap_or(u32::MAX);
-	match *length_limit.max_extrinsic.get(info.class) {
-		Some(max) if added_len > max => {
-			log::debug!(
-				target: LOG_TARGET,
-				"Extrinsic length {} is greater than the max extrinsic length {}",
-				added_len,
-				max,
-			);
-
-			Err(InvalidTransaction::ExhaustsResources.into())
-		},
-		_ => Ok(()),
-	}
-}
-
 /// Checks if the current extrinsic can fit into the block with respect to block weight limits.
 ///
 /// Upon successes, it returns the new block weight as a `Result`.
@@ -254,7 +262,8 @@ where
 	Ok(all_weight)
 }
 
-impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for CheckWeight<T>
+impl<T: Config + Send + Sync, InherentLengthReserve: Get<u32> + Send + Sync + 'static>
+	TransactionExtension<T::RuntimeCall> for CheckWeight<T, InherentLengthReserve>
 where
 	T::RuntimeCall: Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
 {
@@ -329,7 +338,9 @@ where
 	}
 }
 
-impl<T: Config + Send + Sync> core::fmt::Debug for CheckWeight<T> {
+impl<T: Config + Send + Sync, InherentLengthReserve: Get<u32> + Send + Sync + 'static>
+	core::fmt::Debug for CheckWeight<T, InherentLengthReserve>
+{
 	#[cfg(feature = "std")]
 	fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
 		write!(f, "CheckWeight")
@@ -346,11 +357,12 @@ mod tests {
 	use super::*;
 	use crate::{
 		mock::{new_test_ext, RuntimeBlockWeights, System, Test, CALL},
-		AllExtrinsicsLen, BlockWeight, DispatchClass,
+		AllExtrinsicsLen, BlockWeight,
 	};
-	use core::marker::PhantomData;
 	use frame_support::{assert_err, assert_ok, dispatch::Pays, weights::Weight};
 	use sp_runtime::traits::DispatchTransaction;
+
+	type TestCheckWeight = CheckWeight<Test>;
 
 	fn block_weights() -> crate::limits::BlockWeights {
 		<Test as crate::Config>::BlockWeights::get()
@@ -387,13 +399,13 @@ mod tests {
 		}
 
 		check(|max, len| {
-			let next_len = CheckWeight::<Test>::check_block_length(max, len).unwrap();
-			assert_ok!(CheckWeight::<Test>::do_prepare(max, len, next_len));
+			let next_len = TestCheckWeight::check_block_length(max, len).unwrap();
+			assert_ok!(TestCheckWeight::do_prepare(max, len, next_len));
 			assert_eq!(System::block_weight().total(), Weight::MAX);
 			assert!(System::block_weight().total().ref_time() > block_weight_limit().ref_time());
 		});
 		check(|max, len| {
-			assert_ok!(CheckWeight::<Test>::do_validate(max, len));
+			assert_ok!(TestCheckWeight::do_validate(max, len));
 		});
 	}
 
@@ -408,7 +420,7 @@ mod tests {
 			};
 			let len = 0_usize;
 			assert_err!(
-				CheckWeight::<Test>::do_validate(&max, len),
+				TestCheckWeight::do_validate(&max, len),
 				InvalidTransaction::ExhaustsResources
 			);
 		});
@@ -437,9 +449,9 @@ mod tests {
 			};
 			let len = 0_usize;
 
-			assert_eq!(CheckWeight::<Test>::do_validate(&okay, len), Ok(Default::default()));
+			assert_eq!(TestCheckWeight::do_validate(&okay, len), Ok(Default::default()));
 			assert_err!(
-				CheckWeight::<Test>::do_validate(&max, len),
+				TestCheckWeight::do_validate(&max, len),
 				InvalidTransaction::ExhaustsResources
 			);
 		});
@@ -472,15 +484,15 @@ mod tests {
 
 			let len = 0_usize;
 
-			let next_len = CheckWeight::<Test>::check_block_length(&max_normal, len).unwrap();
-			assert_ok!(CheckWeight::<Test>::do_prepare(&max_normal, len, next_len));
+			let next_len = TestCheckWeight::check_block_length(&max_normal, len).unwrap();
+			assert_ok!(TestCheckWeight::do_prepare(&max_normal, len, next_len));
 			assert_eq!(System::block_weight().total(), Weight::from_parts(768, 0));
-			let next_len = CheckWeight::<Test>::check_block_length(&rest_operational, len).unwrap();
-			assert_ok!(CheckWeight::<Test>::do_prepare(&rest_operational, len, next_len));
+			let next_len = TestCheckWeight::check_block_length(&rest_operational, len).unwrap();
+			assert_ok!(TestCheckWeight::do_prepare(&rest_operational, len, next_len));
 			assert_eq!(block_weight_limit(), Weight::from_parts(1024, u64::MAX));
 			assert_eq!(System::block_weight().total(), block_weight_limit().set_proof_size(0));
 			// Checking single extrinsic should not take current block weight into account.
-			assert_eq!(CheckWeight::<Test>::check_extrinsic_weight(&rest_operational, len), Ok(()));
+			assert_eq!(TestCheckWeight::check_extrinsic_weight(&rest_operational, len), Ok(()));
 		});
 	}
 
@@ -498,12 +510,12 @@ mod tests {
 
 			let len = 0_usize;
 
-			let next_len = CheckWeight::<Test>::check_block_length(&rest_operational, len).unwrap();
-			assert_ok!(CheckWeight::<Test>::do_prepare(&rest_operational, len, next_len));
+			let next_len = TestCheckWeight::check_block_length(&rest_operational, len).unwrap();
+			assert_ok!(TestCheckWeight::do_prepare(&rest_operational, len, next_len));
 			// Extra 20 here from block execution + base extrinsic weight
 			assert_eq!(System::block_weight().total(), Weight::from_parts(266, 0));
-			let next_len = CheckWeight::<Test>::check_block_length(&max_normal, len).unwrap();
-			assert_ok!(CheckWeight::<Test>::do_prepare(&max_normal, len, next_len));
+			let next_len = TestCheckWeight::check_block_length(&max_normal, len).unwrap();
+			assert_ok!(TestCheckWeight::do_prepare(&max_normal, len, next_len));
 			assert_eq!(block_weight_limit(), Weight::from_parts(1024, u64::MAX));
 			assert_eq!(System::block_weight().total(), block_weight_limit().set_proof_size(0));
 		});
@@ -526,26 +538,22 @@ mod tests {
 			};
 			let len = 0_usize;
 
-			let next_len = CheckWeight::<Test>::check_block_length(&dispatch_normal, len).unwrap();
+			let next_len = TestCheckWeight::check_block_length(&dispatch_normal, len).unwrap();
 			assert_err!(
-				CheckWeight::<Test>::do_prepare(&dispatch_normal, len, next_len),
+				TestCheckWeight::do_prepare(&dispatch_normal, len, next_len),
 				InvalidTransaction::ExhaustsResources
 			);
-			let next_len =
-				CheckWeight::<Test>::check_block_length(&dispatch_operational, len).unwrap();
+			let next_len = TestCheckWeight::check_block_length(&dispatch_operational, len).unwrap();
 			// Thank goodness we can still do an operational transaction to possibly save the
 			// blockchain.
-			assert_ok!(CheckWeight::<Test>::do_prepare(&dispatch_operational, len, next_len));
+			assert_ok!(TestCheckWeight::do_prepare(&dispatch_operational, len, next_len));
 			// Not too much though
 			assert_err!(
-				CheckWeight::<Test>::do_prepare(&dispatch_operational, len, next_len),
+				TestCheckWeight::do_prepare(&dispatch_operational, len, next_len),
 				InvalidTransaction::ExhaustsResources
 			);
 			// Even with full block, validity of single transaction should be correct.
-			assert_eq!(
-				CheckWeight::<Test>::check_extrinsic_weight(&dispatch_operational, len),
-				Ok(())
-			);
+			assert_eq!(TestCheckWeight::check_extrinsic_weight(&dispatch_operational, len), Ok(()));
 		});
 	}
 
@@ -569,13 +577,13 @@ mod tests {
 			});
 			// will not fit.
 			assert_eq!(
-				CheckWeight::<Test>(PhantomData)
+				TestCheckWeight::new()
 					.validate_and_prepare(Some(1).into(), CALL, &normal, len, 0)
 					.unwrap_err(),
 				InvalidTransaction::ExhaustsResources.into()
 			);
 			// will fit.
-			assert_ok!(CheckWeight::<Test>(PhantomData).validate_and_prepare(
+			assert_ok!(TestCheckWeight::new().validate_and_prepare(
 				Some(1).into(),
 				CALL,
 				&op,
@@ -587,12 +595,12 @@ mod tests {
 			let len = 100_usize;
 			AllExtrinsicsLen::<Test>::put(normal_length_limit());
 			assert_eq!(
-				CheckWeight::<Test>(PhantomData)
+				TestCheckWeight::new()
 					.validate_and_prepare(Some(1).into(), CALL, &normal, len, 0)
 					.unwrap_err(),
 				InvalidTransaction::ExhaustsResources.into()
 			);
-			assert_ok!(CheckWeight::<Test>(PhantomData).validate_and_prepare(
+			assert_ok!(TestCheckWeight::new().validate_and_prepare(
 				Some(1).into(),
 				CALL,
 				&op,
@@ -609,13 +617,7 @@ mod tests {
 			let normal_limit = normal_weight_limit().ref_time() as usize;
 			let reset_check_weight = |tx, s, f| {
 				AllExtrinsicsLen::<Test>::put(0);
-				let r = CheckWeight::<Test>(PhantomData).validate_and_prepare(
-					Some(1).into(),
-					CALL,
-					tx,
-					s,
-					0,
-				);
+				let r = TestCheckWeight::new().validate_and_prepare(Some(1).into(), CALL, tx, s, 0);
 				if f {
 					assert!(r.is_err())
 				} else {
@@ -663,13 +665,8 @@ mod tests {
 				BlockWeight::<Test>::mutate(|current_weight| {
 					current_weight.set(s, DispatchClass::Normal)
 				});
-				let r = CheckWeight::<Test>(PhantomData).validate_and_prepare(
-					Some(1).into(),
-					CALL,
-					i,
-					len,
-					0,
-				);
+				let r =
+					TestCheckWeight::new().validate_and_prepare(Some(1).into(), CALL, i, len, 0);
 				if f {
 					assert!(r.is_err())
 				} else {
@@ -703,7 +700,7 @@ mod tests {
 					.set(Weight::from_parts(256, 0) - base_extrinsic, DispatchClass::Normal);
 			});
 
-			let pre = CheckWeight::<Test>(PhantomData)
+			let pre = TestCheckWeight::new()
 				.validate_and_prepare(Some(1).into(), CALL, &info, len, 0)
 				.unwrap()
 				.0;
@@ -712,7 +709,7 @@ mod tests {
 				info.total_weight() + Weight::from_parts(256, 0)
 			);
 
-			assert_ok!(CheckWeight::<Test>::post_dispatch_details(
+			assert_ok!(TestCheckWeight::post_dispatch_details(
 				pre,
 				&info,
 				&post_info,
@@ -742,7 +739,7 @@ mod tests {
 				current_weight.set(Weight::from_parts(128, 0), DispatchClass::Normal);
 			});
 
-			let pre = CheckWeight::<Test>(PhantomData)
+			let pre = TestCheckWeight::new()
 				.validate_and_prepare(Some(1).into(), CALL, &info, len, 0)
 				.unwrap()
 				.0;
@@ -753,7 +750,7 @@ mod tests {
 					block_weights().get(DispatchClass::Normal).base_extrinsic,
 			);
 
-			assert_ok!(CheckWeight::<Test>::post_dispatch_details(
+			assert_ok!(TestCheckWeight::post_dispatch_details(
 				pre,
 				&info,
 				&post_info,
@@ -791,7 +788,7 @@ mod tests {
 			});
 
 			// Validate and prepare extrinsic
-			let pre = CheckWeight::<Test>(PhantomData)
+			let pre = TestCheckWeight::new()
 				.validate_and_prepare(Some(1).into(), CALL, &info, len, 0)
 				.unwrap()
 				.0;
@@ -808,7 +805,7 @@ mod tests {
 			crate::ExtrinsicWeightReclaimed::<Test>::put(accurate_refund);
 
 			// Do the post dispatch
-			assert_ok!(CheckWeight::<Test>::post_dispatch_details(
+			assert_ok!(TestCheckWeight::post_dispatch_details(
 				pre,
 				&info,
 				&post_info,
@@ -847,7 +844,7 @@ mod tests {
 			});
 
 			// Validate and prepare extrinsic
-			let pre = CheckWeight::<Test>(PhantomData)
+			let pre = TestCheckWeight::new()
 				.validate_and_prepare(Some(1).into(), CALL, &info, len, 0)
 				.unwrap()
 				.0;
@@ -866,7 +863,7 @@ mod tests {
 			crate::ExtrinsicWeightReclaimed::<Test>::put(inaccurate_refund);
 
 			// Do the post dispatch
-			assert_ok!(CheckWeight::<Test>::post_dispatch_details(
+			assert_ok!(TestCheckWeight::post_dispatch_details(
 				pre,
 				&info,
 				&post_info,
@@ -897,7 +894,7 @@ mod tests {
 
 			// Initial weight from `weights.base_block`
 			assert_eq!(System::block_weight().total(), weights.base_block);
-			assert_ok!(CheckWeight::<Test>(PhantomData).validate_and_prepare(
+			assert_ok!(TestCheckWeight::new().validate_and_prepare(
 				Some(1).into(),
 				CALL,
 				&free,
@@ -927,14 +924,14 @@ mod tests {
 
 			let len = 0_usize;
 
-			let next_len = CheckWeight::<Test>::check_block_length(&max_normal, len).unwrap();
-			assert_ok!(CheckWeight::<Test>::do_prepare(&max_normal, len, next_len));
+			let next_len = TestCheckWeight::check_block_length(&max_normal, len).unwrap();
+			assert_ok!(TestCheckWeight::do_prepare(&max_normal, len, next_len));
 			assert_eq!(System::block_weight().total(), Weight::from_parts(768, 0));
-			let next_len = CheckWeight::<Test>::check_block_length(&mandatory, len).unwrap();
-			assert_ok!(CheckWeight::<Test>::do_prepare(&mandatory, len, next_len));
+			let next_len = TestCheckWeight::check_block_length(&mandatory, len).unwrap();
+			assert_ok!(TestCheckWeight::do_prepare(&mandatory, len, next_len));
 			assert_eq!(block_weight_limit(), Weight::from_parts(1024, u64::MAX));
 			assert_eq!(System::block_weight().total(), Weight::from_parts(1024 + 768, 0));
-			assert_eq!(CheckWeight::<Test>::check_extrinsic_weight(&mandatory, len), Ok(()));
+			assert_eq!(TestCheckWeight::check_extrinsic_weight(&mandatory, len), Ok(()));
 		});
 	}
 
@@ -1007,17 +1004,17 @@ mod tests {
 			};
 
 			// With zero length, should succeed
-			assert_ok!(CheckWeight::<Test>::check_extrinsic_weight(&info, 0));
+			assert_ok!(TestCheckWeight::check_extrinsic_weight(&info, 0));
 
 			// With small length, should succeed
-			assert_ok!(CheckWeight::<Test>::check_extrinsic_weight(&info, 100));
+			assert_ok!(TestCheckWeight::check_extrinsic_weight(&info, 100));
 
 			// With small length, should succeed
-			assert_ok!(CheckWeight::<Test>::check_extrinsic_weight(&info, max_proof_size));
+			assert_ok!(TestCheckWeight::check_extrinsic_weight(&info, max_proof_size));
 
 			// One byte above limit, should fail
 			assert_err!(
-				CheckWeight::<Test>::check_extrinsic_weight(&info, max_proof_size + 1),
+				TestCheckWeight::check_extrinsic_weight(&info, max_proof_size + 1),
 				InvalidTransaction::ExhaustsResources
 			);
 
@@ -1029,11 +1026,11 @@ mod tests {
 			};
 
 			// At limit with zero length should succeed
-			assert_ok!(CheckWeight::<Test>::check_extrinsic_weight(&info_at_limit, 0));
+			assert_ok!(TestCheckWeight::check_extrinsic_weight(&info_at_limit, 0));
 
 			// Over limit when length is added should fail
 			assert_err!(
-				CheckWeight::<Test>::check_extrinsic_weight(&info_at_limit, 1),
+				TestCheckWeight::check_extrinsic_weight(&info_at_limit, 1),
 				InvalidTransaction::ExhaustsResources
 			);
 
@@ -1047,7 +1044,7 @@ mod tests {
 			let large_len = usize::MAX;
 
 			// Weight proof size should equal u64::MAX (initial zero + u64::MAX)
-			let result = CheckWeight::<Test>::check_extrinsic_weight(&info_zero, large_len);
+			let result = TestCheckWeight::check_extrinsic_weight(&info_zero, large_len);
 			// This should fail because u64::MAX proof size exceeds limits
 			assert_err!(result, InvalidTransaction::ExhaustsResources);
 
@@ -1059,10 +1056,8 @@ mod tests {
 			};
 
 			// Weight proof size saturates at u64::MAX (initial 10 + u64::MAX)
-			let result = CheckWeight::<Test>::check_extrinsic_weight(
-				&info_with_minimal_proof_size,
-				large_len,
-			);
+			let result =
+				TestCheckWeight::check_extrinsic_weight(&info_with_minimal_proof_size, large_len);
 			// This should fail because u64::MAX proof size exceeds limits
 			assert_err!(result, InvalidTransaction::ExhaustsResources);
 		});
@@ -1169,23 +1164,23 @@ mod tests {
 
 	#[test]
 	fn check_extrinsic_length_enforces_inherent_reserve() {
-		let limits =
-			BlockLength::max_with_normal_ratio(1_024, sp_runtime::Perbill::from_percent(75))
-				.with_inherent_length_reserve(64);
-		let normal = DispatchInfo { class: DispatchClass::Normal, ..Default::default() };
-		let operational = DispatchInfo { class: DispatchClass::Operational, ..Default::default() };
-		let mandatory = DispatchInfo { class: DispatchClass::Mandatory, ..Default::default() };
+		new_test_ext().execute_with(|| {
+			let normal = DispatchInfo { class: DispatchClass::Normal, ..Default::default() };
+			let operational =
+				DispatchInfo { class: DispatchClass::Operational, ..Default::default() };
+			let mandatory = DispatchInfo { class: DispatchClass::Mandatory, ..Default::default() };
 
-		assert_ok!(check_extrinsic_length_against(&limits, &normal, 704));
-		assert_eq!(
-			check_extrinsic_length_against(&limits, &normal, 705),
-			Err(InvalidTransaction::ExhaustsResources.into())
-		);
-		assert_ok!(check_extrinsic_length_against(&limits, &operational, 960));
-		assert_eq!(
-			check_extrinsic_length_against(&limits, &operational, 961),
-			Err(InvalidTransaction::ExhaustsResources.into())
-		);
-		assert_ok!(check_extrinsic_length_against(&limits, &mandatory, 1_024));
+			assert_ok!(CheckWeight::<Test, ConstU32<64>>::do_validate(&normal, 704));
+			assert_eq!(
+				CheckWeight::<Test, ConstU32<64>>::do_validate(&normal, 705),
+				Err(InvalidTransaction::ExhaustsResources.into())
+			);
+			assert_ok!(CheckWeight::<Test, ConstU32<64>>::do_validate(&operational, 960));
+			assert_eq!(
+				CheckWeight::<Test, ConstU32<64>>::do_validate(&operational, 961),
+				Err(InvalidTransaction::ExhaustsResources.into())
+			);
+			assert_ok!(CheckWeight::<Test, ConstU32<64>>::do_validate(&mandatory, 1_024));
+		});
 	}
 }

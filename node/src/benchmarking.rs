@@ -121,7 +121,7 @@ pub fn create_benchmark_extrinsic(
 				best_block.saturated_into(),
 			)),
 			frame_system::CheckNonce::<runtime::Runtime>::from(nonce),
-			frame_system::CheckWeight::<runtime::Runtime>::new(),
+			frame_system::CheckWeight::new(),
 			quantus_runtime::transaction_extensions::ReversibleTransactionExtension::<
 				runtime::Runtime,
 			>::new(),

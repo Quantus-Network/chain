@@ -148,7 +148,7 @@ mod tests {
 			};
 			let len = 0_usize;
 			let ext = (
-				crate::CheckWeight::<Test>::new(),
+				<crate::CheckWeight<Test>>::new(),
 				CheckMortality::<Test>::from(Era::mortal(16, 256)),
 			);
 			System::set_block_number(17);

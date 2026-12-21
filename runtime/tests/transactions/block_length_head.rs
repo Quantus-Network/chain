@@ -4,9 +4,9 @@
 //! `ExhaustsResources` does not ban or evict the head, such a transaction can hold an entire nonce
 //! chain ready in the pool indefinitely.
 //!
-//! `RuntimeBlockLength` reserves `MAX_INHERENT_BLOCK_LENGTH` bytes on `max_extrinsic` so
-//! `CheckWeight` rejects unincludable heads during pool validation while accepting extrinsics up to
-//! the reserved cap.
+//! `CheckWeight` reserves `MAX_INHERENT_BLOCK_LENGTH` bytes for mandatory inherents on `Normal`
+//! and `Operational` extrinsics, rejecting unincludable heads during pool validation while
+//! accepting extrinsics up to `max[Normal] - MAX_INHERENT_BLOCK_LENGTH`.
 
 use super::high_security_tip::pair;
 use crate::common::TestCommons;
@@ -86,9 +86,7 @@ fn oversized_normal_extrinsic_is_rejected_at_pool_validation_and_capped_one_is_i
 	let sender = signer_pair.public().into_account();
 	let block_length = RuntimeBlockLength::get();
 	let max_normal = *block_length.max.get(DispatchClass::Normal) as usize;
-	let max_extrinsic_normal = (*block_length.max_extrinsic.get(DispatchClass::Normal))
-		.expect("Normal class must cap single extrinsic length") as usize;
-	assert_eq!(max_extrinsic_normal, max_normal - MAX_INHERENT_BLOCK_LENGTH as usize);
+	let max_extrinsic_normal = max_normal - MAX_INHERENT_BLOCK_LENGTH as usize;
 
 	TestCommons::new_test_ext().execute_with(|| {
 		System::set_block_number(1);

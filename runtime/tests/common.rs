@@ -111,7 +111,7 @@ impl TestCommons {
 			frame_system::CheckGenesis::<Runtime>::new(),
 			frame_system::CheckEra::<Runtime>::from(Era::immortal()),
 			frame_system::CheckNonce::<Runtime>::from(nonce),
-			frame_system::CheckWeight::<Runtime>::new(),
+			frame_system::CheckWeight::new(),
 			ReversibleTransactionExtension::<Runtime>::new(),
 			WormholeProofRecorderExtension::<Runtime>::new(),
 			pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::from(tip),

@@ -177,7 +177,7 @@ pub type TxExtension = (
 	frame_system::CheckGenesis<Runtime>,
 	frame_system::CheckEra<Runtime>,
 	frame_system::CheckNonce<Runtime>,
-	frame_system::CheckWeight<Runtime>,
+	frame_system::CheckWeight<Runtime, configs::MaxInherentBlockLength>,
 	transaction_extensions::ReversibleTransactionExtension<Runtime>,
 	// Must run before `ChargeTransactionPayment`: post-dispatch hooks execute
 	// left-to-right, and payment finalizes the fee from `PostDispatchInfo` at its
