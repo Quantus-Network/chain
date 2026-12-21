@@ -694,6 +694,126 @@ mod tests {
 	}
 
 	#[test]
+	fn renoting_requested_preimage_is_rejected_and_charged_fee() {
+		use qp_dilithium_crypto::Dilithium65Pair;
+		use quantus_runtime::{Executive, RuntimeEvent, Scheduler, System};
+		use sp_core::Pair;
+		use sp_runtime::traits::IdentifyAccount;
+
+		TestCommons::new_fast_governance_test_ext().execute_with(|| {
+			System::set_block_number(1);
+
+			let proposer = TestCommons::account_id(1);
+			Balances::make_free_balance_be(&proposer, 3000 * UNIT);
+			assert_ok!(TechCollective::add_member(
+				RuntimeOrigin::root(),
+				MultiAddress::from(proposer.clone())
+			));
+
+			let attacker_pair = Dilithium65Pair::from_seed_slice(&[77u8; 32]).expect("valid seed");
+			let attacker = attacker_pair.public().into_account();
+			Balances::make_free_balance_be(&attacker, 100 * UNIT);
+
+			let assert_renote_rejected_with_fee = |nonce: &mut u32, bytes: Vec<u8>| {
+				let balance_before = Balances::free_balance(&attacker);
+				let event_offset = System::events().len();
+				let xt = TestCommons::signed_extrinsic(
+					&attacker_pair,
+					attacker.clone(),
+					RuntimeCall::Preimage(pallet_preimage::Call::note_preimage { bytes }),
+					*nonce,
+					0,
+				);
+				*nonce += 1;
+
+				let dispatch_result =
+					Executive::apply_extrinsic(xt).expect("extrinsic must pass validation");
+				assert_eq!(
+					dispatch_result.unwrap_err(),
+					pallet_preimage::Error::<Runtime>::AlreadyNoted.into()
+				);
+
+				let paid_fee = System::events()
+					.into_iter()
+					.skip(event_offset)
+					.find_map(|record| match record.event {
+						RuntimeEvent::TransactionPayment(
+							pallet_transaction_payment::Event::TransactionFeePaid {
+								who,
+								actual_fee,
+								..
+							},
+						) if who == attacker => Some(actual_fee),
+						_ => None,
+					})
+					.expect("TransactionFeePaid event must be emitted");
+				assert!(paid_fee > 0, "renoting a requested preimage must pay a fee");
+				assert_eq!(Balances::free_balance(&attacker), balance_before - paid_fee);
+			};
+
+			let mut nonce = 0u32;
+
+			// TechReferenda::submit requests Lookup preimages; renoting must fail and pay a fee
+			// both while the deposit is held and after the proposer unnotes it.
+			let proposal =
+				RuntimeCall::System(frame_system::Call::remark { remark: vec![1u8; 512] });
+			let proposal_bytes = proposal.encode();
+			let proposal_hash = <Runtime as frame_system::Config>::Hashing::hash(&proposal_bytes);
+			assert_ok!(Preimage::note_preimage(
+				RuntimeOrigin::signed(proposer.clone()),
+				proposal_bytes.clone()
+			));
+			assert_ok!(TechReferenda::submit(
+				RuntimeOrigin::signed(proposer.clone()),
+				Box::new(OriginCaller::system(frame_system::RawOrigin::Root)),
+				frame_support::traits::Bounded::Lookup {
+					hash: proposal_hash,
+					len: proposal_bytes.len() as u32,
+				},
+				frame_support::traits::schedule::DispatchTime::After(0u32)
+			));
+			assert_renote_rejected_with_fee(&mut nonce, proposal_bytes.clone());
+
+			assert_ok!(Preimage::unnote_preimage(RuntimeOrigin::signed(proposer), proposal_hash));
+			assert_renote_rejected_with_fee(&mut nonce, proposal_bytes);
+
+			// Scheduler::schedule stores >128-byte calls as requested preimages.
+			let scheduled_call =
+				RuntimeCall::System(frame_system::Call::remark { remark: vec![2u8; 256] });
+			let scheduled_bytes = scheduled_call.encode();
+			assert_ok!(Scheduler::schedule(RuntimeOrigin::root(), 10, 0, Box::new(scheduled_call)));
+			assert_renote_rejected_with_fee(&mut nonce, scheduled_bytes);
+
+			// ManagerOrigin::note_preimage stores a requested preimage.
+			let manager_bytes = vec![3u8; 256];
+			assert_ok!(Preimage::note_preimage(RuntimeOrigin::root(), manager_bytes.clone()));
+			assert_renote_rejected_with_fee(&mut nonce, manager_bytes);
+
+			// ManagerOrigin::request_preimage allows the first signed note for free, then rejects
+			// any subsequent renote with a fee.
+			let requested_bytes = vec![4u8; 256];
+			let requested_hash = <Runtime as frame_system::Config>::Hashing::hash(&requested_bytes);
+			assert_ok!(Preimage::request_preimage(RuntimeOrigin::root(), requested_hash));
+
+			let balance_before = Balances::free_balance(&attacker);
+			let first_note = TestCommons::signed_extrinsic(
+				&attacker_pair,
+				attacker.clone(),
+				RuntimeCall::Preimage(pallet_preimage::Call::note_preimage {
+					bytes: requested_bytes.clone(),
+				}),
+				nonce,
+				0,
+			);
+			nonce += 1;
+			assert_ok!(Executive::apply_extrinsic(first_note).expect("valid first note"));
+			assert_eq!(Balances::free_balance(&attacker), balance_before);
+
+			assert_renote_rejected_with_fee(&mut nonce, requested_bytes);
+		});
+	}
+
+	#[test]
 	fn test_tech_referenda_submit_access_control() {
 		TestCommons::new_fast_governance_test_ext().execute_with(|| {
 			// Define our test accounts

@@ -520,3 +520,82 @@ fn ensure_updated_works() {
 		}
 	});
 }
+
+fn assert_paid_already_noted(origin: RuntimeOrigin, bytes: Vec<u8>) {
+	let _guard = StorageNoopGuard::default();
+	let err = Preimage::note_preimage(origin, bytes).unwrap_err();
+	assert_eq!(err.error, Error::<Test>::AlreadyNoted.into());
+	assert_eq!(err.post_info.pays_fee, Pays::Yes);
+}
+
+#[test]
+fn renoting_requested_preimage_fails_and_pays_fee() {
+	new_test_ext().execute_with(|| {
+		let preimage = vec![1; 32];
+		let hash = hashed(&preimage);
+		assert_ok!(Preimage::request_preimage(RuntimeOrigin::signed(1), hash));
+
+		let post_info =
+			Preimage::note_preimage(RuntimeOrigin::signed(2), preimage.clone()).unwrap();
+		assert_eq!(post_info.pays_fee, Pays::No);
+
+		assert_paid_already_noted(RuntimeOrigin::signed(2), preimage.clone());
+		assert_paid_already_noted(RuntimeOrigin::signed(3), preimage.clone());
+
+		// ManagerOrigin remains idempotent.
+		assert_ok!(Preimage::note_preimage(RuntimeOrigin::signed(1), preimage));
+	});
+}
+
+#[test]
+fn renoting_user_noted_then_requested_preimage_fails_and_pays_fee() {
+	new_test_ext().execute_with(|| {
+		let preimage = vec![2; 32];
+		let hash = hashed(&preimage);
+		assert_ok!(Preimage::note_preimage(RuntimeOrigin::signed(2), preimage.clone()));
+		<Preimage as QueryPreimage>::request(&hash);
+
+		assert_paid_already_noted(RuntimeOrigin::signed(2), preimage.clone());
+		assert_paid_already_noted(RuntimeOrigin::signed(3), preimage.clone());
+
+		// Reclaiming the depositor's ticket leaves the bytes pinned and still rejects renotes.
+		assert_ok!(Preimage::unnote_preimage(RuntimeOrigin::signed(2), hash));
+		assert_paid_already_noted(RuntimeOrigin::signed(2), preimage.clone());
+		assert_paid_already_noted(RuntimeOrigin::signed(3), preimage);
+	});
+}
+
+#[test]
+fn renoting_store_preimage_or_manager_noted_preimage_fails_and_pays_fee() {
+	new_test_ext().execute_with(|| {
+		let store_bytes = vec![3; 200];
+		assert_ok!(<Preimage as StorePreimage>::note(Cow::Borrowed(&store_bytes)));
+		assert_paid_already_noted(RuntimeOrigin::signed(2), store_bytes.clone());
+		assert_ok!(<Preimage as StorePreimage>::note(Cow::Borrowed(&store_bytes)));
+
+		let manager_bytes = vec![4; 32];
+		assert_ok!(Preimage::note_preimage(RuntimeOrigin::signed(1), manager_bytes.clone()));
+		assert_paid_already_noted(RuntimeOrigin::signed(2), manager_bytes);
+	});
+}
+
+#[test]
+#[allow(deprecated)]
+fn renoting_legacy_requested_preimage_fails_and_pays_fee() {
+	new_test_ext().execute_with(|| {
+		let preimage = vec![5; 32];
+		let hash = hashed(&preimage);
+		StatusFor::<Test>::insert(
+			hash,
+			OldRequestStatus::Requested {
+				deposit: None,
+				count: 1,
+				len: Some(preimage.len() as u32),
+			},
+		);
+
+		let err = Preimage::note_preimage(RuntimeOrigin::signed(2), preimage).unwrap_err();
+		assert_eq!(err.error, Error::<Test>::AlreadyNoted.into());
+		assert_eq!(err.post_info.pays_fee, Pays::Yes);
+	});
+}

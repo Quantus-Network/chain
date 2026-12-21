@@ -354,13 +354,19 @@ impl<T: Config> Pallet<T> {
 		ensure!(len <= MAX_SIZE, Error::<T>::TooBig);
 
 		Self::do_ensure_updated(&hash);
-		// We take a deposit only if there is a provided depositor and the preimage was not
-		// previously requested. This also allows the tx to pay no fee.
+		// Signed callers cannot renote a preimage whose bytes are already stored, even while
+		// requested (otherwise a request would allow repeated `Pays::No` renotes). When a
+		// requested preimage is still missing, the first signed note pays no deposit or fee.
 		let status = match (RequestStatusFor::<T>::get(hash), maybe_depositor) {
+			(
+				Some(
+					RequestStatus::Unrequested { .. } |
+					RequestStatus::Requested { maybe_len: Some(_), .. },
+				),
+				Some(_),
+			) => return Err(Error::<T>::AlreadyNoted.into()),
 			(Some(RequestStatus::Requested { maybe_ticket, count, .. }), _) =>
 				RequestStatus::Requested { maybe_ticket, count, maybe_len: Some(len) },
-			(Some(RequestStatus::Unrequested { .. }), Some(_)) =>
-				return Err(Error::<T>::AlreadyNoted.into()),
 			(Some(RequestStatus::Unrequested { ticket, len }), None) => RequestStatus::Requested {
 				maybe_ticket: Some(ticket),
 				count: 1,
