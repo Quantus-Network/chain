@@ -4719,7 +4719,7 @@ pub(crate) mod security_tests {
 		);
 		let blocks = vec![block_data(many_digests_header)];
 		assert_eq!(
-			validate_blocks(&blocks, &peer, Some(descending_request(1, 1))),
+			validate_blocks::<TestBlock>(&blocks, &peer, Some(descending_request(1, 1))),
 			Err(BadPeer(peer, rep::BAD_BLOCK)),
 		);
 
@@ -4737,7 +4737,7 @@ pub(crate) mod security_tests {
 		);
 		let blocks = vec![block_data(oversized_header)];
 		assert_eq!(
-			validate_blocks(&blocks, &peer, Some(descending_request(1, 1))),
+			validate_blocks::<TestBlock>(&blocks, &peer, Some(descending_request(1, 1))),
 			Err(BadPeer(peer, rep::BAD_BLOCK)),
 		);
 	}
@@ -4749,7 +4749,7 @@ pub(crate) mod security_tests {
 		block.body = Some(vec![TestXt::new_bare(MockCallU64(1)); MAX_EXTRINSICS_PER_BLOCK + 1]);
 		let blocks = vec![block];
 		assert_eq!(
-			validate_blocks(&blocks, &peer, Some(descending_request(1, 1))),
+			validate_blocks::<TestBlock>(&blocks, &peer, Some(descending_request(1, 1))),
 			Err(BadPeer(peer, rep::BAD_BLOCK)),
 		);
 	}

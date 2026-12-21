@@ -729,13 +729,17 @@ mod tests {
 	type TestBlock = RawBlock<TestXt<MockCallU64, ()>>;
 
 	fn block_request(fields: BlockAttributes, max: Option<u32>) -> BlockRequest<TestBlock> {
-		BlockRequest {
+		BlockRequest::<TestBlock> {
 			id: 0,
 			fields,
 			from: FromBlock::Number(1),
 			direction: MessageDirection::Ascending,
 			max,
 		}
+	}
+
+	fn test_xt(call: u64) -> TestXt<MockCallU64, ()> {
+		TestXt::new_bare(MockCallU64(call))
 	}
 
 	fn schema_block(header: <TestBlock as BlockT>::Header, body: Vec<Vec<u8>>) -> BlockDataSchema {
@@ -792,7 +796,7 @@ mod tests {
 	#[test]
 	fn rejects_body_exceeding_per_block_extrinsics_limit() {
 		let request = block_request(BlockAttributes::HEADER | BlockAttributes::BODY, Some(1));
-		let encoded_xt = TestXt::new_bare(MockCallU64(1)).encode();
+		let encoded_xt = test_xt(1).encode();
 		let block = schema_block(
 			header_with_digest(Vec::new()),
 			vec![encoded_xt; MAX_EXTRINSICS_PER_BLOCK + 1],
@@ -807,7 +811,7 @@ mod tests {
 	#[test]
 	fn rejects_response_exceeding_total_extrinsics_limit() {
 		let request = block_request(BlockAttributes::HEADER | BlockAttributes::BODY, Some(4));
-		let encoded_xt = TestXt::new_bare(MockCallU64(1)).encode();
+		let encoded_xt = test_xt(1).encode();
 		let per_block = MAX_EXTRINSICS_PER_BLOCK;
 		let blocks = (0..3)
 			.map(|_| {
@@ -837,7 +841,7 @@ mod tests {
 		let request = block_request(BlockAttributes::HEADER, Some(1));
 		let mut block = schema_block(
 			header_with_digest(vec![DigestItem::Other(vec![1u8; 64])]),
-			vec![TestXt::new_bare(MockCallU64(1)).encode()],
+			vec![test_xt(1).encode()],
 		);
 		block.receipt = vec![1, 2, 3];
 		block.message_queue = vec![4, 5, 6];
@@ -866,7 +870,7 @@ mod tests {
 			DigestItem::Other(vec![1u8; 32]),
 			DigestItem::Other(vec![2u8; 64]),
 		]);
-		let extrinsic = TestXt::new_bare(MockCallU64(42));
+		let extrinsic = test_xt(42);
 		let block = schema_block(header.clone(), vec![extrinsic.encode()]);
 
 		let decoded =
