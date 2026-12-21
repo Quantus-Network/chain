@@ -4701,10 +4701,11 @@ pub(crate) mod security_tests {
 			},
 		);
 		let announce = BlockAnnounce { header: oversized, state: None, data: None };
+		let calls_before = sync.client.block_status_calls.load(Ordering::Relaxed);
 
 		assert_eq!(sync.on_validated_block_announce(true, peer, &announce), None);
 		assert_eq!(sync.peers[&peer].best_number, 0);
-		assert_eq!(sync.client.block_status_calls.load(Ordering::Relaxed), 0);
+		assert_eq!(sync.client.block_status_calls.load(Ordering::Relaxed), calls_before);
 		assert!(sync.actions.iter().any(|action| matches!(
 			action,
 			SyncingAction::DropPeer(BadPeer(p, change)) if *p == peer && *change == rep::BAD_BLOCK

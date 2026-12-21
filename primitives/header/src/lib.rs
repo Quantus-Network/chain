@@ -88,6 +88,55 @@ pub fn max_encoded_digest_size(block_number: u64) -> usize {
 	}
 }
 
+fn digest_item_parts(item: &DigestItem) -> (u8, Option<&[u8; 4]>, Option<&[u8]>) {
+	match item {
+		DigestItem::Other(data) => (0, None, Some(data.as_slice())),
+		DigestItem::Consensus(engine, data) => (4, Some(engine), Some(data.as_slice())),
+		DigestItem::Seal(engine, data) => (5, Some(engine), Some(data.as_slice())),
+		DigestItem::PreRuntime(engine, data) => (6, Some(engine), Some(data.as_slice())),
+		DigestItem::RuntimeEnvironmentUpdated => (8, None, None),
+	}
+}
+
+fn encoded_slice_len(data: &[u8]) -> Option<usize> {
+	let len = u32::try_from(data.len()).ok()?;
+	Compact(len).encoded_size().checked_add(data.len())
+}
+
+fn digest_item_encoded_size(item: &DigestItem) -> Option<usize> {
+	let (_, engine, payload) = digest_item_parts(item);
+	let mut size = 1usize;
+	if let Some(engine) = engine {
+		size += engine.len();
+	}
+	if let Some(data) = payload {
+		size = size.checked_add(encoded_slice_len(data)?)?;
+	}
+	Some(size)
+}
+
+fn digest_encoded_size(digest: &Digest) -> Option<usize> {
+	let item_count = u32::try_from(digest.logs.len()).ok()?;
+	let mut size = Compact(item_count).encoded_size();
+	for item in &digest.logs {
+		size = size.checked_add(digest_item_encoded_size(item)?)?;
+	}
+	Some(size)
+}
+
+fn encode_digest_item_to<O: Output + ?Sized>(item: &DigestItem, out: &mut O) {
+	let (tag, engine, payload) = digest_item_parts(item);
+	out.push_byte(tag);
+	if let Some(engine) = engine {
+		out.write(engine);
+	}
+	if let Some(data) = payload {
+		let len = u32::try_from(data.len()).expect("digest item payload fits in u32");
+		Compact(len).encode_to(out);
+		out.write(data);
+	}
+}
+
 /// Returns `true` if `digest`'s SCALE-encoded length is at most
 /// [`max_encoded_digest_size`]`(block_number)`.
 ///
@@ -103,7 +152,10 @@ pub fn digest_within_max_size(digest: &Digest, block_number: u64) -> bool {
 		return false;
 	}
 	for item in &digest.logs {
-		size = size.saturating_add(item.encoded_size());
+		let Some(item_size) = digest_item_encoded_size(item) else {
+			return false;
+		};
+		size = size.saturating_add(item_size);
 		if size > max_size {
 			return false;
 		}
@@ -147,7 +199,7 @@ fn encode_digest_window(digest: &Digest) -> [u8; DIGEST_LOGS_SIZE] {
 		if out.is_full() {
 			break;
 		}
-		item.encode_to(&mut out);
+		encode_digest_item_to(item, &mut out);
 	}
 	out.buf
 }
@@ -167,7 +219,7 @@ fn encode_digest_window(digest: &Digest) -> [u8; DIGEST_LOGS_SIZE] {
 /// not exactly one `RuntimeEnvironmentUpdated` is also rejected, even below
 /// the cutoff.
 pub fn check_digest_commitment_window(digest: &Digest, block_number: u64) -> Result<(), usize> {
-	let encoded_len = digest.encoded_size();
+	let encoded_len = digest_encoded_size(digest).unwrap_or(usize::MAX);
 	if encoded_len == DIGEST_LOGS_SIZE {
 		return Ok(());
 	}
@@ -740,6 +792,32 @@ mod tests {
 			let copy_len = full.len().min(DIGEST_LOGS_SIZE);
 			expected[..copy_len].copy_from_slice(&full[..copy_len]);
 			assert_eq!(encode_digest_window(&digest), expected);
+			assert_eq!(digest_encoded_size(&digest), Some(full.len()));
+		}
+	}
+
+	#[test]
+	fn digest_item_helpers_match_scale_encoding_for_all_variants() {
+		let engine = *b"pow_";
+		for len in [0usize, 1, 63, 64, 16_383, 16_384] {
+			let payload = vec![0x5au8; len];
+			let variants = [
+				DigestItem::Other(payload.clone()),
+				DigestItem::Consensus(engine, payload.clone()),
+				DigestItem::Seal(engine, payload.clone()),
+				DigestItem::PreRuntime(engine, payload),
+				DigestItem::RuntimeEnvironmentUpdated,
+			];
+			for item in variants {
+				assert_eq!(digest_item_encoded_size(&item), Some(item.encode().len()));
+				let digest = Digest { logs: vec![item] };
+				let full = digest.encode();
+				assert_eq!(digest_encoded_size(&digest), Some(full.len()));
+				let mut expected = [0u8; DIGEST_LOGS_SIZE];
+				let copy_len = full.len().min(DIGEST_LOGS_SIZE);
+				expected[..copy_len].copy_from_slice(&full[..copy_len]);
+				assert_eq!(encode_digest_window(&digest), expected);
+			}
 		}
 	}
 }
