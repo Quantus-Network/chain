@@ -48,6 +48,7 @@ use sc_consensus::{
 };
 use sc_executor::RuntimeVersion;
 use sc_telemetry::{telemetry, TelemetryHandle, SUBSTRATE_INFO};
+use schnellru::{ByLength, LruMap};
 use sp_api::{
 	ApiExt, ApiRef, CallApiAt, CallApiAtParams, ConstructRuntimeApi, Core as CoreApi,
 	ProvideRuntimeApi,
@@ -83,7 +84,7 @@ use std::{
 	collections::{HashMap, HashSet},
 	marker::PhantomData,
 	path::PathBuf,
-	sync::Arc,
+	sync::{Arc, OnceLock},
 };
 
 use super::call_executor::LocalCallExecutor;
@@ -1864,11 +1865,37 @@ where
 				hash,
 				parent_hash,
 			);
-			return Ok(ImportResult::KnownBad);
+			return Err(ConsensusError::ClientImport(Error::NotInFinalizedChain.to_string()));
 		}
 
 		Ok(ImportResult::imported(false))
 	}
+}
+
+const FINALIZED_ANCESTRY_CACHE_CAPACITY: u32 = 16_384;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum AncestryHashKey {
+	Bytes32([u8; 32]),
+	Other(Box<[u8]>),
+}
+
+impl AncestryHashKey {
+	fn from_hash<H: AsRef<[u8]>>(hash: &H) -> Self {
+		let bytes = hash.as_ref();
+		if let Ok(fixed) = <[u8; 32]>::try_from(bytes) {
+			Self::Bytes32(fixed)
+		} else {
+			Self::Other(bytes.into())
+		}
+	}
+}
+
+fn finalized_ancestry_cache(
+) -> &'static Mutex<LruMap<(AncestryHashKey, AncestryHashKey), bool, ByLength>> {
+	static CACHE: OnceLock<Mutex<LruMap<(AncestryHashKey, AncestryHashKey), bool, ByLength>>> =
+		OnceLock::new();
+	CACHE.get_or_init(|| Mutex::new(LruMap::new(ByLength::new(FINALIZED_ANCESTRY_CACHE_CAPACITY))))
 }
 
 /// Returns `true` if a block at `number` with parent `(parent_hash, parent_number)` can extend the
@@ -1902,20 +1929,46 @@ where
 	if parent_number == info.finalized_number {
 		return Ok(parent_hash == info.finalized_hash);
 	}
+	if info.finalized_number.is_zero() && info.block_gap.is_none() {
+		return Ok(true);
+	}
 	if parent_hash == info.best_hash {
 		return Ok(true);
 	}
+
+	let finalized_key = AncestryHashKey::from_hash(&info.finalized_hash);
+	let mut visited = Vec::new();
 	let mut current_hash = parent_hash;
 	let mut current_number = parent_number;
-	while current_number > info.finalized_number {
-		if blockchain.hash(current_number)? == Some(current_hash) {
-			return Ok(true);
+	let extends = loop {
+		if current_number <= info.finalized_number {
+			break current_hash == info.finalized_hash;
+		}
+		let current_key = AncestryHashKey::from_hash(&current_hash);
+		if let Some(&cached) = finalized_ancestry_cache()
+			.lock()
+			.get(&(finalized_key.clone(), current_key.clone()))
+		{
+			break cached;
+		}
+		visited.push(current_key);
+		if current_number <= info.best_number &&
+			blockchain.hash(current_number)? == Some(current_hash)
+		{
+			break true;
 		}
 		let metadata = blockchain.header_metadata(current_hash)?;
 		current_hash = metadata.parent;
 		current_number = current_number.saturating_sub(One::one());
+	};
+
+	if !visited.is_empty() {
+		let mut cache = finalized_ancestry_cache().lock();
+		for key in visited.into_iter().rev() {
+			cache.insert((finalized_key.clone(), key), extends);
+		}
 	}
-	Ok(current_hash == info.finalized_hash)
+	Ok(extends)
 }
 
 /// A block that makes the runtime abort, or whose state root does not match its header, is
@@ -2299,7 +2352,10 @@ mod finalized_parent_check {
 		traits::{BlakeTwo256, Header as HeaderT},
 		OpaqueExtrinsic,
 	};
-	use std::collections::HashMap;
+	use std::{
+		collections::HashMap,
+		sync::atomic::{AtomicUsize, Ordering},
+	};
 
 	type TestHeader = Header<u32, BlakeTwo256>;
 	type TestBlock = Block<TestHeader, OpaqueExtrinsic>;
@@ -2308,6 +2364,8 @@ mod finalized_parent_check {
 		info: Info<TestBlock>,
 		headers: HashMap<H256, TestHeader>,
 		canonical: HashMap<u32, H256>,
+		hash_lookups: AtomicUsize,
+		metadata_reads: AtomicUsize,
 	}
 
 	impl MockBlockchain {
@@ -2349,7 +2407,22 @@ mod finalized_parent_check {
 				},
 				headers,
 				canonical,
+				hash_lookups: AtomicUsize::new(0),
+				metadata_reads: AtomicUsize::new(0),
 			}
+		}
+
+		fn reset_counts(&self) {
+			self.hash_lookups.store(0, Ordering::Relaxed);
+			self.metadata_reads.store(0, Ordering::Relaxed);
+		}
+
+		fn hash_lookups(&self) -> usize {
+			self.hash_lookups.load(Ordering::Relaxed)
+		}
+
+		fn metadata_reads(&self) -> usize {
+			self.metadata_reads.load(Ordering::Relaxed)
 		}
 
 		fn add_fork_block(&mut self, number: u32, parent_hash: H256, tag: u8) -> H256 {
@@ -2388,6 +2461,7 @@ mod finalized_parent_check {
 		}
 
 		fn hash(&self, number: u32) -> sp_blockchain::Result<Option<H256>> {
+			self.hash_lookups.fetch_add(1, Ordering::Relaxed);
 			Ok(self.canonical.get(&number).copied())
 		}
 	}
@@ -2399,6 +2473,7 @@ mod finalized_parent_check {
 			&self,
 			hash: H256,
 		) -> sp_blockchain::Result<CachedHeaderMetadata<TestBlock>> {
+			self.metadata_reads.fetch_add(1, Ordering::Relaxed);
 			self.headers
 				.get(&hash)
 				.map(CachedHeaderMetadata::from)
@@ -2461,5 +2536,61 @@ mod finalized_parent_check {
 
 		assert!(parent_extends_finalized_chain(&chain, 3, parent_hash, Some(2)).unwrap());
 		assert!(!parent_extends_finalized_chain(&chain, 4, chain.canonical[&3], Some(3)).unwrap());
+	}
+
+	#[test]
+	fn ignores_stale_canonical_index_entries_above_best_number() {
+		let mut chain = MockBlockchain::with_chain(2, 1);
+		let genesis = chain.canonical[&0];
+		let dead_1 = chain.add_fork_block(1, genesis, 41);
+		let dead_2 = chain.add_fork_block(2, dead_1, 42);
+		let dead_3 = chain.add_fork_block(3, dead_2, 43);
+		// Simulate a stale number-index entry left above `best_number` by a revert.
+		chain.canonical.insert(3, dead_3);
+
+		chain.reset_counts();
+		assert!(!parent_extends_finalized_chain(&chain, 4, dead_3, Some(3)).unwrap());
+		// Only height 2 (<= best_number) should be checked in the canonical index, not height 3.
+		assert_eq!(chain.hash_lookups(), 1);
+	}
+
+	#[test]
+	fn fast_paths_genesis_finality_without_walking() {
+		let mut chain = MockBlockchain::with_chain(20, 0);
+		let mut fork_tip = chain.canonical[&1];
+		for number in 2..=51 {
+			fork_tip = chain.add_fork_block(number, fork_tip, 55);
+		}
+
+		chain.reset_counts();
+		assert!(parent_extends_finalized_chain(&chain, 52, fork_tip, Some(51)).unwrap());
+		assert_eq!(chain.hash_lookups(), 0);
+		assert_eq!(chain.metadata_reads(), 0);
+	}
+
+	#[test]
+	fn caches_fork_ancestry_across_repeated_and_extending_checks() {
+		let mut chain = MockBlockchain::with_chain(10, 5);
+		let mut fork_tip = chain.canonical[&6];
+		for number in 7..=26 {
+			fork_tip = chain.add_fork_block(number, fork_tip, 77);
+		}
+
+		chain.reset_counts();
+		assert!(parent_extends_finalized_chain(&chain, 27, fork_tip, Some(26)).unwrap());
+		assert!(chain.metadata_reads() > 0);
+
+		chain.reset_counts();
+		for _ in 0..5 {
+			assert!(parent_extends_finalized_chain(&chain, 27, fork_tip, Some(26)).unwrap());
+		}
+		assert_eq!(chain.hash_lookups(), 0);
+		assert_eq!(chain.metadata_reads(), 0);
+
+		let extended_tip = chain.add_fork_block(27, fork_tip, 78);
+		chain.reset_counts();
+		assert!(parent_extends_finalized_chain(&chain, 28, extended_tip, Some(27)).unwrap());
+		assert_eq!(chain.hash_lookups(), 0);
+		assert_eq!(chain.metadata_reads(), 1);
 	}
 }

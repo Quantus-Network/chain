@@ -109,8 +109,7 @@ impl<B: BlockT> Error<B> {
 				Self::CheckInherents(_) |
 				Self::CheckInherentsExecution(_) |
 				Self::DigestWindowMismatch(..) |
-				Self::ParentNumberMismatch |
-				Self::NotInFinalizedChain
+				Self::ParentNumberMismatch
 		)
 	}
 }
@@ -651,8 +650,9 @@ where
 			Ok(ParentCheck::Extendable) => {},
 			Ok(ParentCheck::AlreadyInChain) => return Ok(block),
 			Ok(ParentCheck::NumberMismatch) => return Err(Error::<B>::ParentNumberMismatch.into()),
-			Ok(ParentCheck::NotInFinalizedChain) =>
-				return Err(Error::<B>::NotInFinalizedChain.into()),
+			// Finality can advance while a peer's response is in flight, so skip the runtime call
+			// and let `import_block` reject the block without disconnecting the sender.
+			Ok(ParentCheck::NotInFinalizedChain) => return Ok(block),
 			Err(error) => {
 				log::warn!(
 					target: LOG_TARGET,
@@ -1268,6 +1268,183 @@ mod tests {
 					.ok_or_else(|| sp_api::ApiError::UnknownBlock("no state".into()))
 			}
 		}
+
+		impl BlockBuilderApi<Block> for MockRuntimeApi {
+			fn apply_extrinsic(
+				_extrinsic: <Block as BlockT>::Extrinsic,
+			) -> sp_runtime::ApplyExtrinsicResult {
+				Ok(Ok(()))
+			}
+
+			fn finalize_block() -> <Block as BlockT>::Header {
+				sealed_header(Digest::default())
+			}
+
+			fn inherent_extrinsics(
+				_inherent: sp_inherents::InherentData,
+			) -> Vec<<Block as BlockT>::Extrinsic> {
+				Vec::new()
+			}
+
+			fn check_inherents(
+				_block: <Block as BlockT>::LazyBlock,
+				_data: sp_inherents::InherentData,
+			) -> sp_inherents::CheckInherentsResult {
+				sp_inherents::CheckInherentsResult::new()
+			}
+		}
+	}
+
+	impl BlockOf for MockRuntimeApi {
+		type Type = Block;
+	}
+
+	impl AuxStore for MockRuntimeApi {
+		fn insert_aux<
+			'a,
+			'b: 'a,
+			'c: 'a,
+			I: IntoIterator<Item = &'a (&'c [u8], &'c [u8])>,
+			D: IntoIterator<Item = &'a &'b [u8]>,
+		>(
+			&self,
+			_insert: I,
+			_delete: D,
+		) -> sp_blockchain::Result<()> {
+			Ok(())
+		}
+
+		fn get_aux(&self, _key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
+			Ok(None)
+		}
+	}
+
+	impl BlockBackend<Block> for MockRuntimeApi {
+		fn block_body(
+			&self,
+			_hash: H256,
+		) -> sp_blockchain::Result<Option<Vec<<Block as BlockT>::Extrinsic>>> {
+			Ok(None)
+		}
+
+		fn block_indexed_body(&self, _hash: H256) -> sp_blockchain::Result<Option<Vec<Vec<u8>>>> {
+			Ok(None)
+		}
+
+		fn block(
+			&self,
+			_hash: H256,
+		) -> sp_blockchain::Result<Option<sp_runtime::generic::SignedBlock<Block>>> {
+			Ok(None)
+		}
+
+		fn block_status(&self, hash: H256) -> sp_blockchain::Result<sp_consensus::BlockStatus> {
+			Ok(if self.headers.contains_key(&hash) {
+				sp_consensus::BlockStatus::InChainWithState
+			} else {
+				sp_consensus::BlockStatus::Unknown
+			})
+		}
+
+		fn justifications(
+			&self,
+			_hash: H256,
+		) -> sp_blockchain::Result<Option<sp_runtime::Justifications>> {
+			Ok(None)
+		}
+
+		fn block_hash(&self, number: u32) -> sp_blockchain::Result<Option<H256>> {
+			Ok(self.canonical.get(&number).copied())
+		}
+
+		fn indexed_transaction(&self, _hash: H256) -> sp_blockchain::Result<Option<Vec<u8>>> {
+			Ok(None)
+		}
+
+		fn requires_full_sync(&self) -> bool {
+			false
+		}
+	}
+
+	impl sc_client_api::Finalizer<Block, sc_client_db::Backend<Block>> for MockRuntimeApi {
+		fn apply_finality(
+			&self,
+			_operation: &mut sc_client_api::backend::ClientImportOperation<
+				Block,
+				sc_client_db::Backend<Block>,
+			>,
+			_block: H256,
+			_justification: Option<sp_runtime::Justification>,
+			_notify: bool,
+		) -> sp_blockchain::Result<()> {
+			Ok(())
+		}
+
+		fn finalize_block(
+			&self,
+			_block: H256,
+			_justification: Option<sp_runtime::Justification>,
+			_notify: bool,
+		) -> sp_blockchain::Result<()> {
+			Ok(())
+		}
+	}
+
+	struct NoopBlockImport;
+
+	#[async_trait::async_trait]
+	impl BlockImport<Block> for NoopBlockImport {
+		type Error = ConsensusError;
+
+		async fn check_block(
+			&self,
+			_block: BlockCheckParams<Block>,
+		) -> Result<ImportResult, Self::Error> {
+			Ok(ImportResult::imported(false))
+		}
+
+		async fn import_block(
+			&self,
+			_block: BlockImportParams<Block>,
+		) -> Result<ImportResult, Self::Error> {
+			Ok(ImportResult::imported(false))
+		}
+	}
+
+	struct CountingInherentProviders(Arc<std::sync::atomic::AtomicUsize>);
+
+	#[async_trait::async_trait]
+	impl CreateInherentDataProviders<Block, ()> for CountingInherentProviders {
+		type InherentDataProviders = sp_timestamp::InherentDataProvider;
+
+		async fn create_inherent_data_providers(
+			&self,
+			_parent: H256,
+			_extra_args: (),
+		) -> Result<Self::InherentDataProviders, Box<dyn std::error::Error + Send + Sync>> {
+			self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			Ok(sp_timestamp::InherentDataProvider::new(sp_timestamp::Timestamp::new(1_000_000)))
+		}
+	}
+
+	fn test_block_import(
+		client: Arc<MockRuntimeApi>,
+		inherent_calls: Arc<std::sync::atomic::AtomicUsize>,
+	) -> PowBlockImport<
+		Block,
+		NoopBlockImport,
+		MockRuntimeApi,
+		CountingInherentProviders,
+		sc_client_db::Backend<Block>,
+		100,
+	> {
+		PowBlockImport::new(
+			NoopBlockImport,
+			client,
+			0,
+			CountingInherentProviders(inherent_calls),
+			false,
+		)
 	}
 
 	// The mock implements the API traits on the value itself; wire up
@@ -1432,7 +1609,7 @@ mod tests {
 	}
 
 	#[test]
-	fn verifier_rejects_old_finalized_parent_without_calling_runtime() {
+	fn verifier_leaves_old_finalized_parent_to_import_without_calling_runtime() {
 		let client = Arc::new(MockRuntimeApi::with_chain(10, 5, Some(true)));
 		let old_parent = client.canonical[&2];
 		let header = <TestHeader as HeaderT>::new(
@@ -1445,10 +1622,8 @@ mod tests {
 		let params = BlockImportParams::<TestBlock>::new(BlockOrigin::NetworkBroadcast, header);
 		let verifier = PowVerifier::new(Arc::clone(&client), false);
 
-		let err = futures::executor::block_on(verifier.verify(params))
-			.err()
-			.expect("block on old finalized parent must be rejected");
-		assert!(err.contains("finalized chain"), "unexpected error: {err}");
+		futures::executor::block_on(verifier.verify(params))
+			.expect("finality-race parent must be left to import without disconnecting the peer");
 		assert_eq!(client.runtime_calls(), 0);
 	}
 
@@ -1470,7 +1645,7 @@ mod tests {
 	}
 
 	#[test]
-	fn verifier_rejects_non_finalized_sibling_and_dead_fork_without_calling_runtime() {
+	fn verifier_leaves_non_finalized_sibling_and_dead_fork_to_import_without_calling_runtime() {
 		let mut mock = MockRuntimeApi::with_chain(10, 5, Some(true));
 		let pre_finalized = mock.canonical[&4];
 		let sibling = mock.add_fork_block(5, pre_finalized, 1);
@@ -1483,10 +1658,8 @@ mod tests {
 				BlockOrigin::NetworkBroadcast,
 				sealed_header_with_parent(number, parent, canonical_digest()),
 			);
-			let err = futures::executor::block_on(verifier.verify(params))
-				.err()
-				.expect("block on non-finalized fork must be rejected");
-			assert!(err.contains("finalized chain"), "unexpected error: {err}");
+			futures::executor::block_on(verifier.verify(params))
+				.expect("non-finalized fork must be left to import without disconnecting the peer");
 		}
 		assert_eq!(client.runtime_calls(), 0);
 	}
@@ -1573,9 +1746,108 @@ mod tests {
 	}
 
 	#[test]
-	fn unextendable_parent_errors_are_reported_as_invalid_block() {
-		assert!(reported_as_invalid_block(Error::NotInFinalizedChain));
+	fn parent_error_peer_blame_semantics() {
+		assert!(!reported_as_invalid_block(Error::NotInFinalizedChain));
 		assert!(reported_as_invalid_block(Error::ParentNumberMismatch));
+	}
+
+	#[test]
+	fn import_block_rejects_unextendable_parent_without_calling_runtime_or_banning() {
+		let client = Arc::new(MockRuntimeApi::with_chain(10, 5, Some(true)));
+		let inherent_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let block_import = test_block_import(Arc::clone(&client), Arc::clone(&inherent_calls));
+		let old_parent = client.canonical[&2];
+		let header = <TestHeader as HeaderT>::new(
+			3,
+			H256::repeat_byte(8),
+			Default::default(),
+			old_parent,
+			canonical_digest(),
+		);
+		let mut params = BlockImportParams::<TestBlock>::new(BlockOrigin::NetworkBroadcast, header);
+		params.body = Some(Vec::new());
+		let params = futures::executor::block_on(extract_pow_seal::<TestBlock>(params)).unwrap();
+
+		let err = futures::executor::block_on(block_import.import_block(params))
+			.err()
+			.expect("block on old finalized parent must be rejected");
+		assert!(!is_invalid_block(&err), "finality race must not ban peer: {err:?}");
+		assert!(err.to_string().contains("finalized chain"), "unexpected error: {err}");
+		assert_eq!(client.runtime_calls(), 0);
+		assert_eq!(inherent_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+	}
+
+	#[test]
+	fn import_block_rejects_forged_parent_number_as_invalid_block_without_calling_runtime() {
+		let client = Arc::new(MockRuntimeApi::with_chain(10, 5, Some(true)));
+		let inherent_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let block_import = test_block_import(Arc::clone(&client), Arc::clone(&inherent_calls));
+		let old_parent = client.canonical[&2];
+		let mut params = BlockImportParams::<TestBlock>::new(
+			BlockOrigin::NetworkBroadcast,
+			sealed_header_with_parent(11, old_parent, canonical_digest()),
+		);
+		params.body = Some(Vec::new());
+		let params = futures::executor::block_on(extract_pow_seal::<TestBlock>(params)).unwrap();
+
+		let err = futures::executor::block_on(block_import.import_block(params))
+			.err()
+			.expect("block with mismatched parent number must be rejected");
+		assert!(is_invalid_block(&err), "forged height must be reported as invalid: {err:?}");
+		assert_eq!(client.runtime_calls(), 0);
+		assert_eq!(inherent_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+	}
+
+	#[test]
+	fn import_block_rejects_invalid_seal_before_creating_inherents() {
+		let client = Arc::new(MockRuntimeApi::with_chain(10, 5, Some(false)));
+		let inherent_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let block_import = test_block_import(Arc::clone(&client), Arc::clone(&inherent_calls));
+		let best = client.canonical[&10];
+		let mut params = BlockImportParams::<TestBlock>::new(
+			BlockOrigin::NetworkBroadcast,
+			sealed_header_with_parent(11, best, canonical_digest()),
+		);
+		params.body = Some(Vec::new());
+		let params = futures::executor::block_on(extract_pow_seal::<TestBlock>(params)).unwrap();
+
+		let err = futures::executor::block_on(block_import.import_block(params))
+			.err()
+			.expect("invalid seal must be rejected");
+		assert!(is_invalid_block(&err), "invalid seal must be reported as invalid: {err:?}");
+		assert_eq!(client.runtime_calls(), 1);
+		assert_eq!(inherent_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+	}
+
+	#[test]
+	fn import_block_skips_already_imported_block_unless_import_existing() {
+		let client = Arc::new(MockRuntimeApi::with_chain(10, 5, Some(false)));
+		let inherent_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let block_import = test_block_import(Arc::clone(&client), Arc::clone(&inherent_calls));
+		let existing_header = client.headers[&client.canonical[&3]].clone();
+
+		let mut params = BlockImportParams::<TestBlock>::new(
+			BlockOrigin::NetworkBroadcast,
+			existing_header.clone(),
+		);
+		params.body = Some(Vec::new());
+		let params = futures::executor::block_on(extract_pow_seal::<TestBlock>(params)).unwrap();
+		let res = futures::executor::block_on(block_import.import_block(params)).unwrap();
+		assert!(matches!(res, ImportResult::AlreadyInChain));
+		assert_eq!(client.runtime_calls(), 0);
+		assert_eq!(inherent_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+		let mut params =
+			BlockImportParams::<TestBlock>::new(BlockOrigin::NetworkBroadcast, existing_header);
+		params.import_existing = true;
+		params.body = Some(Vec::new());
+		let params = futures::executor::block_on(extract_pow_seal::<TestBlock>(params)).unwrap();
+		let err = futures::executor::block_on(block_import.import_block(params))
+			.err()
+			.expect("import_existing must proceed past already-in-chain short circuit");
+		assert!(is_invalid_block(&err));
+		assert_eq!(client.runtime_calls(), 1);
+		assert_eq!(inherent_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 	}
 
 	fn is_invalid_block(error: &ConsensusError) -> bool {
