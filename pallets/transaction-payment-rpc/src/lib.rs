@@ -274,11 +274,11 @@ mod tests {
 		let mut with_trailing = shallow.clone();
 		with_trailing.push(0xff);
 		let trailing_err = decode_query_extrinsic::<Nested>(&with_trailing, "test").unwrap_err();
-		assert_eq!(trailing_err.code(), Error::DecodeError.into());
+		assert_eq!(trailing_err.code(), i32::from(Error::DecodeError));
 
 		let mut too_deep = vec![1u8; MAX_EXTRINSIC_DEPTH as usize + 1];
 		too_deep.push(0u8);
 		let depth_err = decode_query_extrinsic::<Nested>(&too_deep, "test").unwrap_err();
-		assert_eq!(depth_err.code(), Error::DecodeError.into());
+		assert_eq!(depth_err.code(), i32::from(Error::DecodeError));
 	}
 }
