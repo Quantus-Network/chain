@@ -63,7 +63,7 @@ fn assert_dispatch_rejects_deep_input(method: &'static str, input: Vec<u8>) {
 		.unwrap_or("");
 	assert!(
 		message.contains("Bad input data provided to") &&
-			message.contains("Maximum recursion depth exceeded"),
+			message.contains("Maximum recursion depth reached when decoding"),
 		"unexpected panic for {method}: {message}"
 	);
 }

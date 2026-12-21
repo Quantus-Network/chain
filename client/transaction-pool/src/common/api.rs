@@ -774,7 +774,7 @@ mod validation_lane_tests {
 	#[test]
 	fn validate_transaction_decode_and_stack_errors_map_to_invalid_call() {
 		let depth_err = sp_api::ApiError::Application(Box::new(std::io::Error::other(
-			"Execution aborted due to panic: Bad input data provided to validate_transaction: Maximum recursion depth exceeded.",
+			"Execution aborted due to panic: Bad input data provided to validate_transaction: Maximum recursion depth reached when decoding.",
 		)));
 		assert_eq!(
 			map_validate_api_error(depth_err).expect("mapped to validity"),
