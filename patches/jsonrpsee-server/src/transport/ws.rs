@@ -12,6 +12,7 @@ use futures_util::{Future, StreamExt, TryStreamExt};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use jsonrpsee_core::server::{BoundedSubscriptions, MethodCallback, MethodSink, Methods};
+use jsonrpsee_core::JsonRawValue;
 use jsonrpsee_types::error::{reject_too_big_request, ErrorCode};
 use jsonrpsee_types::{ErrorObject, Id, Response, ResponsePayload};
 use soketto::connection::Error as SokettoError;
@@ -46,16 +47,41 @@ fn serialize_error(id: Id<'_>, err: ErrorObject<'_>) -> String {
 		.expect("JSON-RPC error serialization is infallible; qed")
 }
 
-fn is_unsubscribe_request(data: &[u8], methods: &Methods) -> bool {
-	let Some((idx, b'{')) = data.iter().enumerate().take(128).find(|(_, byte)| !byte.is_ascii_whitespace()) else {
-		return false;
-	};
-
-	let Ok(req) = serde_json::from_slice::<jsonrpsee_types::Request<'_>>(&data[idx..]) else {
-		return false;
-	};
-
+fn is_single_unsubscribe(req: &jsonrpsee_types::Request<'_>, methods: &Methods) -> bool {
 	matches!(methods.method_with_name(&req.method), Some((_, MethodCallback::Unsubscription(_))))
+}
+
+fn is_unsubscribe_request(data: &[u8], methods: &Methods, batch_requests_config: BatchRequestConfig) -> bool {
+	let Some((idx, first_byte)) = data.iter().enumerate().take(128).find(|(_, byte)| !byte.is_ascii_whitespace()) else {
+		return false;
+	};
+
+	match first_byte {
+		b'{' => {
+			let Ok(req) = serde_json::from_slice::<jsonrpsee_types::Request<'_>>(&data[idx..]) else {
+				return false;
+			};
+			is_single_unsubscribe(&req, methods)
+		}
+		b'[' => {
+			let max_len = match batch_requests_config {
+				BatchRequestConfig::Disabled => return false,
+				BatchRequestConfig::Limit(limit) => limit as usize,
+				BatchRequestConfig::Unlimited => usize::MAX,
+			};
+			let Ok(batch) = serde_json::from_slice::<Vec<&JsonRawValue>>(&data[idx..]) else {
+				return false;
+			};
+			if batch.is_empty() || batch.len() > max_len {
+				return false;
+			}
+			batch.into_iter().all(|call| match serde_json::from_str::<jsonrpsee_types::Request<'_>>(call.get()) {
+				Ok(req) => is_single_unsubscribe(&req, methods),
+				Err(_) => false,
+			})
+		}
+		_ => false,
+	}
 }
 
 fn total_inactivity_budget(p: PingConfig) -> Duration {
@@ -231,6 +257,7 @@ where
 			&rpc_tx,
 			&mut rpc_backpressured_rx,
 			&methods,
+			batch_requests_config,
 			&mut stopped,
 			&mut monitor,
 		)
@@ -295,7 +322,7 @@ where
 			}
 		};
 
-		if is_unsubscribe_request(&data, &methods) {
+		if is_unsubscribe_request(&data, &methods, batch_requests_config) {
 			if let Ok(unsub_permit) = unsub_in_flight.clone().try_acquire_owned() {
 				drop(permit);
 				spawn_ws_call(
@@ -413,9 +440,9 @@ impl<T> ReadMonitor<T> {
 		Some(frame)
 	}
 
-	fn take_pending_unsubscribe(&mut self, methods: &Methods) -> Option<Vec<u8>> {
+	fn take_pending_unsubscribe(&mut self, methods: &Methods, batch_requests_config: BatchRequestConfig) -> Option<Vec<u8>> {
 		let idx = self.pending_frames.iter().position(|frame| match frame {
-			Ok(data) => is_unsubscribe_request(data, methods),
+			Ok(data) => is_unsubscribe_request(data, methods, batch_requests_config),
 			Err(_) => false,
 		})?;
 		let Some(Ok(data)) = self.pending_frames.remove(idx) else {
@@ -489,6 +516,7 @@ async fn wait_for_read_capacity<T, S>(
 	rpc_tx: &mpsc::Sender<String>,
 	rpc_backpressured: &mut watch::Receiver<bool>,
 	methods: &Methods,
+	batch_requests_config: BatchRequestConfig,
 	stopped: &mut S,
 	monitor: &mut ReadMonitor<T>,
 ) -> ReadCapacity
@@ -498,7 +526,7 @@ where
 {
 	if !rpc_tx.is_closed() {
 		if let Ok(unsub_permit) = unsub_in_flight.clone().try_acquire_owned() {
-			if let Some(data) = monitor.take_pending_unsubscribe(methods) {
+			if let Some(data) = monitor.take_pending_unsubscribe(methods, batch_requests_config) {
 				return ReadCapacity::ReadyUnsubscribe(unsub_permit, data);
 			}
 		}
@@ -537,7 +565,7 @@ where
 				}
 				Some(Ok(Incoming::Data(data))) => {
 					monitor.record_activity();
-					if is_unsubscribe_request(&data, methods) {
+					if is_unsubscribe_request(&data, methods, batch_requests_config) {
 						if let Ok(unsub_permit) = unsub_in_flight.clone().try_acquire_owned() {
 							return ReadCapacity::ReadyUnsubscribe(unsub_permit, data);
 						}

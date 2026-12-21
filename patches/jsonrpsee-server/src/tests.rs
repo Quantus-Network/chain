@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use crate::transport::http::attach_connection_guard;
 use crate::utils::{DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS, DEFAULT_MAX_IN_FLIGHT_WS_CALLS_PER_CONN};
-use crate::{ConnectionGuard, ConnectionState, HttpBody, HttpResponse, PingConfig, RpcModule, ServerBuilder};
+use crate::{
+	BatchRequestConfig, ConnectionGuard, ConnectionState, HttpBody, HttpResponse, PingConfig, RpcModule, ServerBuilder,
+};
 use futures_util::io::{BufReader, BufWriter};
 use http_body::Body as _;
 use http_body_util::BodyExt as _;
@@ -902,6 +904,271 @@ async fn ws_unsubscribe_succeeds_while_all_in_flight_call_permits_are_occupied()
 		buf.clear();
 		rx.receive_data(&mut buf).await.unwrap();
 	}
+
+	drop((tx, rx));
+	handle.stop().unwrap();
+	handle.stopped().await;
+}
+
+#[tokio::test]
+async fn ws_batched_unsubscribe_admission_respects_batch_config_and_rejects_mixed_bypass() {
+	let entered = Arc::new(AtomicUsize::new(0));
+	let stopped_count = Arc::new(AtomicUsize::new(0));
+	let release = Arc::new(Notify::new());
+
+	let mut module = RpcModule::new(());
+	let entered_clone = entered.clone();
+	let release_clone = release.clone();
+	module
+		.register_async_method("hold", move |_, _, _| {
+			let entered = entered_clone.clone();
+			let release = release_clone.clone();
+			async move {
+				entered.fetch_add(1, Ordering::SeqCst);
+				release.notified().await;
+				"held"
+			}
+		})
+		.unwrap();
+	module.register_method("ping_rpc", |_, _, _| "pong").unwrap();
+
+	let stopped_clone = stopped_count.clone();
+	module
+		.register_subscription("sub_hold", "sub_hold_notif", "unsub_hold", move |_, pending, _, _| {
+			let stopped = stopped_clone.clone();
+			async move {
+				let sink = pending.accept().await.unwrap();
+				sink.closed().await;
+				stopped.fetch_add(1, Ordering::SeqCst);
+			}
+		})
+		.unwrap();
+
+	const IN_FLIGHT_CAP: u32 = 2;
+	let server = ServerBuilder::default()
+		.set_max_in_flight_ws_calls_per_connection(IN_FLIGHT_CAP)
+		.set_batch_request_config(BatchRequestConfig::Limit(2))
+		.build("127.0.0.1:0")
+		.await
+		.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let (mut tx, mut rx) = connect_ws(addr).await;
+	let mut buf = Vec::new();
+	let mut sub_ids = Vec::new();
+	for id in 1..=4 {
+		tx.send_text(format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"sub_hold"}}"#)).await.unwrap();
+		tx.flush().await.unwrap();
+		buf.clear();
+		rx.receive_data(&mut buf).await.unwrap();
+		let accept: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+		sub_ids.push(accept["result"].clone());
+	}
+
+	// Occupy all in-flight call permits with blocked RPC calls.
+	for id in 10..(10 + IN_FLIGHT_CAP) {
+		tx.send_text(format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"hold"}}"#)).await.unwrap();
+	}
+	tx.flush().await.unwrap();
+
+	tokio::time::timeout(Duration::from_secs(2), async {
+		while entered.load(Ordering::SeqCst) < IN_FLIGHT_CAP as usize {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("all WS call permits should be occupied");
+
+	// A 1-element all-unsubscribe batch must bypass blocked call permits.
+	let single_batch = format!(r#"[{{"jsonrpc":"2.0","id":90,"method":"unsub_hold","params":[{}]}}]"#, sub_ids[0]);
+	tx.send_text(single_batch).await.unwrap();
+	tx.flush().await.unwrap();
+
+	buf.clear();
+	tokio::time::timeout(Duration::from_secs(2), rx.receive_data(&mut buf))
+		.await
+		.expect("1-element unsubscribe batch should not be blocked by occupied call permits")
+		.unwrap();
+	let rp: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+	assert_eq!(rp, serde_json::json!([{"jsonrpc":"2.0","id":90,"result":true}]));
+
+	// A 2-element all-unsubscribe batch within Limit(2) must also bypass blocked call permits.
+	let pair_batch = format!(
+		r#"[{{"jsonrpc":"2.0","id":91,"method":"unsub_hold","params":[{}]}},{{"jsonrpc":"2.0","id":92,"method":"unsub_hold","params":[{}]}}]"#,
+		sub_ids[1], sub_ids[2]
+	);
+	tx.send_text(pair_batch).await.unwrap();
+	tx.flush().await.unwrap();
+
+	buf.clear();
+	tokio::time::timeout(Duration::from_secs(2), rx.receive_data(&mut buf))
+		.await
+		.expect("2-element unsubscribe batch within Limit(2) should not be blocked")
+		.unwrap();
+	let rp: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+	assert_eq!(
+		rp,
+		serde_json::json!([
+			{"jsonrpc":"2.0","id":91,"result":true},
+			{"jsonrpc":"2.0","id":92,"result":true}
+		])
+	);
+
+	tokio::time::timeout(Duration::from_secs(2), async {
+		while stopped_count.load(Ordering::SeqCst) < 3 {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("batched unsubscribes should terminate all three subscriptions");
+
+	// Mixed batches and batches exceeding Limit(2) must NOT bypass ordinary call admission.
+	let mixed_batch = format!(
+		r#"[{{"jsonrpc":"2.0","id":93,"method":"unsub_hold","params":[{}]}},{{"jsonrpc":"2.0","id":94,"method":"ping_rpc"}}]"#,
+		sub_ids[3]
+	);
+	let oversized_batch = format!(
+		r#"[{{"jsonrpc":"2.0","id":95,"method":"unsub_hold","params":[{}]}},{{"jsonrpc":"2.0","id":96,"method":"unsub_hold","params":[{}]}},{{"jsonrpc":"2.0","id":97,"method":"unsub_hold","params":[{}]}}]"#,
+		sub_ids[3], sub_ids[3], sub_ids[3]
+	);
+	tx.send_text(mixed_batch).await.unwrap();
+	tx.send_text(oversized_batch).await.unwrap();
+	tx.flush().await.unwrap();
+
+	buf.clear();
+	let unexpected = tokio::time::timeout(Duration::from_millis(150), rx.receive_data(&mut buf)).await;
+	assert!(unexpected.is_err(), "mixed and oversized batches must wait for ordinary call permits");
+
+	// Releasing blocked calls allows the queued mixed and oversized batches to complete normally.
+	release.notify_waiters();
+	let mut saw_holds = 0usize;
+	let mut saw_mixed = false;
+	let mut saw_oversized_err = false;
+	tokio::time::timeout(Duration::from_secs(2), async {
+		while saw_holds < IN_FLIGHT_CAP as usize || !saw_mixed || !saw_oversized_err {
+			buf.clear();
+			rx.receive_data(&mut buf).await.unwrap();
+			let val: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+			if val.is_array() {
+				assert_eq!(
+					val,
+					serde_json::json!([
+						{"jsonrpc":"2.0","id":93,"result":true},
+						{"jsonrpc":"2.0","id":94,"result":"pong"}
+					])
+				);
+				saw_mixed = true;
+			} else if val.get("result") == Some(&serde_json::json!("held")) {
+				saw_holds += 1;
+			} else if val.get("error").is_some() {
+				saw_oversized_err = true;
+			}
+		}
+	})
+	.await
+	.expect("queued mixed and oversized batches should complete once call permits are freed");
+
+	drop((tx, rx));
+	handle.stop().unwrap();
+	handle.stopped().await;
+}
+
+#[tokio::test]
+async fn ws_batched_unsubscribe_does_not_bypass_when_batching_disabled() {
+	let entered = Arc::new(AtomicUsize::new(0));
+	let release = Arc::new(Notify::new());
+
+	let mut module = RpcModule::new(());
+	let entered_clone = entered.clone();
+	let release_clone = release.clone();
+	module
+		.register_async_method("hold", move |_, _, _| {
+			let entered = entered_clone.clone();
+			let release = release_clone.clone();
+			async move {
+				entered.fetch_add(1, Ordering::SeqCst);
+				release.notified().await;
+				"held"
+			}
+		})
+		.unwrap();
+	module
+		.register_subscription("sub_hold", "sub_hold_notif", "unsub_hold", |_, pending, _, _| async move {
+			let sink = pending.accept().await.unwrap();
+			sink.closed().await;
+		})
+		.unwrap();
+
+	const IN_FLIGHT_CAP: u32 = 2;
+	let server = ServerBuilder::default()
+		.set_max_in_flight_ws_calls_per_connection(IN_FLIGHT_CAP)
+		.set_batch_request_config(BatchRequestConfig::Disabled)
+		.build("127.0.0.1:0")
+		.await
+		.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let (mut tx, mut rx) = connect_ws(addr).await;
+	tx.send_text(r#"{"jsonrpc":"2.0","id":1,"method":"sub_hold"}"#).await.unwrap();
+	tx.flush().await.unwrap();
+	let mut buf = Vec::new();
+	rx.receive_data(&mut buf).await.unwrap();
+	let sub_id = serde_json::from_slice::<serde_json::Value>(&buf).unwrap()["result"].clone();
+
+	for id in 10..(10 + IN_FLIGHT_CAP) {
+		tx.send_text(format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"hold"}}"#)).await.unwrap();
+	}
+	tx.flush().await.unwrap();
+
+	tokio::time::timeout(Duration::from_secs(2), async {
+		while entered.load(Ordering::SeqCst) < IN_FLIGHT_CAP as usize {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("all WS call permits should be occupied");
+
+	// When batching is disabled, a batched unsubscribe must NOT bypass ordinary call admission.
+	let disabled_batch = format!(r#"[{{"jsonrpc":"2.0","id":90,"method":"unsub_hold","params":[{sub_id}]}}]"#);
+	tx.send_text(disabled_batch).await.unwrap();
+	tx.flush().await.unwrap();
+
+	buf.clear();
+	let unexpected = tokio::time::timeout(Duration::from_millis(150), rx.receive_data(&mut buf)).await;
+	assert!(unexpected.is_err(), "disabled batch must not bypass call permits");
+
+	// Single-request unsubscribe still bypasses normally.
+	let single_unsub = format!(r#"{{"jsonrpc":"2.0","id":91,"method":"unsub_hold","params":[{sub_id}]}}"#);
+	tx.send_text(single_unsub).await.unwrap();
+	tx.flush().await.unwrap();
+
+	buf.clear();
+	tokio::time::timeout(Duration::from_secs(2), rx.receive_data(&mut buf))
+		.await
+		.expect("single unsubscribe should still bypass when batching is disabled")
+		.unwrap();
+	let rp: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+	assert_eq!(rp, serde_json::json!({"jsonrpc":"2.0","id":91,"result":true}));
+
+	release.notify_waiters();
+	let mut saw_holds = 0usize;
+	let mut saw_disabled_err = false;
+	tokio::time::timeout(Duration::from_secs(2), async {
+		while saw_holds < IN_FLIGHT_CAP as usize || !saw_disabled_err {
+			buf.clear();
+			rx.receive_data(&mut buf).await.unwrap();
+			let val: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+			if val.get("result") == Some(&serde_json::json!("held")) {
+				saw_holds += 1;
+			} else if val.get("error").is_some() {
+				saw_disabled_err = true;
+			}
+		}
+	})
+	.await
+	.expect("disabled batch should return an error once call permits are freed");
 
 	drop((tx, rx));
 	handle.stop().unwrap();
