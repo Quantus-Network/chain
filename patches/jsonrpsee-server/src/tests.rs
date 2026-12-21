@@ -402,6 +402,116 @@ async fn ws_inactivity_timeout_fires_during_outbound_backpressure() {
 }
 
 #[tokio::test]
+async fn ws_responsive_client_with_queued_requests_survives_pings_past_inactivity_limit() {
+	let mut module = RpcModule::new(());
+	module
+		.register_async_method("slow_echo", |_, _, _| async move {
+			tokio::time::sleep(Duration::from_millis(400)).await;
+			"ok"
+		})
+		.unwrap();
+
+	let server = ServerBuilder::default()
+		.enable_ws_ping(
+			PingConfig::new()
+				.ping_interval(Duration::from_millis(50))
+				.inactive_limit(Duration::from_millis(150))
+				.max_failures(1),
+		)
+		.build("127.0.0.1:0")
+		.await
+		.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let (mut tx, mut rx) = connect_ws(addr).await;
+
+	const TOTAL_CALLS: usize = MAX_IN_FLIGHT_CALLS_PER_CONN + 2;
+	for id in 0..TOTAL_CALLS {
+		let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"slow_echo"}}"#);
+		tx.send_text(req).await.unwrap();
+	}
+	tx.flush().await.unwrap();
+
+	// Continuously drain replies (which also auto-answers incoming server pings with pongs).
+	let mut buf = Vec::new();
+	for _ in 0..TOTAL_CALLS {
+		buf.clear();
+		rx.receive_data(&mut buf).await.expect("responsive client should receive all replies");
+	}
+
+	drop((tx, rx));
+	handle.stop().unwrap();
+	handle.stopped().await;
+}
+
+async fn assert_responsive_backpressured_client_survives_pings(message_buffer_capacity: u32) {
+	let calls = Arc::new(AtomicUsize::new(0));
+	let payload = Arc::new("e".repeat(512 * 1024));
+	let mut module = RpcModule::new(());
+	let calls_clone = calls.clone();
+	module
+		.register_method("big_reply", move |_, _, _| {
+			calls_clone.fetch_add(1, Ordering::SeqCst);
+			(*payload).clone()
+		})
+		.unwrap();
+
+	let server = ServerBuilder::default()
+		.max_response_body_size(1024 * 1024)
+		.set_message_buffer_capacity(message_buffer_capacity)
+		.enable_ws_ping(
+			PingConfig::new()
+				.ping_interval(Duration::from_millis(50))
+				.inactive_limit(Duration::from_millis(200))
+				.max_failures(1),
+		)
+		.build("127.0.0.1:0")
+		.await
+		.unwrap();
+	let addr = server.local_addr().unwrap();
+	let handle = server.start(module);
+
+	let (mut tx, mut rx) = connect_ws(addr).await;
+
+	const TOTAL_CALLS: usize = 40;
+	for id in 0..TOTAL_CALLS {
+		let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"big_reply"}}"#);
+		tx.send_text(req).await.unwrap();
+	}
+	tx.flush().await.unwrap();
+
+	// Pause briefly (< stall timeout) so outbound backpressure and request queueing both engage.
+	tokio::time::sleep(Duration::from_millis(80)).await;
+	let executed_while_paused = calls.load(Ordering::SeqCst);
+	assert!(
+		executed_while_paused < TOTAL_CALLS,
+		"expected outbound backpressure to pause request admission; executed {executed_while_paused}/{TOTAL_CALLS}",
+	);
+
+	// Drain all replies steadily across multiple ping intervals (> inactive_limit total).
+	let mut buf = Vec::new();
+	for _ in 0..TOTAL_CALLS {
+		tokio::time::sleep(Duration::from_millis(5)).await;
+		buf.clear();
+		rx.receive_data(&mut buf).await.expect("responsive backpressured client should receive all replies");
+	}
+	assert_eq!(calls.load(Ordering::SeqCst), TOTAL_CALLS);
+
+	drop((tx, rx));
+	handle.stop().unwrap();
+	handle.stopped().await;
+}
+
+#[tokio::test]
+async fn ws_responsive_client_under_outbound_backpressure_survives_pings() {
+	// Exercise both non-full ingress queueing (control frames still read) and full ingress queueing
+	// (local read suppression active).
+	assert_responsive_backpressured_client_survives_pings(64).await;
+	assert_responsive_backpressured_client_survives_pings(4).await;
+}
+
+#[tokio::test]
 async fn ws_stop_completes_while_backpressured_with_pings_disabled() {
 	let payload = Arc::new("d".repeat(512 * 1024));
 	let mut module = RpcModule::new(());

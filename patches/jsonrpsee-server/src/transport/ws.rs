@@ -9,7 +9,7 @@ use crate::utils::MAX_IN_FLIGHT_CALLS_PER_CONN;
 use crate::{HttpBody, HttpRequest, HttpResponse, PingConfig, LOG_TARGET};
 
 use futures_util::io::{BufReader, BufWriter};
-use futures_util::{Future, StreamExt, TryStreamExt};
+use futures_util::{Future, FutureExt, StreamExt, TryStreamExt};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use jsonrpsee_core::server::{BoundedSubscriptions, MethodSink, Methods};
@@ -126,7 +126,12 @@ where
 	.fuse();
 
 	tokio::pin!(ws_stream);
-	let mut monitor = ReadMonitor::new(ws_stream, ping_config);
+	let mut monitor = ReadMonitor::new(
+		ws_stream,
+		ping_config,
+		message_buffer_capacity as usize,
+		max_request_body_size as usize,
+	);
 
 	let result = loop {
 		let permit =
@@ -242,11 +247,20 @@ struct ReadMonitor<T> {
 	ping_config: Option<PingConfig>,
 	last_active: Instant,
 	missed_pings: usize,
-	pending_frame: Option<Result<Vec<u8>, SokettoError>>,
+	pending_frames: VecDeque<Result<Vec<u8>, SokettoError>>,
+	pending_bytes: usize,
+	max_pending_frames: usize,
+	max_pending_bytes: usize,
+	read_paused: bool,
 }
 
 impl<T> ReadMonitor<T> {
-	fn new(ws_stream: T, ping_config: Option<PingConfig>) -> Self {
+	fn new(
+		ws_stream: T,
+		ping_config: Option<PingConfig>,
+		max_pending_frames: usize,
+		max_pending_bytes: usize,
+	) -> Self {
 		let inactivity_check = match ping_config {
 			Some(p) => {
 				let mut ticker = interval_at(tokio::time::Instant::now() + p.ping_interval, p.ping_interval);
@@ -262,8 +276,46 @@ impl<T> ReadMonitor<T> {
 			ping_config,
 			last_active: Instant::now(),
 			missed_pings: 0,
-			pending_frame: None,
+			pending_frames: VecDeque::new(),
+			pending_bytes: 0,
+			max_pending_frames: max_pending_frames.max(1),
+			max_pending_bytes: max_pending_bytes.max(1),
+			read_paused: false,
 		}
+	}
+
+	fn can_read_more(&self) -> bool {
+		self.pending_frames.len() < self.max_pending_frames && self.pending_bytes < self.max_pending_bytes
+	}
+
+	fn sync_read_pause(&mut self) -> bool {
+		let can_read = self.can_read_more();
+		if can_read && self.read_paused {
+			self.read_paused = false;
+			self.last_active = Instant::now();
+		} else if !can_read {
+			self.read_paused = true;
+		}
+		can_read
+	}
+
+	fn push_pending(&mut self, frame: Result<Vec<u8>, SokettoError>) {
+		if let Ok(data) = &frame {
+			self.pending_bytes = self.pending_bytes.saturating_add(data.len());
+		}
+		self.pending_frames.push_back(frame);
+	}
+
+	fn pop_pending(&mut self) -> Option<Result<Vec<u8>, SokettoError>> {
+		let frame = self.pending_frames.pop_front()?;
+		if let Ok(data) = &frame {
+			self.pending_bytes = self.pending_bytes.saturating_sub(data.len());
+		}
+		if self.read_paused && self.can_read_more() {
+			self.read_paused = false;
+			self.last_active = Instant::now();
+		}
+		Some(frame)
 	}
 
 	fn inactivity_exceeded(&mut self) -> bool {
@@ -337,6 +389,8 @@ where
 	tokio::pin!(capacity_fut);
 
 	loop {
+		let can_read = monitor.sync_read_pause();
+
 		tokio::select! {
 			biased;
 			_ = &mut *stopped => return ReadCapacity::Stopped,
@@ -344,20 +398,22 @@ where
 				Some(permit) => return ReadCapacity::Ready(permit),
 				None => return ReadCapacity::ConnectionClosed,
 			},
-			item = monitor.ws_stream.next(), if monitor.pending_frame.is_none() => match item {
+			item = monitor.ws_stream.next(), if can_read => match item {
 				None | Some(Err(SokettoError::Closed)) => return ReadCapacity::ConnectionClosed,
 				Some(Ok(Incoming::Pong)) => {
 					monitor.last_active = Instant::now();
 				}
 				Some(Ok(Incoming::Data(data))) => {
-					monitor.pending_frame = Some(Ok(data));
+					monitor.last_active = Instant::now();
+					monitor.push_pending(Ok(data));
 				}
 				Some(Err(err @ SokettoError::MessageTooLarge { .. })) => {
-					monitor.pending_frame = Some(Err(err));
+					monitor.last_active = Instant::now();
+					monitor.push_pending(Err(err));
 				}
 				Some(Err(err)) => return ReadCapacity::Err(err),
 			},
-			_ = monitor.inactivity_check.next(), if monitor.ping_config.is_some() => {
+			_ = monitor.inactivity_check.next(), if can_read && monitor.ping_config.is_some() => {
 				if monitor.inactivity_exceeded() {
 					return ReadCapacity::ConnectionClosed;
 				}
@@ -413,6 +469,52 @@ fn compute_write_deadline(
 	}
 }
 
+/// Sends a WebSocket ping while honoring stop, shutdown, and stall deadlines.
+/// Returns `false` if the send task should abort.
+async fn send_ping_guarded<S>(
+	ws_sender: &mut Sender,
+	stop: &mut oneshot::Receiver<SendTaskShutdown>,
+	server_stopped: &mut std::pin::Pin<&mut S>,
+	server_stopped_fired: &mut bool,
+	shutdown_deadline: &mut Option<tokio::time::Instant>,
+	stall_timeout: Option<Duration>,
+) -> bool
+where
+	S: Future<Output = ()> + Send,
+{
+	let ping_fut = send_ping(ws_sender);
+	let write_deadline = compute_write_deadline(stall_timeout, *shutdown_deadline)
+		.unwrap_or_else(|| tokio::time::Instant::now() + POST_STOP_DRAIN_TIMEOUT);
+	let stall_sleep = tokio::time::sleep_until(write_deadline);
+	tokio::pin!(ping_fut, stall_sleep);
+
+	loop {
+		tokio::select! {
+			biased;
+			_ = &mut *stop => return false,
+			res = &mut ping_fut => {
+				if let Err(err) = res {
+					tracing::debug!(target: LOG_TARGET, "WS send ping error: {}", err);
+					return false;
+				}
+				return true;
+			}
+			_ = server_stopped.as_mut(), if !*server_stopped_fired => {
+				*server_stopped_fired = true;
+				let deadline = *shutdown_deadline
+					.get_or_insert_with(|| tokio::time::Instant::now() + POST_STOP_DRAIN_TIMEOUT);
+				if deadline < stall_sleep.deadline() {
+					stall_sleep.as_mut().reset(deadline);
+				}
+			}
+			_ = &mut stall_sleep => {
+				tracing::debug!(target: LOG_TARGET, "WS ping stalled past deadline; closing connection");
+				return false;
+			}
+		}
+	}
+}
+
 /// A task that waits for new messages via the `rx` handoff channel and sends them out on the
 /// WebSocket, buffering at most `max_buffered_messages` messages and `max_buffered_bytes` bytes.
 async fn send_task<S>(params: SendTaskParams<S>)
@@ -456,6 +558,23 @@ where
 	tokio::pin!(ping_interval, server_stopped);
 
 	'outer: loop {
+		if !drain_requested
+			&& ping_config.is_some()
+			&& matches!(ping_interval.next().now_or_never(), Some(Some(_)))
+			&& !send_ping_guarded(
+				&mut ws_sender,
+				&mut stop,
+				&mut server_stopped,
+				&mut server_stopped_fired,
+				&mut shutdown_deadline,
+				stall_timeout,
+			)
+			.await
+		{
+			clean_close = false;
+			break 'outer;
+		}
+
 		let next_message = if let Some(queued) = queue.pop_front() {
 			update_backpressure(&backpressured_tx, queue.len(), buffered_bytes, max_buffered_messages, max_buffered_bytes);
 			queued
@@ -489,6 +608,26 @@ where
 							break 'outer;
 						}
 					},
+					_ = &mut server_stopped, if !server_stopped_fired => {
+						server_stopped_fired = true;
+						shutdown_deadline
+							.get_or_insert_with(|| tokio::time::Instant::now() + POST_STOP_DRAIN_TIMEOUT);
+					}
+					_ = ping_interval.next(), if ping_config.is_some() => {
+						if !send_ping_guarded(
+							&mut ws_sender,
+							&mut stop,
+							&mut server_stopped,
+							&mut server_stopped_fired,
+							&mut shutdown_deadline,
+							stall_timeout,
+						)
+						.await
+						{
+							clean_close = false;
+							break 'outer;
+						}
+					}
 					msg = rx.recv() => match msg {
 						Some(message) => {
 							buffered_bytes = buffered_bytes.saturating_add(message.len());
@@ -503,50 +642,6 @@ where
 						}
 						None => break 'outer,
 					},
-					_ = &mut server_stopped, if !server_stopped_fired => {
-						server_stopped_fired = true;
-						shutdown_deadline
-							.get_or_insert_with(|| tokio::time::Instant::now() + POST_STOP_DRAIN_TIMEOUT);
-					}
-					_ = ping_interval.next(), if ping_config.is_some() => {
-						let ping_fut = send_ping(&mut ws_sender);
-						let write_deadline = compute_write_deadline(stall_timeout, shutdown_deadline)
-							.unwrap_or_else(|| tokio::time::Instant::now() + POST_STOP_DRAIN_TIMEOUT);
-						let stall_sleep = tokio::time::sleep_until(write_deadline);
-						tokio::pin!(ping_fut, stall_sleep);
-
-						loop {
-							tokio::select! {
-								biased;
-								_ = &mut stop => {
-									clean_close = false;
-									break 'outer;
-								}
-								res = &mut ping_fut => {
-									if let Err(err) = res {
-										tracing::debug!(target: LOG_TARGET, "WS send ping error: {}", err);
-										clean_close = false;
-										break 'outer;
-									}
-									break;
-								}
-								_ = &mut server_stopped, if !server_stopped_fired => {
-									server_stopped_fired = true;
-									let deadline = *shutdown_deadline.get_or_insert_with(|| {
-										tokio::time::Instant::now() + POST_STOP_DRAIN_TIMEOUT
-									});
-									if deadline < stall_sleep.deadline() {
-										stall_sleep.as_mut().reset(deadline);
-									}
-								}
-								_ = &mut stall_sleep => {
-									tracing::debug!(target: LOG_TARGET, "WS ping stalled past deadline; closing connection");
-									clean_close = false;
-									break 'outer;
-								}
-							}
-						}
-					}
 				}
 			}
 		};
@@ -658,13 +753,14 @@ where
 	S: Future<Output = ()> + Unpin,
 	T: StreamExt<Item = Result<Incoming, SokettoError>> + Unpin,
 {
-	if let Some(pending) = monitor.pending_frame.take() {
-		monitor.last_active = Instant::now();
+	if let Some(pending) = monitor.pop_pending() {
 		return match pending {
 			Ok(data) => Receive::Ok(data),
 			Err(err) => Receive::Err(err),
 		};
 	}
+
+	monitor.sync_read_pause();
 
 	loop {
 		tokio::select! {
