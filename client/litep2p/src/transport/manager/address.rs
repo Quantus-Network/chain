@@ -18,7 +18,7 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
-use crate::{error::DialError, PeerId};
+use crate::{addresses::MAX_MULTIADDR_SIZE, error::DialError, PeerId};
 
 use ip_network::IpNetwork;
 use multiaddr::{Multiaddr, Protocol};
@@ -239,6 +239,10 @@ impl AddressStore {
 	/// Otherwise, the score will be updated only for connection events (non-zero scores),
 	/// not for re-adding the same address which should not overwrite connection history.
 	pub fn insert(&mut self, record: AddressRecord) {
+		if record.address.as_ref().len() > MAX_MULTIADDR_SIZE {
+			return;
+		}
+
 		if let Entry::Occupied(mut occupied) = self.addresses.entry(record.address.clone()) {
 			// Only update score for connection events (non-zero scores).
 			// Re-adding an address (score 0) via rediscovery should not wipe out
@@ -622,5 +626,18 @@ mod tests {
 		assert_eq!(store.addresses.len(), 2);
 		assert!(store.addresses.contains_key(first_record.address()));
 		assert!(store.addresses.contains_key(fourth_record.address()));
+	}
+
+	#[test]
+	fn rejects_oversized_address() {
+		let mut store = AddressStore::new();
+		let peer = PeerId::random();
+		let oversized = Multiaddr::empty()
+			.with(Protocol::Dns("a".repeat(MAX_MULTIADDR_SIZE).into()))
+			.with(Protocol::Tcp(30333))
+			.with(Protocol::P2p(peer.into()));
+
+		store.insert(AddressRecord::from_multiaddr(oversized).unwrap());
+		assert!(store.is_empty());
 	}
 }

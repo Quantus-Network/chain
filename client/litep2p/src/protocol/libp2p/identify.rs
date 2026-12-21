@@ -21,6 +21,7 @@
 //! [`/ipfs/identify/1.0.0`](https://github.com/libp2p/specs/blob/master/identify/README.md) implementation.
 
 use crate::{
+	addresses::MAX_MULTIADDR_SIZE,
 	codec::ProtocolCodec,
 	crypto::PublicKey,
 	error::{Error, SubstreamError},
@@ -55,9 +56,10 @@ const _PUSH_PROTOCOL_NAME: &str = "/ipfs/id/push/1.0.0";
 /// Default agent version.
 const DEFAULT_AGENT: &str = "litep2p/1.0.0";
 
-/// Size for `/ipfs/ping/1.0.0` payloads.
-// TODO: https://github.com/paritytech/litep2p/issues/334 what is the max size?
-const IDENTIFY_PAYLOAD_SIZE: usize = 4096;
+/// Maximum payload size for `/ipfs/id/1.0.0` messages.
+///
+/// Sized for ML-DSA-87 public keys (2,597 bytes protobuf-encoded) plus protocols and addresses.
+const IDENTIFY_PAYLOAD_SIZE: usize = 16384;
 
 mod identify_schema {
 	include!(concat!(env!("OUT_DIR"), "/identify.rs"));
@@ -184,6 +186,9 @@ pub(crate) struct Identify {
 	/// Protocols supported by the local node, filled by `Litep2p`.
 	protocols: Vec<String>,
 
+	/// Maximum payload size in bytes for identify messages.
+	max_payload_size: usize,
+
 	/// Pending outbound substreams.
 	pending_outbound: FuturesStream<BoxFuture<'static, crate::Result<IdentifyResponse>>>,
 
@@ -199,6 +204,10 @@ impl Identify {
 		// supported protocols.
 		let public = config.public.expect("public key to always be supplied by litep2p; qed");
 		let local_peer_id = public.to_peer_id();
+		let max_payload_size = match config.codec {
+			ProtocolCodec::UnsignedVarint(Some(size)) => size,
+			_ => IDENTIFY_PAYLOAD_SIZE,
+		};
 
 		Self {
 			service,
@@ -211,6 +220,7 @@ impl Identify {
 			pending_inbound: FuturesStream::new(),
 			pending_outbound: FuturesStream::new(),
 			protocols: config.protocols.iter().map(|protocol| protocol.to_string()).collect(),
+			max_payload_size,
 		}
 	}
 
@@ -258,19 +268,24 @@ impl Identify {
 			},
 		};
 
-		let mut listen_addr: HashSet<_> =
-			self.service.listen_addresses().into_iter().map(|addr| addr.to_vec()).collect();
-		listen_addr
-			.extend(self.service.public_addresses().inner.read().iter().map(|addr| addr.to_vec()));
+		let listen_addrs =
+			self.service.listen_addresses().into_iter().map(|addr| addr.to_vec()).chain(
+				self.service
+					.public_addresses()
+					.get_addresses()
+					.into_iter()
+					.map(|addr| addr.to_vec()),
+			);
 
-		let identify = identify_schema::Identify {
-			protocol_version: Some(self.protocol_version.clone()),
-			agent_version: Some(self.user_agent.clone()),
-			public_key: Some(self.public.to_protobuf_encoding()),
-			listen_addrs: listen_addr.into_iter().collect(),
+		let identify = build_identify_response(
+			self.protocol_version.clone(),
+			self.user_agent.clone(),
+			self.public.to_protobuf_encoding(),
 			observed_addr,
-			protocols: self.protocols.clone(),
-		};
+			self.protocols.clone(),
+			listen_addrs,
+			self.max_payload_size,
+		);
 
 		tracing::trace!(
 			target: LOG_TARGET,
@@ -351,6 +366,15 @@ impl Identify {
                 .listen_addrs
                 .iter()
                 .filter_map(|address| {
+                    if address.len() > MAX_MULTIADDR_SIZE {
+                        tracing::debug!(
+                            target: LOG_TARGET,
+                            ?peer,
+                            len = address.len(),
+                            "peer identified provided oversized listen address; discarding",
+                        );
+                        return None;
+                    }
                     let address = Multiaddr::try_from(address.clone()).ok()?;
 
                     // Ensure the address ends with the provided peer ID and is not empty.
@@ -371,6 +395,15 @@ impl Identify {
 
             let observed_address =
                 info.observed_addr.and_then(|address| {
+                    if address.len() > MAX_MULTIADDR_SIZE {
+                        tracing::debug!(
+                            target: LOG_TARGET,
+                            ?peer,
+                            len = address.len(),
+                            "peer identified provided oversized observed address; discarding",
+                        );
+                        return None;
+                    }
                     let address = Multiaddr::try_from(address).ok()?;
 
                     if address.is_empty() {
@@ -453,6 +486,52 @@ impl Identify {
 	}
 }
 
+fn build_identify_response(
+	protocol_version: String,
+	agent_version: String,
+	public_key: Vec<u8>,
+	observed_addr: Option<Vec<u8>>,
+	protocols: Vec<String>,
+	listen_addrs: impl IntoIterator<Item = Vec<u8>>,
+	max_payload_size: usize,
+) -> identify_schema::Identify {
+	let mut identify = identify_schema::Identify {
+		protocol_version: Some(protocol_version),
+		agent_version: Some(agent_version),
+		public_key: Some(public_key),
+		listen_addrs: Vec::new(),
+		observed_addr,
+		protocols,
+	};
+
+	if identify.encoded_len() > max_payload_size {
+		identify.observed_addr = None;
+	}
+	while identify.encoded_len() > max_payload_size && !identify.protocols.is_empty() {
+		identify.protocols.pop();
+	}
+	if identify.encoded_len() > max_payload_size {
+		identify.agent_version = None;
+	}
+	if identify.encoded_len() > max_payload_size {
+		identify.protocol_version = None;
+	}
+
+	let mut seen = HashSet::new();
+	for address in listen_addrs {
+		if !seen.insert(address.clone()) {
+			continue;
+		}
+
+		identify.listen_addrs.push(address);
+		if identify.encoded_len() > max_payload_size {
+			identify.listen_addrs.pop();
+		}
+	}
+
+	identify
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -517,5 +596,75 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	#[test]
+	fn identify_response_trims_addresses_to_payload_cap() {
+		let keypair = crate::crypto::dilithium::Keypair::generate();
+		let public_key = PublicKey::from(keypair.public());
+		let peer = public_key.to_peer_id();
+		let primary: Multiaddr = format!("/ip6/::1/tcp/30333/p2p/{peer}").parse().unwrap();
+
+		let mut candidates = vec![primary.to_vec(), vec![0u8; IDENTIFY_PAYLOAD_SIZE]];
+		for port in 1000u16..1400u16 {
+			let address: Multiaddr = format!("/ip6/::9/tcp/{port}/p2p/{peer}").parse().unwrap();
+			candidates.push(address.to_vec());
+		}
+
+		let response = build_identify_response(
+			"/substrate/1.0".to_string(),
+			"quantus-node/1.0".to_string(),
+			public_key.to_protobuf_encoding(),
+			Some(primary.to_vec()),
+			vec!["/ipfs/id/1.0.0".to_string(), "/ipfs/kad/1.0.0".to_string()],
+			candidates,
+			IDENTIFY_PAYLOAD_SIZE,
+		);
+
+		assert!(response.encoded_len() <= IDENTIFY_PAYLOAD_SIZE);
+		assert!(response.listen_addrs.contains(&primary.to_vec()));
+		assert!(response.listen_addrs.len() > 1);
+		assert!(response.listen_addrs.len() < 401);
+	}
+
+	#[tokio::test]
+	async fn identify_succeeds_when_public_addresses_exceed_payload_cap() {
+		let (mut litep2p1, mut event_stream1, _peer1) = create_litep2p();
+		let (mut litep2p2, mut event_stream2, _peer2) = create_litep2p();
+		let litep2p1_address = litep2p1.listen_addresses().next().unwrap();
+
+		for port in 1000u16..1400u16 {
+			let multiaddr: Multiaddr = format!("/ip6/::9/tcp/{port}").parse().unwrap();
+			assert!(litep2p1.public_addresses().add_address(multiaddr).unwrap());
+		}
+
+		litep2p2.dial_address(litep2p1_address.clone()).await.unwrap();
+
+		tokio::spawn(async move {
+			loop {
+				tokio::select! {
+					_ = litep2p1.next_event() => {}
+					_event = event_stream1.next() => {}
+				}
+			}
+		});
+
+		tokio::time::timeout(Duration::from_secs(10), async {
+			loop {
+				tokio::select! {
+					_ = litep2p2.next_event() => {}
+					event = event_stream2.next() => match event {
+						Some(IdentifyEvent::PeerIdentified { listen_addresses, .. }) => {
+							assert!(!listen_addresses.is_empty());
+							assert!(listen_addresses.len() < 400);
+							break;
+						},
+						_ => {},
+					}
+				}
+			}
+		})
+		.await
+		.expect("identify should succeed with trimmed address list");
 	}
 }

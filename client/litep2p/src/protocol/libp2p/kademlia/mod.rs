@@ -21,6 +21,7 @@
 //! [`/ipfs/kad/1.0.0`](https://github.com/libp2p/specs/blob/master/kad-dht/README.md) implementation.
 
 use crate::{
+	codec::ProtocolCodec,
 	error::{Error, ImmediateDialError, SubstreamError},
 	protocol::{
 		libp2p::kademlia::{
@@ -155,6 +156,9 @@ pub(crate) struct Kademlia {
 	/// Replication factor.
 	replication_factor: usize,
 
+	/// Maximum message size in bytes.
+	max_message_size: usize,
+
 	/// Record store.
 	store: MemoryStore,
 
@@ -195,6 +199,10 @@ impl Kademlia {
 		}
 
 		let store = MemoryStore::with_config(local_peer_id, config.memory_store_config);
+		let max_message_size = match config.codec {
+			ProtocolCodec::UnsignedVarint(Some(size)) => size,
+			_ => config::DEFAULT_MAX_MESSAGE_SIZE,
+		};
 
 		Self {
 			service,
@@ -212,6 +220,7 @@ impl Kademlia {
 			validation_mode: config.validation_mode,
 			record_ttl: config.record_ttl,
 			replication_factor: config.replication_factor,
+			max_message_size,
 			engine: QueryEngine::new(local_peer_id, config.replication_factor, PARALLELISM_FACTOR),
 		}
 	}
@@ -510,6 +519,7 @@ impl Kademlia {
 							&target,
 							self.routing_table
 								.closest(&Key::new(target.as_ref()), self.replication_factor),
+							self.max_message_size,
 						);
 						self.executor.send_message(peer, None, message.into(), substream);
 					},
@@ -549,6 +559,7 @@ impl Kademlia {
 					let message = KademliaMessage::put_value_response(
 						record.key.clone(),
 						record.value.clone(),
+						self.max_message_size,
 					);
 					self.executor.send_message_eat_failure(peer, None, message, substream);
 					// TODO: replace this with `send_message` as part of
@@ -593,8 +604,12 @@ impl Kademlia {
 							.routing_table
 							.closest(&Key::new(key.as_ref()), self.replication_factor);
 
-						let message =
-							KademliaMessage::get_value_response(key, closest_peers, value);
+						let message = KademliaMessage::get_value_response(
+							key,
+							closest_peers,
+							value,
+							self.max_message_size,
+						);
 						self.executor.send_message(peer, None, message.into(), substream);
 					},
 					(None, None) => tracing::debug!(
@@ -703,8 +718,11 @@ impl Kademlia {
 							.routing_table
 							.closest(&Key::new(key.as_ref()), self.replication_factor);
 
-						let message =
-							KademliaMessage::get_providers_response(providers, &closer_peers);
+						let message = KademliaMessage::get_providers_response(
+							providers,
+							&closer_peers,
+							self.max_message_size,
+						);
 						self.executor.send_message(peer, None, message.into(), substream);
 					},
 					(None, None) => tracing::debug!(
@@ -927,7 +945,11 @@ impl Kademlia {
 					"add provider record to found peers",
 				);
 
-				let message = KademliaMessage::add_provider(provided_key.clone(), provider);
+				let message = KademliaMessage::add_provider(
+					provided_key.clone(),
+					provider,
+					self.max_message_size,
+				);
 
 				for peer in &peers {
 					if let Err(error) = self.open_substream_or_dial(
@@ -1390,7 +1412,6 @@ impl Kademlia {
 mod tests {
 	use super::*;
 	use crate::{
-		codec::ProtocolCodec,
 		mock::substream::DummySubstream,
 		transport::{
 			manager::{SubstreamKeepAlive, TransportManager, TransportManagerBuilder},
@@ -1518,6 +1539,7 @@ mod tests {
 				KademliaMessage::add_provider(
 					RecordKey::from(vec![1, 2, 3]),
 					ContentProvider { peer, addresses: Vec::new() },
+					config::DEFAULT_MAX_MESSAGE_SIZE,
 				),
 			),
 		];

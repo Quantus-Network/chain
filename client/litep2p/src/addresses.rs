@@ -25,6 +25,9 @@ use parking_lot::RwLock;
 
 use crate::PeerId;
 
+/// Maximum serialized byte length accepted for a [`Multiaddr`] in discovery and address stores.
+pub const MAX_MULTIADDR_SIZE: usize = 512;
+
 /// Set of the public addresses of the local node.
 ///
 /// The format of the addresses stored in the set contain the local peer ID.
@@ -93,6 +96,10 @@ fn ensure_local_peer(
 		address.push(Protocol::P2p(local_peer_id.into()));
 	}
 
+	if address.as_ref().len() > MAX_MULTIADDR_SIZE {
+		return Err(InsertionError::AddressTooLarge);
+	}
+
 	Ok(address)
 }
 
@@ -103,6 +110,8 @@ pub enum InsertionError {
 	EmptyAddress,
 	/// The address contains a different peer ID than the local peer ID.
 	DifferentPeerId,
+	/// The serialized address exceeds [`MAX_MULTIADDR_SIZE`].
+	AddressTooLarge,
 }
 
 #[cfg(test)]
@@ -152,5 +161,17 @@ mod tests {
 		assert_eq!(addresses.len(), 2);
 		assert!(addresses.contains(&address1.with(Protocol::P2p(peer_id.into()))));
 		assert!(addresses.contains(&address2.with(Protocol::P2p(peer_id.into()))));
+	}
+
+	#[test]
+	fn rejects_oversized_address() {
+		let peer_id = PeerId::random();
+		let addresses = PublicAddresses::new(peer_id);
+		let oversized =
+			Multiaddr::from_str(&format!("/dns/{}/tcp/30333", "a".repeat(MAX_MULTIADDR_SIZE)))
+				.unwrap();
+
+		assert_eq!(addresses.add_address(oversized), Err(InsertionError::AddressTooLarge));
+		assert!(addresses.get_addresses().is_empty());
 	}
 }

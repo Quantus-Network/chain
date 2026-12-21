@@ -135,15 +135,32 @@ impl KademliaMessage {
 		buf.freeze()
 	}
 
-	/// Create `FIND_NODE` response.
-	pub fn find_node_response<K: AsRef<[u8]>>(key: K, peers: Vec<KademliaPeer>) -> Vec<u8> {
-		let message = schema::kademlia::Message {
+	/// Create `FIND_NODE` response trimmed to `max_message_size`.
+	pub fn find_node_response<K: AsRef<[u8]>>(
+		key: K,
+		peers: Vec<KademliaPeer>,
+		max_message_size: usize,
+	) -> Vec<u8> {
+		let mut message = schema::kademlia::Message {
 			key: key.as_ref().to_vec(),
 			cluster_level_raw: 10,
 			r#type: schema::kademlia::MessageType::FindNode.into(),
-			closer_peers: peers.iter().map(|peer| peer.into()).collect(),
 			..Default::default()
 		};
+
+		if message.encoded_len() > max_message_size {
+			message.cluster_level_raw = 0;
+		}
+		if message.encoded_len() > max_message_size {
+			message.key.clear();
+		}
+
+		push_peers_within_limit(
+			&mut message,
+			peers.iter().map(Into::into),
+			max_message_size,
+			|message| &mut message.closer_peers,
+		);
 
 		let mut buf = Vec::with_capacity(message.encoded_len());
 		message.encode(&mut buf).expect("Vec<u8> to provide needed capacity");
@@ -151,9 +168,9 @@ impl KademliaMessage {
 		buf
 	}
 
-	/// Create `PUT_VALUE` response.
-	pub fn put_value_response(key: RecordKey, value: Vec<u8>) -> Bytes {
-		let message = schema::kademlia::Message {
+	/// Create `PUT_VALUE` response trimmed to `max_message_size`.
+	pub fn put_value_response(key: RecordKey, value: Vec<u8>, max_message_size: usize) -> Bytes {
+		let mut message = schema::kademlia::Message {
 			key: key.to_vec(),
 			cluster_level_raw: 10,
 			r#type: schema::kademlia::MessageType::PutValue.into(),
@@ -165,26 +182,51 @@ impl KademliaMessage {
 			..Default::default()
 		};
 
+		if message.encoded_len() > max_message_size {
+			message.key.clear();
+			message.cluster_level_raw = 0;
+		}
+
 		let mut buf = BytesMut::with_capacity(message.encoded_len());
 		message.encode(&mut buf).expect("BytesMut to provide needed capacity");
 
 		buf.freeze()
 	}
 
-	/// Create `GET_VALUE` response.
+	/// Create `GET_VALUE` response trimmed to `max_message_size`.
 	pub fn get_value_response(
 		key: RecordKey,
 		peers: Vec<KademliaPeer>,
 		record: Option<Record>,
+		max_message_size: usize,
 	) -> Vec<u8> {
-		let message = schema::kademlia::Message {
+		let mut message = schema::kademlia::Message {
 			key: key.to_vec(),
 			cluster_level_raw: 10,
 			r#type: schema::kademlia::MessageType::GetValue.into(),
-			closer_peers: peers.iter().map(|peer| peer.into()).collect(),
 			record: record.map(record_to_schema),
 			..Default::default()
 		};
+
+		if message.encoded_len() > max_message_size {
+			message.cluster_level_raw = 0;
+		}
+		if message.encoded_len() > max_message_size && message.record.is_some() {
+			message.key.clear();
+		}
+		if message.encoded_len() > max_message_size {
+			message.record = None;
+		}
+		if message.encoded_len() > max_message_size {
+			message.key.clear();
+		}
+
+		push_peers_within_limit(
+			&mut message,
+			peers.iter().map(Into::into),
+			max_message_size,
+			|message| &mut message.closer_peers,
+		);
 
 		let mut buf = Vec::with_capacity(message.encoded_len());
 		message.encode(&mut buf).expect("Vec<u8> to provide needed capacity");
@@ -192,20 +234,30 @@ impl KademliaMessage {
 		buf
 	}
 
-	/// Create `ADD_PROVIDER` message with `provider`.
-	pub fn add_provider(provided_key: RecordKey, provider: ContentProvider) -> Bytes {
+	/// Create `ADD_PROVIDER` message with `provider`, trimmed to `max_message_size`.
+	pub fn add_provider(
+		provided_key: RecordKey,
+		provider: ContentProvider,
+		max_message_size: usize,
+	) -> Bytes {
 		let peer = KademliaPeer::new(
 			provider.peer,
 			provider.addresses,
 			ConnectionType::CanConnect, // ignored by message recipient
 		);
-		let message = schema::kademlia::Message {
+		let mut message = schema::kademlia::Message {
 			key: provided_key.clone().to_vec(),
 			cluster_level_raw: 10,
 			r#type: schema::kademlia::MessageType::AddProvider.into(),
-			provider_peers: std::iter::once((&peer).into()).collect(),
 			..Default::default()
 		};
+
+		push_peers_within_limit(
+			&mut message,
+			std::iter::once(schema::kademlia::Peer::from(&peer)),
+			max_message_size,
+			|message| &mut message.provider_peers,
+		);
 
 		let mut buf = BytesMut::with_capacity(message.encoded_len());
 		message.encode(&mut buf).expect("BytesMut to provide needed capacity");
@@ -228,31 +280,37 @@ impl KademliaMessage {
 		buf.freeze()
 	}
 
-	/// Create `GET_PROVIDERS` response.
+	/// Create `GET_PROVIDERS` response trimmed to `max_message_size`.
 	pub fn get_providers_response(
 		providers: Vec<ContentProvider>,
 		closer_peers: &[KademliaPeer],
+		max_message_size: usize,
 	) -> Vec<u8> {
-		let provider_peers = providers
-			.into_iter()
-			.map(|p| {
-				KademliaPeer::new(
-					p.peer,
-					p.addresses,
-					// `ConnectionType` is ignored by a recipient
-					ConnectionType::NotConnected,
-				)
-			})
-			.map(|p| (&p).into())
-			.collect();
+		let provider_peers = providers.into_iter().map(|provider| {
+			let peer = KademliaPeer::new(
+				provider.peer,
+				provider.addresses,
+				// `ConnectionType` is ignored by a recipient
+				ConnectionType::NotConnected,
+			);
+			schema::kademlia::Peer::from(&peer)
+		});
 
-		let message = schema::kademlia::Message {
+		let mut message = schema::kademlia::Message {
 			cluster_level_raw: 10,
 			r#type: schema::kademlia::MessageType::GetProviders.into(),
-			closer_peers: closer_peers.iter().map(Into::into).collect(),
-			provider_peers,
 			..Default::default()
 		};
+
+		push_peers_within_limit(&mut message, provider_peers, max_message_size, |message| {
+			&mut message.provider_peers
+		});
+		push_peers_within_limit(
+			&mut message,
+			closer_peers.iter().map(Into::into),
+			max_message_size,
+			|message| &mut message.closer_peers,
+		);
 
 		let mut buf = Vec::with_capacity(message.encoded_len());
 		message.encode(&mut buf).expect("Vec<u8> to provide needed capacity");
@@ -350,6 +408,45 @@ impl KademliaMessage {
 	}
 }
 
+fn push_peers_within_limit(
+	message: &mut schema::kademlia::Message,
+	peers: impl IntoIterator<Item = schema::kademlia::Peer>,
+	max_message_size: usize,
+	select_peers: impl Fn(&mut schema::kademlia::Message) -> &mut Vec<schema::kademlia::Peer>,
+) {
+	for peer in peers {
+		select_peers(message).push(peer);
+		if message.encoded_len() <= max_message_size {
+			continue;
+		}
+
+		let mut peer = select_peers(message).pop().expect("peer was just pushed");
+		let original_addresses = std::mem::take(&mut peer.addrs);
+		let had_addresses = !original_addresses.is_empty();
+
+		select_peers(message).push(peer);
+		if message.encoded_len() > max_message_size {
+			select_peers(message).pop();
+			continue;
+		}
+
+		for address in original_addresses {
+			select_peers(message)
+				.last_mut()
+				.expect("peer was just pushed")
+				.addrs
+				.push(address);
+			if message.encoded_len() > max_message_size {
+				select_peers(message).last_mut().expect("peer was just pushed").addrs.pop();
+			}
+		}
+
+		if had_addresses && select_peers(message).last().is_some_and(|peer| peer.addrs.is_empty()) {
+			select_peers(message).pop();
+		}
+	}
+}
+
 fn record_to_schema(record: Record) -> schema::kademlia::Record {
 	schema::kademlia::Record {
 		key: record.key.into(),
@@ -390,6 +487,28 @@ fn record_from_schema(record: schema::kademlia::Record) -> Option<Record> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use multiaddr::{Multiaddr, Protocol};
+
+	fn make_addresses(peer: PeerId, count: usize, label_len: usize) -> Vec<Multiaddr> {
+		let prefix = "a".repeat(label_len);
+		(0..count)
+			.map(|index| {
+				Multiaddr::empty()
+					.with(Protocol::Dns(format!("{prefix}-{index}.example").into()))
+					.with(Protocol::Tcp(30333))
+					.with(Protocol::P2p(peer.into()))
+			})
+			.collect()
+	}
+
+	fn make_peer(address_count: usize, label_len: usize) -> KademliaPeer {
+		let peer = PeerId::random();
+		KademliaPeer::new(
+			peer,
+			make_addresses(peer, address_count, label_len),
+			ConnectionType::Connected,
+		)
+	}
 
 	#[test]
 	fn non_empty_publisher_and_ttl_are_preserved() {
@@ -422,5 +541,123 @@ mod tests {
 		let got_record = record_from_schema(record_to_schema(record.clone())).unwrap();
 
 		assert_eq!(got_record, record);
+	}
+
+	#[test]
+	fn find_node_response_trims_to_max_message_size() {
+		let max_message_size = 8 * 1024;
+		let peers: Vec<_> = (0..20).map(|_| make_peer(10, 200)).collect();
+		let target = PeerId::random().to_bytes();
+
+		let encoded = KademliaMessage::find_node_response(&target, peers, max_message_size);
+		assert!(encoded.len() <= max_message_size);
+
+		let decoded = KademliaMessage::from_bytes(BytesMut::from(&encoded[..]), 20)
+			.expect("trimmed FIND_NODE response must decode");
+		match decoded {
+			KademliaMessage::FindNode { peers, .. } => {
+				assert!(!peers.is_empty());
+				assert!(peers.len() < 20);
+				assert!(peers.iter().all(|peer| !peer.addresses().is_empty()));
+			},
+			other => panic!("unexpected message: {other:?}"),
+		}
+	}
+
+	#[test]
+	fn get_value_response_preserves_record_and_trims_closer_peers() {
+		let max_message_size = 70 * 1024;
+		let key = RecordKey::from(vec![7u8; 32]);
+		let record = Record::new(key.clone(), vec![42u8; 64 * 1024]);
+		let peers: Vec<_> = (0..20).map(|_| make_peer(10, 200)).collect();
+
+		let encoded = KademliaMessage::get_value_response(
+			key.clone(),
+			peers,
+			Some(record.clone()),
+			max_message_size,
+		);
+		assert!(encoded.len() <= max_message_size);
+
+		let decoded = KademliaMessage::from_bytes(BytesMut::from(&encoded[..]), 20)
+			.expect("trimmed GET_VALUE response must decode");
+		match decoded {
+			KademliaMessage::GetRecord { record: decoded_record, peers, .. } => {
+				let decoded_record = decoded_record.expect("record must be preserved");
+				assert_eq!(decoded_record.key, key);
+				assert_eq!(decoded_record.value, record.value);
+				assert!(!peers.is_empty());
+			},
+			other => panic!("unexpected message: {other:?}"),
+		}
+	}
+
+	#[test]
+	fn get_providers_response_trims_providers_and_closer_peers() {
+		let max_message_size = 4 * 1024;
+		let providers: Vec<_> = (0..10)
+			.map(|_| {
+				let peer = PeerId::random();
+				ContentProvider { peer, addresses: make_addresses(peer, 8, 200) }
+			})
+			.collect();
+		let closer_peers: Vec<_> = (0..10).map(|_| make_peer(8, 200)).collect();
+
+		let encoded =
+			KademliaMessage::get_providers_response(providers, &closer_peers, max_message_size);
+		assert!(encoded.len() <= max_message_size);
+
+		let decoded = KademliaMessage::from_bytes(BytesMut::from(&encoded[..]), 20)
+			.expect("trimmed GET_PROVIDERS response must decode");
+		match decoded {
+			KademliaMessage::GetProviders { providers, .. } => {
+				assert!(!providers.is_empty());
+				assert!(providers.iter().all(|provider| !provider.addresses().is_empty()));
+			},
+			other => panic!("unexpected message: {other:?}"),
+		}
+	}
+
+	#[test]
+	fn put_value_response_drops_duplicate_key_to_fit_cap() {
+		let key = RecordKey::from(vec![3u8; 512]);
+		let value = vec![9u8; 1024];
+		let max_message_size = 1600;
+
+		let encoded =
+			KademliaMessage::put_value_response(key.clone(), value.clone(), max_message_size);
+		assert!(encoded.len() <= max_message_size);
+
+		let decoded = KademliaMessage::from_bytes(BytesMut::from(&encoded[..]), 20)
+			.expect("trimmed PUT_VALUE response must decode");
+		match decoded {
+			KademliaMessage::PutValue { record } => {
+				assert_eq!(record.key, key);
+				assert_eq!(record.value, value);
+			},
+			other => panic!("unexpected message: {other:?}"),
+		}
+	}
+
+	#[test]
+	fn add_provider_trims_addresses_to_fit_cap() {
+		let peer = PeerId::random();
+		let key = RecordKey::from(vec![5u8; 32]);
+		let provider = ContentProvider { peer, addresses: make_addresses(peer, 20, 200) };
+		let max_message_size = 1024;
+
+		let encoded = KademliaMessage::add_provider(key, provider, max_message_size);
+		assert!(encoded.len() <= max_message_size);
+
+		let decoded = KademliaMessage::from_bytes(BytesMut::from(&encoded[..]), 20)
+			.expect("trimmed ADD_PROVIDER must decode");
+		match decoded {
+			KademliaMessage::AddProvider { providers, .. } => {
+				assert_eq!(providers.len(), 1);
+				assert!(!providers[0].addresses().is_empty());
+				assert!(providers[0].addresses().len() < 20);
+			},
+			other => panic!("unexpected message: {other:?}"),
+		}
 	}
 }

@@ -22,6 +22,7 @@
 //! Kademlia routing table implementation.
 
 use crate::{
+	addresses::MAX_MULTIADDR_SIZE,
 	protocol::libp2p::kademlia::{
 		bucket::{KBucket, KBucketEntry},
 		types::{ConnectionType, Distance, KademliaPeer, Key, U256},
@@ -193,6 +194,7 @@ impl RoutingTable {
 					address.with(Protocol::P2p(peer.into()))
 				}
 			})
+			.filter(|address| address.as_ref().len() <= MAX_MULTIADDR_SIZE)
 			.collect();
 
 		if addresses.is_empty() {

@@ -25,6 +25,7 @@
 //! Kademlia types.
 
 use crate::{
+	addresses::MAX_MULTIADDR_SIZE,
 	protocol::libp2p::kademlia::schema,
 	transport::manager::address::{AddressRecord, AddressStore},
 	PeerId,
@@ -305,6 +306,9 @@ impl TryFrom<&schema::kademlia::Peer> for KademliaPeer {
 
 		let mut address_store = AddressStore::new();
 		for address in record.addrs.iter() {
+			if address.len() > MAX_MULTIADDR_SIZE {
+				continue;
+			}
 			let Ok(address) = Multiaddr::try_from(address.clone()) else {
 				continue;
 			};

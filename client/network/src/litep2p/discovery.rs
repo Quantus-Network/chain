@@ -28,13 +28,14 @@ use futures::{FutureExt, Stream};
 use futures_timer::Delay;
 use ip_network::IpNetwork;
 use litep2p::{
+	addresses::MAX_MULTIADDR_SIZE,
 	protocol::{
 		libp2p::{
 			identify::{Config as IdentifyConfig, IdentifyEvent},
 			kademlia::{
 				Config as KademliaConfig, ConfigBuilder as KademliaConfigBuilder, ContentProvider,
 				IncomingRecordValidationMode, KademliaEvent, KademliaHandle, PeerRecord, QueryId,
-				Quorum, Record, RecordKey,
+				Quorum, Record, RecordKey, RoutingTableUpdateMode,
 			},
 			ping::{Config as PingConfig, PingEvent},
 		},
@@ -301,6 +302,7 @@ impl Discovery {
 			KademliaConfigBuilder::new()
 				.with_known_peers(known_peers)
 				.with_protocol_names(protocol_names)
+				.with_routing_table_update_mode(RoutingTableUpdateMode::Manual)
 				.with_incoming_records_validation_mode(IncomingRecordValidationMode::Manual)
 				.build()
 		};
@@ -356,9 +358,18 @@ impl Discovery {
 			return
 		}
 
-		let addresses = addresses
+		let addresses: Vec<_> = addresses
 			.into_iter()
 			.filter_map(|address| {
+				if address.as_ref().len() > MAX_MULTIADDR_SIZE {
+					log::trace!(
+						target: LOG_TARGET,
+						"ignoring oversized self-reported address from {peer}."
+					);
+
+					return None
+				}
+
 				if !self.allow_non_global_addresses && !Discovery::can_add_to_dht(&address) {
 					log::trace!(
 						target: LOG_TARGET,
@@ -371,6 +382,10 @@ impl Discovery {
 				Some(address)
 			})
 			.collect();
+
+		if addresses.is_empty() {
+			return
+		}
 
 		log::trace!(
 			target: LOG_TARGET,
@@ -505,6 +520,15 @@ impl Discovery {
 	) -> (bool, Option<Multiaddr>) {
 		log::trace!(target: LOG_TARGET, "verify new external address: {address}");
 
+		if address.as_ref().len() > MAX_MULTIADDR_SIZE {
+			log::trace!(
+				target: LOG_TARGET,
+				"ignoring oversized externally reported address from {peer}."
+			);
+
+			return (false, None);
+		}
+
 		if !self.allow_non_global_addresses && !Discovery::can_add_to_dht(&address) {
 			log::trace!(
 				target: LOG_TARGET,
@@ -602,8 +626,8 @@ impl Stream for Discovery {
 			Poll::Ready(Some(KademliaEvent::FindNodeSuccess { query_id, peers, .. }))
 				if Some(query_id) == this.random_walk_query_id =>
 			{
-				// the addresses are already inserted into the DHT and in `TransportManager` so
-				// there is no need to add them again. The found peers must be registered to
+				// The addresses are already registered in `TransportManager`, and verified peers
+				// are added to the DHT routing table after Identify. Register found peers in
 				// `Peerstore` so other protocols are aware of them through `Peerset`.
 				log::trace!(target: LOG_TARGET, "dht random walk yielded {} peers", peers.len());
 
@@ -707,20 +731,21 @@ impl Stream for Discovery {
 				observed_address,
 				..
 			})) => {
-				let observed_address =
-					if let Some(Protocol::P2p(peer_id)) = observed_address.iter().last() {
-						if peer_id.as_ref() != this.local_peer_id.as_ref() {
-							log::warn!(
-								target: LOG_TARGET,
-								"Discovered external address for a peer that is not us: {observed_address}",
-							);
-							None
-						} else {
-							Some(observed_address)
-						}
+				let observed_address = if observed_address.is_empty() {
+					None
+				} else if let Some(Protocol::P2p(peer_id)) = observed_address.iter().last() {
+					if peer_id.as_ref() != this.local_peer_id.as_ref() {
+						log::warn!(
+							target: LOG_TARGET,
+							"Discovered external address for a peer that is not us: {observed_address}",
+						);
+						None
 					} else {
-						Some(observed_address.with(Protocol::P2p(this.local_peer_id.into())))
-					};
+						Some(observed_address)
+					}
+				} else {
+					Some(observed_address.with(Protocol::P2p(this.local_peer_id.into())))
+				};
 
 				// Ensure that an external address with a different peer ID does not have
 				// side effects of evicting other external addresses via `ExternalAddressExpired`.
@@ -934,5 +959,40 @@ mod tests {
 		tokio::time::timeout(Duration::from_secs(120), futures.next())
 			.await
 			.expect("All peers should finish within 120 seconds");
+	}
+
+	#[tokio::test]
+	async fn oversized_external_address_is_not_confirmed() {
+		let local_peer = PeerId::random();
+		let peer_store = PeerStore::new(vec![], None);
+		let peer_store_handle: Arc<dyn PeerStoreProvider> = Arc::new(peer_store.handle());
+		let (mut discovery, ..) = Discovery::new(
+			local_peer,
+			&NetworkConfiguration::new_local(),
+			H256::from_low_u64_be(1),
+			Some("test-fork-id"),
+			&ProtocolId::from("dot"),
+			HashMap::new(),
+			Arc::new(RwLock::new(HashSet::new())),
+			peer_store_handle,
+		);
+
+		let oversized: Multiaddr =
+			format!("/dns/{}/tcp/30333/p2p/{local_peer}", "a".repeat(MAX_MULTIADDR_SIZE))
+				.parse()
+				.unwrap();
+		for _ in 0..MIN_ADDRESS_CONFIRMATIONS {
+			assert_eq!(
+				discovery.is_new_external_address(&oversized, PeerId::random()),
+				(false, None)
+			);
+		}
+		assert!(discovery.address_confirmations.is_empty());
+
+		let valid: Multiaddr = format!("/ip4/8.8.8.8/tcp/30333/p2p/{local_peer}").parse().unwrap();
+		for _ in 0..(MIN_ADDRESS_CONFIRMATIONS - 1) {
+			assert_eq!(discovery.is_new_external_address(&valid, PeerId::random()), (false, None));
+		}
+		assert_eq!(discovery.is_new_external_address(&valid, PeerId::random()), (true, None));
 	}
 }

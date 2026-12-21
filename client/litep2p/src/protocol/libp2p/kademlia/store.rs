@@ -21,6 +21,7 @@
 //! Memory store implementation for Kademlia.
 
 use crate::{
+	addresses::MAX_MULTIADDR_SIZE,
 	protocol::libp2p::kademlia::{
 		config::{
 			DEFAULT_MAX_PROVIDERS_PER_KEY, DEFAULT_MAX_PROVIDER_ADDRESSES,
@@ -193,6 +194,7 @@ impl MemoryStore {
 				addresses: provider.addresses,
 				expires: std::time::Instant::now() + self.config.provider_ttl,
 			};
+			record.addresses.retain(|address| address.as_ref().len() <= MAX_MULTIADDR_SIZE);
 			record.addresses.truncate(self.config.max_provider_addresses);
 			record
 		};

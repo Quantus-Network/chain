@@ -21,7 +21,9 @@
 
 //! [Multicast DNS](https://en.wikipedia.org/wiki/Multicast_DNS) implementation.
 
-use crate::{transport::manager::TransportManagerHandle, DEFAULT_CHANNEL_SIZE};
+use crate::{
+	addresses::MAX_MULTIADDR_SIZE, transport::manager::TransportManagerHandle, DEFAULT_CHANNEL_SIZE,
+};
 
 use futures::Stream;
 use multiaddr::Multiaddr;
@@ -56,6 +58,9 @@ const IPV4_MULTICAST_PORT: u16 = 5353;
 
 /// Service name.
 const SERVICE_NAME: &str = "_p2p._udp.local";
+
+/// Maximum mDNS UDP packet size in bytes.
+const MAX_MDNS_PACKET_SIZE: usize = 4096;
 
 /// Events emitted by mDNS.
 // #[derive(Debug, Clone)]
@@ -129,7 +134,7 @@ impl Mdns {
 			next_query_id: 1337u16,
 			discovered: HashSet::new(),
 			query_interval,
-			receive_buffer: vec![0u8; 4096],
+			receive_buffer: vec![0u8; MAX_MDNS_PACKET_SIZE],
 			username: rand::thread_rng()
 				.sample_iter(&Alphanumeric)
 				.take(32)
@@ -189,7 +194,9 @@ impl Mdns {
 
 		for address in &self.listen_addresses {
 			let mut record = TXT::new();
-			record.add_string(address).expect("valid string");
+			if record.add_string(address).is_err() {
+				continue;
+			}
 
 			packet.additional_records.push(ResourceRecord {
 				name: Name::new_unchecked(&self.username),
@@ -198,9 +205,13 @@ impl Mdns {
 				rdata: RData::TXT(record),
 				cache_flush: false,
 			});
+
+			if !packet.build_bytes_vec().is_ok_and(|bytes| bytes.len() <= MAX_MDNS_PACKET_SIZE) {
+				packet.additional_records.pop();
+			}
 		}
 
-		Some(packet.build_bytes_vec().expect("valid packet"))
+		packet.build_bytes_vec().ok()
 	}
 
 	/// Handle inbound response.
@@ -251,7 +262,8 @@ impl Mdns {
 						.attributes()
 						.iter()
 						.filter_map(|(_, address)| {
-							address.as_ref().and_then(|inner| inner.parse().ok())
+							let address: Multiaddr = address.as_ref()?.parse().ok()?;
+							(address.as_ref().len() <= MAX_MULTIADDR_SIZE).then_some(address)
 						})
 						.collect(),
 					_ => vec![],
@@ -457,5 +469,33 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	#[tokio::test]
+	async fn inbound_request_trims_to_packet_cap_and_skips_oversized_txt() {
+		let (config, _stream) = Config::new(Duration::from_secs(5));
+		let manager = TransportManagerBuilder::new().build();
+
+		let mut addresses: Vec<Multiaddr> =
+			vec![format!("/dns/{}/tcp/30333", "a".repeat(280)).parse().unwrap()];
+		for port in 30000u16..30120u16 {
+			addresses.push(
+				format!(
+					"/ip4/127.0.0.1/tcp/{port}/p2p/12D3KooWNP463TyS3vUpmekjjZ2dg7xy1WHNMM7MqfsMevMTaaaa"
+				)
+				.parse()
+				.unwrap(),
+			);
+		}
+
+		let mdns = Mdns::new(manager.transport_manager_handle(), config, addresses);
+		let response = mdns
+			.on_inbound_request(Packet::new_query(42))
+			.expect("mDNS response should be built");
+
+		assert!(response.len() <= MAX_MDNS_PACKET_SIZE);
+		let parsed = Packet::parse(&response).expect("trimmed mDNS response must parse");
+		assert!(!parsed.additional_records.is_empty());
+		assert!(parsed.additional_records.len() < 120);
 	}
 }
