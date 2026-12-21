@@ -25,6 +25,10 @@ const DIFFICULTY_ADJUSTMENT_DIVISOR: u64 = 2048;
 /// block.
 const MAX_DECREASE_STEPS: u64 = 99;
 
+// Keeps the maximum exponent strictly below 1/16 (2^-4), required by `exp_minus_one_q64` and
+// `scale_q64` so intermediate products stay below 2^120 / 2^508.
+const _: () = assert!(MAX_DECREASE_STEPS * 16 < DIFFICULTY_ADJUSTMENT_DIVISOR);
+
 /// Fixed-point fractional scale (Q64) for evaluating `exp(x) - 1`.
 const FIXED_POINT_SHIFT: u32 = 64;
 const FIXED_POINT_ONE: u128 = 1u128 << FIXED_POINT_SHIFT;
@@ -36,7 +40,7 @@ const EXP_SERIES_ERROR_ULPS: u128 = 16;
 /// with `exponent_q64 < 2^60` (`x < 0.0625`).
 ///
 /// Each Taylor term is truncated down and the series stops at order 12 (where `x^13 / 13! <
-/// 2^-88`), so the result undershoots the exact value by fewer than `EXP_SERIES_ERROR_ULPS` ULPs.
+/// 2^-84`), so the result undershoots the exact value by fewer than `EXP_SERIES_ERROR_ULPS` ULPs.
 fn exp_minus_one_q64(exponent_q64: u128) -> u128 {
 	let mut sum = exponent_q64;
 	let mut term = exponent_q64;

@@ -27,10 +27,12 @@ mod benchmarks {
 		// Set up storage state
 		<CurrentDifficulty<T>>::put(initial_difficulty);
 
-		// Set timestamp
-		let now = 100000u64;
+		// Exercise the worst-case slow-block path (100 * TargetBlockTime hits the
+		// -99/2048 decrease cap and runs the full Q64 exponential retarget).
+		let target_time = T::TargetBlockTime::get();
+		let now = target_time.saturating_mul(101);
 		pallet_timestamp::Pallet::<T>::set_timestamp(now);
-		<LastBlockTime<T>>::put(now.saturating_sub(T::TargetBlockTime::get()));
+		<LastBlockTime<T>>::put(target_time);
 
 		#[block]
 		{
