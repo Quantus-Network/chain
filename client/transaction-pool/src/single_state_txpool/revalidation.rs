@@ -33,7 +33,7 @@ use sp_runtime::{
 	transaction_validity::{TransactionValidity, TransactionValidityError},
 };
 use std::{
-	collections::{BTreeMap, HashMap, HashSet},
+	collections::{HashSet, VecDeque},
 	pin::Pin,
 	sync::Arc,
 	time::Duration,
@@ -65,8 +65,8 @@ struct RevalidationWorker<Api: ChainApi> {
 	api: Arc<Api>,
 	pool: Arc<Pool<Api>>,
 	best_block: BestBlock<Api>,
-	block_ordered: BTreeMap<BlockHash<Api>, HashSet<ExtrinsicHash<Api>>>,
-	members: HashMap<ExtrinsicHash<Api>, BlockHash<Api>>,
+	queue: VecDeque<ExtrinsicHash<Api>>,
+	members: HashSet<ExtrinsicHash<Api>>,
 }
 
 impl<Api: ChainApi> Unpin for RevalidationWorker<Api> {}
@@ -261,13 +261,7 @@ async fn batch_revalidate<Api: ChainApi>(
 
 impl<Api: ChainApi> RevalidationWorker<Api> {
 	fn new(api: Arc<Api>, pool: Arc<Pool<Api>>, best_block: BestBlock<Api>) -> Self {
-		Self {
-			api,
-			pool,
-			best_block,
-			block_ordered: Default::default(),
-			members: Default::default(),
-		}
+		Self { api, pool, best_block, queue: Default::default(), members: Default::default() }
 	}
 
 	fn prepare_batch(&mut self) -> Vec<ExtrinsicHash<Api>> {
@@ -275,30 +269,12 @@ impl<Api: ChainApi> RevalidationWorker<Api> {
 		let validated_pool = self.pool.validated_pool();
 
 		while queued_exts.len() < BACKGROUND_REVALIDATION_BATCH_SIZE {
-			let Some(first_block) = self.block_ordered.keys().next().cloned() else {
+			let Some(hash) = self.queue.pop_front() else {
 				break;
 			};
-			let mut block_drained = false;
-			if let Some(extrinsics) = self.block_ordered.get_mut(&first_block) {
-				let remaining = BACKGROUND_REVALIDATION_BATCH_SIZE - queued_exts.len();
-				let popped = extrinsics.iter().take(remaining).cloned().collect::<Vec<_>>();
-				if popped.len() == extrinsics.len() {
-					block_drained = true;
-				} else {
-					for hash in &popped {
-						extrinsics.remove(hash);
-					}
-				}
-				for hash in popped {
-					self.members.remove(&hash);
-					if validated_pool.ready_by_hash(&hash).is_some() {
-						queued_exts.push(hash);
-					}
-				}
-			}
-
-			if block_drained {
-				self.block_ordered.remove(&first_block);
+			self.members.remove(&hash);
+			if validated_pool.ready_by_hash(&hash).is_some() {
+				queued_exts.push(hash);
 			}
 		}
 
@@ -306,17 +282,13 @@ impl<Api: ChainApi> RevalidationWorker<Api> {
 	}
 
 	fn len(&self) -> usize {
-		self.block_ordered.iter().map(|b| b.1.len()).sum()
+		self.queue.len()
 	}
 
 	fn push(&mut self, worker_payload: WorkerPayload<Api>) {
-		// we don't add something that already scheduled for revalidation
-		let transactions = worker_payload.transactions;
-		let block_number = worker_payload.at;
-
-		for tx_hash in transactions {
-			// we don't add something that already scheduled for revalidation
-			if self.members.contains_key(&tx_hash) {
+		for tx_hash in worker_payload.transactions {
+			// Skip transactions already queued so repeated enactment passes preserve FIFO progress.
+			if !self.members.insert(tx_hash) {
 				trace!(
 					target: LOG_TARGET,
 					?tx_hash,
@@ -326,17 +298,7 @@ impl<Api: ChainApi> RevalidationWorker<Api> {
 				continue;
 			}
 
-			self.block_ordered
-				.entry(block_number)
-				.and_modify(|value| {
-					value.insert(tx_hash);
-				})
-				.or_insert_with(|| {
-					let mut bt = HashSet::new();
-					bt.insert(tx_hash);
-					bt
-				});
-			self.members.insert(tx_hash, block_number);
+			self.queue.push_back(tx_hash);
 		}
 	}
 
@@ -391,7 +353,7 @@ impl<Api: ChainApi> RevalidationWorker<Api> {
 							let at = worker_payload.at;
 							this.push(worker_payload);
 
-							if this.members.len() > 0 {
+							if !this.members.is_empty() {
 								trace!(
 									target: LOG_TARGET,
 									?at,
@@ -625,39 +587,181 @@ mod tests {
 		// number of ready shall not change
 		assert_eq!(pool.validated_pool().status().ready, 2);
 	}
+}
+
+#[cfg(test)]
+mod unit_tests {
+	use super::*;
+	use crate::{
+		common::mock_api::{xt, MockChainApi},
+		TimedTransactionSource,
+	};
+	use codec::Encode;
+	use futures::executor::block_on;
+	use sp_core::H256;
+	use sp_runtime::transaction_validity::{
+		InvalidTransaction, UnknownTransaction, ValidTransaction,
+	};
+
+	fn submit_transactions(
+		pool: &Arc<Pool<MockChainApi>>,
+		at: &HashAndNumber<crate::common::mock_api::TestBlock>,
+		count: usize,
+	) -> Vec<H256> {
+		let txs = (0..count).map(|value| {
+			(TimedTransactionSource::new_external(false), Arc::from(xt(value as u64)))
+		});
+		block_on(pool.submit_at(at, txs, ValidateTransactionPriority::Submitted))
+			.into_iter()
+			.map(|res| res.expect("transaction should be valid").hash())
+			.collect()
+	}
 
 	#[test]
 	fn prepare_batch_is_bounded_regardless_of_queue_size() {
-		let api = Arc::new(TestApi::default());
+		let api = Arc::new(MockChainApi::default());
 		let pool = Arc::new(Pool::new_with_staticly_sized_rotator(
 			Default::default(),
 			true.into(),
 			api.clone(),
 		));
-		let han_of_block0 = api.expect_hash_and_number(0);
+		let genesis = HashAndNumber { hash: H256::zero(), number: 0 };
 
 		let total = BACKGROUND_REVALIDATION_BATCH_SIZE * 5;
-		let txs = (0..total).map(|nonce| {
-			let tx = uxt(Transfer {
-				from: Alice.into(),
-				to: AccountId::from_h256(H256::from_low_u64_be(2)),
-				amount: 1,
-				nonce: nonce as u64,
-			});
-			(TimedTransactionSource::new_external(false), tx.into())
-		});
-		let hashes =
-			block_on(pool.submit_at(&han_of_block0, txs, ValidateTransactionPriority::Submitted))
-				.into_iter()
-				.map(|r| r.expect("Should be valid").hash())
-				.collect::<Vec<_>>();
+		let hashes = submit_transactions(&pool, &genesis, total);
 
-		let best_block = Arc::new(Mutex::new(Some(han_of_block0.hash)));
+		let best_block = Arc::new(Mutex::new(Some(genesis.hash)));
 		let mut worker = RevalidationWorker::new(api, pool, best_block);
-		worker.push(WorkerPayload { at: han_of_block0.hash, transactions: hashes });
+		worker.push(WorkerPayload { at: genesis.hash, transactions: hashes });
 
 		let batch = worker.prepare_batch();
 		assert_eq!(batch.len(), BACKGROUND_REVALIDATION_BATCH_SIZE);
 		assert_eq!(worker.len(), total - BACKGROUND_REVALIDATION_BATCH_SIZE);
+	}
+
+	#[test]
+	fn multi_block_revalidation_drains_all_transactions_in_fifo_order_regardless_of_block_hash() {
+		let api = Arc::new(MockChainApi::default());
+		let pool = Arc::new(Pool::new_with_staticly_sized_rotator(
+			Default::default(),
+			true.into(),
+			api.clone(),
+		));
+		let genesis = HashAndNumber { hash: H256::zero(), number: 0 };
+
+		let total = BACKGROUND_REVALIDATION_BATCH_SIZE * 3;
+		let hashes = submit_transactions(&pool, &genesis, total);
+
+		let high_hash_block = H256::repeat_byte(0xfe);
+		let mid_hash_block = H256::repeat_byte(0x40);
+		let low_hash_block = H256::repeat_byte(0x01);
+
+		let best_block = Arc::new(Mutex::new(Some(high_hash_block)));
+		let mut worker = RevalidationWorker::new(api, pool, best_block);
+
+		worker.push(WorkerPayload { at: high_hash_block, transactions: hashes.clone() });
+		let first_batch = worker.prepare_batch();
+		assert_eq!(first_batch, hashes[..BACKGROUND_REVALIDATION_BATCH_SIZE]);
+
+		// Re-enqueuing the full ready set at a numerically smaller block hash must append the
+		// just-popped transactions behind the remaining ones rather than jumping ahead of them.
+		worker.push(WorkerPayload { at: mid_hash_block, transactions: hashes.clone() });
+		let second_batch = worker.prepare_batch();
+		assert_eq!(
+			second_batch,
+			hashes[BACKGROUND_REVALIDATION_BATCH_SIZE..BACKGROUND_REVALIDATION_BATCH_SIZE * 2]
+		);
+
+		worker.push(WorkerPayload { at: low_hash_block, transactions: hashes.clone() });
+		let third_batch = worker.prepare_batch();
+		assert_eq!(third_batch, hashes[BACKGROUND_REVALIDATION_BATCH_SIZE * 2..]);
+
+		// After draining all transactions, the queue wraps back to the first batch in round-robin.
+		let fourth_batch = worker.prepare_batch();
+		assert_eq!(fourth_batch, hashes[..BACKGROUND_REVALIDATION_BATCH_SIZE]);
+	}
+
+	#[test]
+	fn record_revalidation_result_skips_unchanged_and_resubmits_on_any_validity_change() {
+		let api = Arc::new(MockChainApi::default());
+		let pool = Arc::new(Pool::new_with_staticly_sized_rotator(
+			Default::default(),
+			true.into(),
+			api.clone(),
+		));
+		let block_1 = HashAndNumber { hash: H256::from_low_u64_be(1), number: 1 };
+		let block_2 = HashAndNumber { hash: H256::from_low_u64_be(2), number: 2 };
+
+		let tx_hash = block_on(pool.submit_one(
+			&block_1,
+			TimedTransactionSource::new_external(false),
+			Arc::from(xt(1)),
+		))
+		.expect("transaction should be valid")
+		.hash();
+		let ext = pool.validated_pool().ready_by_hash(&tx_hash).expect("transaction is ready");
+
+		let baseline = ValidTransaction {
+			priority: 4,
+			requires: vec![],
+			provides: vec![1u64.encode()],
+			longevity: 64,
+			propagate: true,
+		};
+
+		let run =
+			|at: &HashAndNumber<crate::common::mock_api::TestBlock>,
+			 result: Result<TransactionValidity, sc_transaction_pool_api::error::Error>| {
+				let mut invalid = Vec::new();
+				let mut revalidated = IndexMap::new();
+				record_revalidation_result(
+					api.as_ref(),
+					at,
+					tx_hash,
+					ext.clone(),
+					result,
+					&mut invalid,
+					&mut revalidated,
+				);
+				(invalid, revalidated)
+			};
+
+		// Identical validity at the same block is skipped.
+		let (invalid, revalidated) = run(&block_1, Ok(Ok(baseline.clone())));
+		assert!(invalid.is_empty());
+		assert!(revalidated.is_empty());
+
+		// Same effective `valid_till` (1 + 64 == 2 + 63) at a newer block is also skipped.
+		let (invalid, revalidated) =
+			run(&block_2, Ok(Ok(ValidTransaction { longevity: 63, ..baseline.clone() })));
+		assert!(invalid.is_empty());
+		assert!(revalidated.is_empty());
+
+		// Changes to any tracked field trigger resubmission.
+		let changed_cases = [
+			(&block_2, baseline.clone()), // `valid_till` changes from 65 to 66
+			(&block_1, ValidTransaction { priority: 5, ..baseline.clone() }),
+			(&block_1, ValidTransaction { requires: vec![vec![9]], ..baseline.clone() }),
+			(&block_1, ValidTransaction { provides: vec![vec![9]], ..baseline.clone() }),
+			(&block_1, ValidTransaction { propagate: false, ..baseline.clone() }),
+		];
+		for (at, changed) in changed_cases {
+			let (invalid, revalidated) = run(at, Ok(Ok(changed)));
+			assert!(invalid.is_empty());
+			assert!(revalidated.contains_key(&tx_hash));
+		}
+
+		// Invalid transactions are queued for removal; unknown ones are ignored.
+		let (invalid, revalidated) =
+			run(&block_1, Ok(Err(TransactionValidityError::Invalid(InvalidTransaction::Stale))));
+		assert_eq!(invalid, vec![tx_hash]);
+		assert!(revalidated.is_empty());
+
+		let (invalid, revalidated) = run(
+			&block_1,
+			Ok(Err(TransactionValidityError::Unknown(UnknownTransaction::CannotLookup))),
+		);
+		assert!(invalid.is_empty());
+		assert!(revalidated.is_empty());
 	}
 }
