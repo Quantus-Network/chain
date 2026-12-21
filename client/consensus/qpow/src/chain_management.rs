@@ -1,15 +1,11 @@
 use codec::{Decode, Encode};
-use primitive_types::{H256, U512};
-use sc_client_api::{AuxStore, Finalizer};
-use sp_api::ProvideRuntimeApi;
+use primitive_types::U512;
+use sc_client_api::AuxStore;
 use sp_blockchain::{Backend as _, HeaderBackend, HeaderMetadata};
-use sp_consensus::Error as ConsensusError;
-use sp_consensus_qpow::QPoWApi;
-use sp_runtime::traits::{AtLeast32BitUnsigned, Block as BlockT, Header, NumberFor, One, Zero};
+use sp_runtime::traits::{AtLeast32BitUnsigned, Block as BlockT, NumberFor, One, Zero};
 use std::{
 	collections::{BTreeMap, HashSet},
-	fmt,
-	time::{Duration, SystemTime, UNIX_EPOCH},
+	time::Duration,
 };
 
 const ACHIEVED_WORK_PREFIX: &[u8] = b"QPow:AchievedWork:";
@@ -41,13 +37,6 @@ pub const TRAILING_FINALIZATION_STEP: Duration = Duration::from_secs(30);
 
 fn achieved_work_key<H: AsRef<[u8]>>(block_hash: H) -> Vec<u8> {
 	[ACHIEVED_WORK_PREFIX, block_hash.as_ref()].concat()
-}
-
-pub(crate) fn now_millis() -> u64 {
-	SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.map(|d| d.as_millis() as u64)
-		.unwrap_or(0)
 }
 
 /// When each unfinalized canonical height entered the canonical chain, by this
@@ -122,34 +111,6 @@ impl<N: AtLeast32BitUnsigned + Copy> CanonicalSince<N> {
 	/// Forget heights at or below `finalized`.
 	pub fn finalized(&mut self, finalized: N) {
 		self.since_millis = self.since_millis.split_off(&(finalized + One::one()));
-	}
-}
-
-#[derive(Debug)]
-pub enum ChainManagementError {
-	ChainLookup(String),
-	FinalizationFailed(String),
-	RuntimeApiError(String),
-}
-
-impl fmt::Display for ChainManagementError {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			Self::ChainLookup(msg) => write!(f, "Chain lookup error: {}", msg),
-			Self::FinalizationFailed(msg) => write!(f, "Finalization failed: {}", msg),
-			Self::RuntimeApiError(msg) => write!(f, "Runtime API error: {}", msg),
-		}
-	}
-}
-
-impl std::error::Error for ChainManagementError {}
-
-impl From<ChainManagementError> for ConsensusError {
-	fn from(err: ChainManagementError) -> Self {
-		match err {
-			ChainManagementError::ChainLookup(msg) => ConsensusError::ChainLookup(msg),
-			other => ConsensusError::Other(Box::new(other)),
-		}
 	}
 }
 
@@ -363,166 +324,10 @@ pub fn is_heavier<N: PartialOrd>(
 		(candidate_work == current_work && candidate_number > current_number)
 }
 
-/// Finalizes blocks that are `max_reorg_depth` blocks behind the current best block,
-/// keeping exactly `max_reorg_depth` blocks reorganizable to match the configured window.
-/// This should be called synchronously after each block import to ensure finalization
-/// happens before the next block is imported.
-///
-/// Cleans up achieved work entries for canonical blocks that are now finalized.
-/// Note: Non-canonical fork blocks are not cleaned up since we cannot enumerate them
-/// by height. This is acceptable because fork blocks require valid PoW to create,
-/// making accumulation attacks expensive, and the entries are small (~96 bytes each).
-pub fn finalize_canonical_at_depth<B, C, BE>(
-	client: &C,
-	canonical_since: &mut CanonicalSince<NumberFor<B>>,
-) -> Result<(), ConsensusError>
-where
-	B: BlockT<Hash = H256>,
-	C: ProvideRuntimeApi<B> + HeaderBackend<B> + AuxStore + Finalizer<B, BE>,
-	C::Api: QPoWApi<B>,
-	BE: sc_client_api::Backend<B>,
-{
-	log::debug!("✓✓✓ Starting finalization process");
-
-	// Get the current best block
-	let best_hash = client.info().best_hash;
-	log::debug!("Current best hash: {:?}", best_hash);
-
-	if best_hash == Default::default() {
-		log::debug!("✓ No blocks to finalize - best hash is default");
-		return Ok(()); // No blocks to finalize
-	}
-
-	let best_header = client
-		.header(best_hash)
-		.map_err(|e| {
-			log::error!("Failed to get header for best hash: {:?}, error: {:?}", best_hash, e);
-			ChainManagementError::ChainLookup(format!("Blockchain error: {:?}", e))
-		})?
-		.ok_or_else(|| {
-			log::error!("Missing header for best hash: {:?}", best_hash);
-			ChainManagementError::ChainLookup("Missing current best header".into())
-		})?;
-
-	let best_number = *best_header.number();
-	log::debug!("Current best block number: {:?}", best_number);
-
-	let max_reorg_depth = client.runtime_api().get_max_reorg_depth(best_hash).map_err(|e| {
-		log::error!("Failed to get max reorg depth: {:?}", e);
-		ChainManagementError::RuntimeApiError(format!("Failed to get max reorg depth: {:?}", e))
-	})?;
-
-	// Keep the full maximum reorganization window unfinalized.
-	let finalize_depth = max_reorg_depth;
-
-	// Only finalize if we have enough blocks
-	if best_number <= finalize_depth.into() {
-		log::debug!(
-			"✓ Chain not long enough for finalization. Best number: {:?}, Required: > {}",
-			best_number,
-			finalize_depth
-		);
-		return Ok(()); // Chain not long enough yet
-	}
-
-	let target_number = best_number - finalize_depth.into();
-	let last_finalized_before = client.info().finalized_number;
-	log::debug!(
-		"Finalization target: #{:?}, last finalized: #{:?}",
-		target_number,
-		last_finalized_before
-	);
-
-	// Do not finalize a block that only just became canonical. Committing is
-	// irreversible, so during catch-up a block must first have survived as
-	// canonical in our view long enough for the heavier chain at these heights
-	// to arrive and win fork choice. Finalize the newest block at or below the
-	// target that has, so finality trails a fast-moving tip by the window rather
-	// than waiting for it to slow down. See [`MIN_FINALIZATION_AGE`].
-	let Some(finalize_number) = canonical_since.newest_old_enough_to_finalize(
-		last_finalized_before,
-		target_number,
-		now_millis(),
-	) else {
-		log::debug!(
-			"✓ Deferring finalization: nothing above #{:?} has been canonical long enough",
-			last_finalized_before
-		);
-		return Ok(());
-	};
-
-	let finalize_hash = client
-		.hash(finalize_number)
-		.map_err(|e| {
-			log::error!("Failed to get hash for block #{:?}: {:?}", finalize_number, e);
-			ChainManagementError::ChainLookup(format!(
-				"Failed to get hash at #{:?}: {:?}",
-				finalize_number, e
-			))
-		})?
-		.ok_or_else(|| {
-			log::error!("No block found at #{:?} for finalization", finalize_number);
-			ChainManagementError::ChainLookup(format!("No block found at #{:?}", finalize_number))
-		})?;
-	log::debug!("✓ Finalization candidate: #{:?} ({:?})", finalize_number, finalize_hash);
-
-	// Finalize the block
-	client.finalize_block(finalize_hash, None, true).map_err(|e| {
-		log::error!(
-			"Failed to finalize block #{:?} ({:?}): {:?}",
-			finalize_number,
-			finalize_hash,
-			e
-		);
-		ChainManagementError::FinalizationFailed(format!(
-			"Failed to finalize block #{:?}: {:?}",
-			finalize_number, e
-		))
-	})?;
-
-	// Check if finalization was successful
-	let last_finalized_after = client.info().finalized_number;
-	canonical_since.finalized(last_finalized_after);
-
-	log::debug!(
-		"✓ Finalization stats: best={:?}, finalized={:?}, finalize_depth={}, target_finalize={:?}",
-		best_number,
-		last_finalized_after,
-		finalize_depth,
-		finalize_number
-	);
-
-	log::debug!("✓ Finalized block #{:?} ({:?})", finalize_number, finalize_hash);
-
-	// Clean up achieved work entries for blocks that are now below the finalized tip,
-	// from last_finalized_before up to (not including) last_finalized_after, in one
-	// write. The finalized tip's entry must be preserved as it's the parent work
-	// source for children. Non-fatal: finalization has already happened.
-	let mut stale_work_keys = Vec::new();
-	let mut height_to_clean = last_finalized_before;
-	while height_to_clean < last_finalized_after {
-		if let Ok(Some(hash_to_clean)) = client.hash(height_to_clean) {
-			stale_work_keys.push(achieved_work_key(hash_to_clean));
-		}
-		height_to_clean += One::one();
-	}
-	let stale_work_keys: Vec<&[u8]> = stale_work_keys.iter().map(|key| key.as_slice()).collect();
-	if let Err(e) = client.insert_aux(&[], stale_work_keys.iter()) {
-		log::warn!(
-			target: "qpow",
-			"Failed to clean up achieved work for blocks #{:?}..#{:?}: {:?}",
-			last_finalized_before,
-			last_finalized_after,
-			e
-		);
-	}
-
-	Ok(())
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use primitive_types::H256;
 	use sc_client_api::{
 		backend::{Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext},
 		StateBackend,
@@ -807,5 +612,61 @@ mod tests {
 		map.0.remove(&fork[0]);
 		let err = blocks_above::<TestBlock, _>(&map, [canonical[3], fork[1]], 1).unwrap_err();
 		assert!(matches!(err, sp_blockchain::Error::UnknownBlock(_)), "{err:?}");
+	}
+
+	/// Two partitions that diverge after a common ancestor and each mine past
+	/// the 100-block reorg depth reconverge onto the heavier branch when no
+	/// depth-based hard finalization runs.
+	#[test]
+	fn partition_reconverges_past_reorg_depth_without_finalization() {
+		let backend = Backend::<TestBlock>::new_test(1024, 1024);
+		let common = canonical_chain(&backend, 5);
+
+		let mut partition_a_tip = common[5];
+		let mut partition_a_work =
+			get_cumulative_achieved_work::<TestBlock, _>(&backend, partition_a_tip).unwrap();
+		for number in 6..=125u64 {
+			partition_a_work = partition_a_work.saturating_add(U512::from(10));
+			let hash = insert_block(
+				&backend,
+				number,
+				partition_a_tip,
+				1_000 + number,
+				NewBlockState::Best,
+			);
+			store_cumulative_achieved_work::<TestBlock, _>(&backend, hash, partition_a_work)
+				.unwrap();
+			partition_a_tip = hash;
+		}
+		assert_eq!(backend.blockchain().info().best_hash, partition_a_tip);
+		assert_eq!(backend.blockchain().info().best_number, 125);
+		assert_eq!(backend.blockchain().info().finalized_number, 0);
+
+		let mut partition_b_tip = common[5];
+		let mut partition_b_work =
+			get_cumulative_achieved_work::<TestBlock, _>(&backend, partition_b_tip).unwrap();
+		for number in 6..=125u64 {
+			partition_b_work = partition_b_work.saturating_add(U512::from(15));
+			let info = backend.blockchain().info();
+			let current_best_work =
+				get_cumulative_achieved_work::<TestBlock, _>(&backend, info.best_hash).unwrap();
+			let state = if is_heavier(partition_b_work, number, current_best_work, info.best_number)
+			{
+				NewBlockState::Best
+			} else {
+				NewBlockState::Normal
+			};
+			let hash = insert_block(&backend, number, partition_b_tip, 2_000 + number, state);
+			store_cumulative_achieved_work::<TestBlock, _>(&backend, hash, partition_b_work)
+				.unwrap();
+			partition_b_tip = hash;
+		}
+		assert_eq!(backend.blockchain().info().best_hash, partition_b_tip);
+		assert_eq!(backend.blockchain().info().best_number, 125);
+		assert_eq!(backend.blockchain().info().finalized_number, 0);
+		assert_eq!(
+			get_cumulative_achieved_work::<TestBlock, _>(&backend, partition_b_tip).unwrap(),
+			partition_b_work
+		);
 	}
 }

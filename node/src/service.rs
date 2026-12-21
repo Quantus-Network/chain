@@ -1021,8 +1021,8 @@ pub fn new_full<
 		);
 	}
 
-	// Note: Finalization is now handled synchronously in import_block,
-	// so we don't need a separate finalization task.
+	// QPoW uses probabilistic heaviest-work fork choice with no automatic
+	// post-genesis finalization task.
 
 	Ok(task_manager)
 }

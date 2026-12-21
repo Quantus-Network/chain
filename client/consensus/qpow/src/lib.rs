@@ -1,12 +1,10 @@
 mod chain_management;
 mod worker;
 
-use chain_management::now_millis;
 pub use chain_management::{
-	delete_cumulative_achieved_work, finalize_canonical_at_depth, get_chain_work,
-	get_cumulative_achieved_work, initialize_genesis_achieved_work, is_heavier, revert,
-	store_cumulative_achieved_work, CanonicalSince, ChainManagementError, MIN_FINALIZATION_AGE,
-	TRAILING_FINALIZATION_STEP,
+	delete_cumulative_achieved_work, get_chain_work, get_cumulative_achieved_work,
+	initialize_genesis_achieved_work, is_heavier, revert, store_cumulative_achieved_work,
+	CanonicalSince, MIN_FINALIZATION_AGE, TRAILING_FINALIZATION_STEP,
 };
 use primitive_types::{H256, U512};
 use sc_client_api::BlockBackend;
@@ -35,7 +33,7 @@ use sp_consensus_qpow::POW_ENGINE_ID;
 use sp_inherents::{CreateInherentDataProviders, InherentDataProvider};
 use sp_runtime::{
 	generic::{Digest, DigestItem},
-	traits::{Header as HeaderT, NumberFor, One},
+	traits::Header as HeaderT,
 };
 
 const LOG_TARGET: &str = "pow";
@@ -171,10 +169,8 @@ pub struct PowBlockImport<B: BlockT<Hash = H256>, I, C, CIDP, BE, const LOGGING_
 	check_inherents_after: <<B as BlockT>::Header as HeaderT>::Number,
 	local_wasm_overrides: bool,
 	// Serializes the best-work read, fork-choice decision and inner import so
-	// concurrent imports cannot race on a stale best. Shared across clones. Also
-	// guards the record of when each canonical height became canonical, which
-	// only changes under it.
-	import_lock: Arc<futures::lock::Mutex<CanonicalSince<NumberFor<B>>>>,
+	// concurrent imports cannot race on a stale best. Shared across clones.
+	import_lock: Arc<futures::lock::Mutex<()>>,
 	_backend: PhantomData<BE>,
 }
 
@@ -235,7 +231,7 @@ where
 			check_inherents_after,
 			local_wasm_overrides,
 			create_inherent_data_providers: Arc::new(create_inherent_data_providers),
-			import_lock: Arc::new(futures::lock::Mutex::new(CanonicalSince::new(now_millis()))),
+			import_lock: Arc::new(futures::lock::Mutex::new(())),
 			_backend: PhantomData,
 		}
 	}
@@ -286,10 +282,8 @@ where
 		+ Send
 		+ Sync
 		+ HeaderBackend<B>
-		+ sp_blockchain::HeaderMetadata<B, Error = sp_blockchain::Error>
 		+ AuxStore
 		+ BlockOf
-		+ sc_client_api::Finalizer<B, BE>
 		+ 'static,
 	C::Api: BlockBuilderApi<B> + QPoWApi<B>,
 	CIDP: CreateInherentDataProviders<B, ()> + Send + Sync,
@@ -388,7 +382,7 @@ where
 		// Serialize the best-work read, fork-choice decision and inner import so a
 		// concurrent import cannot commit a new best between our read and our commit
 		// and let a weaker block win fork choice. Held until the end of the import.
-		let mut canonical_since = self.import_lock.lock().await;
+		let _import_guard = self.import_lock.lock().await;
 
 		let info = self.client.info();
 		let current_best_work = get_chain_work::<B, C>(&*self.client, info.best_hash)?;
@@ -396,28 +390,15 @@ where
 		let block_number = *block_import_params.header.number();
 		let is_best = is_heavier(new_work, block_number, current_best_work, info.best_number);
 		block_import_params.fork_choice = Some(ForkChoiceStrategy::Custom(is_best));
+		// QPoW is probabilistic heaviest-work consensus; never hard-finalize on import
+		// so partitioned branches can always reconverge onto the heavier chain.
+		block_import_params.finalized = false;
 
 		// Get block hash (with seal) for achieved work storage.
 		// Must use the post-seal hash because that's how blocks are referenced:
 		// - parent_hash in child blocks references the post-seal hash
 		// - client.info().best_hash is the post-seal hash
 		let block_hash = block_import_params.post_header().hash();
-
-		// The lowest height this import makes canonical: everything above the fork
-		// point with the current best, up to the block itself.
-		let enacted_from = if is_best {
-			let fork_point =
-				sp_blockchain::lowest_common_ancestor(&*self.client, info.best_hash, parent_hash)
-					.map_err(|e| {
-					ConsensusError::ClientImport(format!(
-						"Failed to find the fork point of {:?}: {:?}",
-						block_hash, e
-					))
-				})?;
-			Some(fork_point.number + One::one())
-		} else {
-			None
-		};
 
 		// Log block import progress every LOGGING_FREQUENCY blocks
 		let block_number_u64: u64 = block_number.try_into().unwrap_or(0);
@@ -471,28 +452,6 @@ where
 				return Err(e.into());
 			},
 		};
-
-		// Record when these heights became canonical, so finalization can require a
-		// block to have stayed canonical in our view for a minimum age before
-		// committing to it irreversibly (see `finalize_canonical_at_depth`).
-		if let (Some(first), ImportResult::Imported(_)) = (enacted_from, &result) {
-			canonical_since.enacted(first, block_number, now_millis());
-		}
-
-		// Finalization prunes competing forks that are beyond max_reorg_depth. A
-		// failure must be surfaced (error log with block context) but must NOT gate
-		// block import: finalization is retried on every subsequent import, and
-		// halting on a transient error would harm liveness.
-		if let Err(e) = finalize_canonical_at_depth::<B, C, BE>(&*self.client, &mut canonical_since)
-		{
-			log::error!(
-				target: LOG_TARGET,
-				"Failed to finalize after importing block #{} ({:?}): {:?} (import not gated; will retry on next import)",
-				block_number_u64,
-				block_hash,
-				e
-			);
-		}
 
 		let info = self.client.info();
 		log::debug!(target: LOG_TARGET, "📦 Canonical tip: #{} ({:?})", info.best_number, info.best_hash);

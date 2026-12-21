@@ -361,16 +361,16 @@ This works because:
 
 ### Finality Considerations
 
-Quantus uses QPoW consensus with a `MaxReorgDepth` of **180 blocks**. Blocks older than 180 blocks behind the tip are finalized and cannot be reverted.
+Quantus uses QPoW consensus with probabilistic heaviest-work fork choice (no automatic post-genesis hard finalization). The likelihood of a reorganization decreases exponentially with confirmation depth on the canonical chain.
 
 ```
-                    ◄────── 180 blocks ──────►
+                    ◄── confirmation depth ──►
    ┌──────────┬────────────────────────────────┬─────────┐
-   │ Finalized│      Can be reorged            │  Tip    │
+   │ Deep     │      Higher reorg risk         │  Tip    │
    │          │                                │         │
    │ ZK proofs│  ZK proofs here are valid but  │ Latest  │
-   │ here are │  could change if reorg occurs  │ state   │
-   │ permanent│                                │         │
+   │ here have│  could change if reorg occurs  │ state   │
+   │ high conf│                                │         │
    └──────────┴────────────────────────────────┴─────────┘
 ```
 
@@ -378,17 +378,17 @@ Quantus uses QPoW consensus with a `MaxReorgDepth` of **180 blocks**. Blocks old
 
 | Use Case | Wait for | Why |
 |----------|----------|-----|
-| Low-value transfers | Best block | Root is very likely final |
-| High-value transfers | Finalized block | Root is guaranteed permanent |
-| Cross-chain bridges | Finalized block | Must be irreversible |
+| Low-value transfers | Best block / few confirmations | Low practical reorg risk |
+| High-value transfers | Deep confirmation depth (e.g. 100+ blocks) | Reorg becomes economically prohibitive |
+| Cross-chain bridges | Deep confirmation depth per security policy | High probabilistic finality |
 
-The RPC queries (`zkTrie_getState`, `zkTrie_getMerkleProof`) operate against the **best block** by default. For finality-sensitive applications, query at a specific finalized block hash instead.
+The RPC queries (`zkTrie_getState`, `zkTrie_getMerkleProof`) operate against the **best block** by default. For confirmation-sensitive applications, query at a sufficiently confirmed canonical block hash instead.
 
 ### What About Leaf Indices?
 
 Since the ZK trie is append-only (leaves are never removed), leaf indices are stable within a given fork. However, a reorg can cause the same leaf index to map to different transfer data on different forks.
 
-After finalization, a leaf index is permanently bound to its data. Before finalization, treat leaf indices as tentative.
+Wait for sufficient confirmation depth before treating leaf indices as settled.
 
 ## Storage Layout
 
