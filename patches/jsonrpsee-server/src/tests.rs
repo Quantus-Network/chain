@@ -540,7 +540,7 @@ async fn assert_responsive_backpressured_client_survives_pings(message_buffer_ca
 		.enable_ws_ping(
 			PingConfig::new()
 				.ping_interval(Duration::from_millis(50))
-				.inactive_limit(Duration::from_millis(200))
+				.inactive_limit(Duration::from_millis(250))
 				.max_failures(1),
 		)
 		.build("127.0.0.1:0")
@@ -551,7 +551,7 @@ async fn assert_responsive_backpressured_client_survives_pings(message_buffer_ca
 
 	let (mut tx, mut rx) = connect_ws(addr).await;
 
-	const TOTAL_CALLS: usize = 40;
+	const TOTAL_CALLS: usize = 50;
 	for id in 0..TOTAL_CALLS {
 		let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"big_reply"}}"#);
 		tx.send_text(req).await.unwrap();

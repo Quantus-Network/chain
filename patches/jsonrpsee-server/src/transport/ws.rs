@@ -9,7 +9,7 @@ use crate::utils::MAX_IN_FLIGHT_CALLS_PER_CONN;
 use crate::{HttpBody, HttpRequest, HttpResponse, PingConfig, LOG_TARGET};
 
 use futures_util::io::{BufReader, BufWriter};
-use futures_util::{Future, FutureExt, StreamExt, TryStreamExt};
+use futures_util::{Future, StreamExt, TryStreamExt};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use jsonrpsee_core::server::{BoundedSubscriptions, MethodSink, Methods};
@@ -19,7 +19,7 @@ use soketto::connection::Error as SokettoError;
 use soketto::data::ByteSlice125;
 
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
-use tokio::time::{interval, interval_at, MissedTickBehavior};
+use tokio::time::{interval_at, MissedTickBehavior};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
@@ -551,17 +551,9 @@ where
 		backpressured_tx,
 	} = params;
 
-	let ping_interval = match ping_config {
-		None => IntervalStream::pending(),
-		// NOTE: we are emitted a tick here immediately to sync
-		// with how the receive task work because it starts measuring the pong
-		// when it starts up.
-		Some(p) => {
-			let mut ticker = interval(p.ping_interval);
-			ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-			IntervalStream::new(ticker)
-		}
-	};
+	// Emit an initial ping immediately to stay in sync with the receive task, which starts
+	// measuring peer activity as soon as the connection starts.
+	let mut next_ping_at = ping_config.map(|_| tokio::time::Instant::now());
 	let stall_timeout = ping_config.map(|p| p.inactive_limit.max(p.ping_interval));
 	let max_buffered_messages = max_buffered_messages.max(1);
 	let max_buffered_bytes = max_buffered_bytes.max(1);
@@ -574,13 +566,11 @@ where
 	let mut shutdown_deadline: Option<tokio::time::Instant> = None;
 	let mut clean_close = true;
 
-	tokio::pin!(ping_interval, server_stopped);
+	tokio::pin!(server_stopped);
 
 	'outer: loop {
-		if !drain_requested
-			&& ping_config.is_some()
-			&& matches!(ping_interval.next().now_or_never(), Some(Some(_)))
-			&& !send_ping_guarded(
+		if !drain_requested && next_ping_at.is_some_and(|due| tokio::time::Instant::now() >= due) {
+			if !send_ping_guarded(
 				&mut ws_sender,
 				&mut stop,
 				&mut server_stopped,
@@ -589,9 +579,11 @@ where
 				stall_timeout,
 			)
 			.await
-		{
-			clean_close = false;
-			break 'outer;
+			{
+				clean_close = false;
+				break 'outer;
+			}
+			next_ping_at = ping_config.map(|p| tokio::time::Instant::now() + p.ping_interval);
 		}
 
 		let next_message = if let Some(queued) = queue.pop_front() {
@@ -609,6 +601,12 @@ where
 			break;
 		} else {
 			loop {
+				let ping_sleep = async {
+					match next_ping_at {
+						Some(due) => tokio::time::sleep_until(due).await,
+						None => std::future::pending().await,
+					}
+				};
 				tokio::select! {
 					biased;
 					res = &mut stop => match res {
@@ -632,7 +630,7 @@ where
 						shutdown_deadline
 							.get_or_insert_with(|| tokio::time::Instant::now() + POST_STOP_DRAIN_TIMEOUT);
 					}
-					_ = ping_interval.next(), if ping_config.is_some() => {
+					_ = ping_sleep, if next_ping_at.is_some() => {
 						if !send_ping_guarded(
 							&mut ws_sender,
 							&mut stop,
@@ -646,6 +644,7 @@ where
 							clean_close = false;
 							break 'outer;
 						}
+						next_ping_at = ping_config.map(|p| tokio::time::Instant::now() + p.ping_interval);
 					}
 					msg = rx.recv() => match msg {
 						Some(message) => {
