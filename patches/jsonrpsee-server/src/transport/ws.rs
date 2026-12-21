@@ -42,7 +42,7 @@ enum Incoming {
 }
 
 fn serialize_error(id: Id<'_>, err: ErrorObject<'_>) -> String {
-	serde_json::to_string(&Response::new(ResponsePayload::<()>::error(err), id))
+	serde_json::to_string(&Response::new(ResponsePayload::<()>::error_borrowed(err), id))
 		.expect("JSON-RPC error serialization is infallible; qed")
 }
 
