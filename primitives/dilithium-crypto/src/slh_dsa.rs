@@ -39,11 +39,21 @@ pub struct SlhDsa256sCryptoTag;
 
 /// SLH-DSA-SHA2-256s (FIPS 205) cryptographic key pair.
 ///
-/// The secret key material is zeroized when an instance (including any clone) is dropped.
-#[derive(Clone, Eq, PartialEq, Zeroize, ZeroizeOnDrop)]
+/// The secret key material is stored in a dedicated heap allocation and zeroized
+/// when an instance (including any clone) is dropped, so moving a pair by value
+/// does not leave private-key copies behind on the stack.
+#[derive(Eq, PartialEq, Zeroize, ZeroizeOnDrop)]
 pub struct SlhDsa256sPair {
-	pub(crate) secret: [u8; slh_dsa_sha2_256s::SECRETKEYBYTES],
+	pub(crate) secret: Box<[u8; slh_dsa_sha2_256s::SECRETKEYBYTES]>,
 	pub(crate) public: [u8; slh_dsa_sha2_256s::PUBLICKEYBYTES],
+}
+
+impl Clone for SlhDsa256sPair {
+	fn clone(&self) -> Self {
+		let mut secret = Self::zeroed_secret();
+		secret.copy_from_slice(self.secret.as_slice());
+		Self { secret, public: self.public }
+	}
 }
 
 impl fmt::Debug for SlhDsa256sPair {
@@ -269,20 +279,55 @@ impl IdentifyAccount for SlhDsa256sPair {
 	}
 }
 
-fn expand_seed(
-	entropy: &[u8; SEED_ENTROPY_BYTES],
-) -> Zeroizing<[u8; slh_dsa_sha2_256s::SEEDBYTES]> {
+fn expand_seed_into(entropy: &[u8], expanded: &mut [u8; slh_dsa_sha2_256s::SEEDBYTES]) {
 	let mut state = Shake256State::default();
 	shake256_absorb(&mut state, HDWALLET_SEED_DOMAIN);
 	shake256_absorb(&mut state, slh_dsa_sha2_256s::ALGORITHM.as_bytes());
 	shake256_absorb(&mut state, entropy);
 	shake256_finalize(&mut state);
-	let mut expanded = Zeroizing::new([0u8; slh_dsa_sha2_256s::SEEDBYTES]);
-	shake256_squeeze(expanded.as_mut(), &mut state);
-	expanded
+	shake256_squeeze(expanded, &mut state);
 }
 
 impl SlhDsa256sPair {
+	fn zeroed_secret() -> Box<[u8; slh_dsa_sha2_256s::SECRETKEYBYTES]> {
+		vec![0u8; slh_dsa_sha2_256s::SECRETKEYBYTES]
+			.into_boxed_slice()
+			.try_into()
+			.expect("vector length equals SECRETKEYBYTES")
+	}
+
+	fn secret_from_keypair(
+		keypair: &slh_dsa_sha2_256s::Keypair,
+	) -> Box<[u8; slh_dsa_sha2_256s::SECRETKEYBYTES]> {
+		let mut secret = Self::zeroed_secret();
+		let bytes = keypair.secret().to_bytes();
+		secret.copy_from_slice(bytes.as_slice());
+		secret
+	}
+
+	#[cfg(feature = "std")]
+	fn derive_xpriv_from_phrase(
+		phrase: &str,
+		password: Option<&str>,
+		extended_private_key: &mut qp_rusty_crystals_hdwallet::hderive::ExtendedPrivKey,
+	) -> Result<(), SecretStringError> {
+		// Default derivation path for Quantus SLH-DSA-256s: m/44'/189189'/0'/0'/4'
+		const DEFAULT_PATH: &str = "m/44'/189189'/0'/0'/4'";
+		let mut seed_bytes = qp_rusty_crystals_hdwallet::SensitiveBytes64::zeroed();
+		qp_rusty_crystals_hdwallet::mnemonic_to_seed(
+			alloc::string::String::from(phrase),
+			password,
+			&mut seed_bytes,
+		)
+		.map_err(|_| SecretStringError::InvalidPhrase)?;
+		qp_rusty_crystals_hdwallet::hderive::ExtendedPrivKey::derive(
+			seed_bytes.as_bytes(),
+			DEFAULT_PATH,
+			extended_private_key,
+		)
+		.map_err(|_| SecretStringError::InvalidPath)
+	}
+
 	pub fn from_seed(seed: &[u8]) -> Result<Self, Error> {
 		if seed.len() < SEED_ENTROPY_BYTES {
 			return Err(Error::InsufficientEntropy {
@@ -290,32 +335,36 @@ impl SlhDsa256sPair {
 				actual: seed.len(),
 			});
 		}
-		let mut entropy = Zeroizing::new([0u8; SEED_ENTROPY_BYTES]);
-		entropy.copy_from_slice(&seed[..SEED_ENTROPY_BYTES]);
-		let mut expanded = expand_seed(&entropy);
+		let mut expanded = Zeroizing::new([0u8; slh_dsa_sha2_256s::SEEDBYTES]);
+		expand_seed_into(&seed[..SEED_ENTROPY_BYTES], &mut expanded);
 		let keypair = slh_dsa_sha2_256s::Keypair::generate(&mut expanded);
-		Ok(Self::from_keypair(keypair))
+		Ok(Self {
+			secret: Self::secret_from_keypair(&keypair),
+			public: keypair.public().to_bytes(),
+		})
 	}
 
 	pub fn from_keypair(keypair: slh_dsa_sha2_256s::Keypair) -> Self {
-		Self { secret: *keypair.secret().to_bytes(), public: keypair.public().to_bytes() }
+		Self { secret: Self::secret_from_keypair(&keypair), public: keypair.public().to_bytes() }
 	}
 
 	/// Reconstruct a pair from raw public and secret key bytes, rejecting
 	/// corrupted secret keys or mismatched public/secret pairs.
 	pub fn from_raw(public: &[u8], secret: &[u8]) -> Result<Self, Error> {
-		let secret = slh_dsa_sha2_256s::SecretKey::from_bytes(secret)
+		let parsed_secret = slh_dsa_sha2_256s::SecretKey::from_bytes(secret)
 			.map_err(|_| Error::InvalidSecretKey)?;
-		let public = slh_dsa_sha2_256s::PublicKey::from_bytes(public)
+		let parsed_public = slh_dsa_sha2_256s::PublicKey::from_bytes(public)
 			.map_err(|_| Error::InvalidPublicKey)?;
-		if secret.public_key() != public {
+		if parsed_secret.public_key() != parsed_public {
 			return Err(Error::InvalidPublicKey);
 		}
-		Ok(Self { secret: *secret.to_bytes(), public: public.to_bytes() })
+		let mut boxed_secret = Self::zeroed_secret();
+		boxed_secret.copy_from_slice(secret);
+		Ok(Self { secret: boxed_secret, public: parsed_public.to_bytes() })
 	}
 
 	pub fn secret_bytes(&self) -> &[u8] {
-		&self.secret
+		self.secret.as_slice()
 	}
 
 	pub fn public_bytes(&self) -> &[u8] {
@@ -332,7 +381,7 @@ impl SlhDsa256sPair {
 		if context.len() > 255 {
 			return Err(Error::ContextTooLong);
 		}
-		let secret = slh_dsa_sha2_256s::SecretKey::from_bytes(&self.secret)
+		let secret = slh_dsa_sha2_256s::SecretKey::from_bytes(self.secret.as_slice())
 			.expect("Failed to parse secret key");
 		let signature = secret.sign(message, Some(context), None).expect("Signing should not fail");
 		SlhDsa256sSignatureWithPublic::from_parts(signature.as_slice(), &self.public)
@@ -388,13 +437,26 @@ impl Pair for SlhDsa256sPair {
 	}
 
 	fn to_raw_vec(&self) -> Vec<u8> {
-		self.secret.to_vec()
+		self.secret.as_slice().to_vec()
 	}
 
 	fn from_string(s: &str, password_override: Option<&str>) -> Result<Self, SecretStringError> {
-		let (pair, _) = <Self as Pair>::from_phrase(s, password_override)
-			.map_err(|_| SecretStringError::InvalidPhrase)?;
-		Ok(pair)
+		#[cfg(feature = "std")]
+		{
+			let mut extended_private_key =
+				qp_rusty_crystals_hdwallet::hderive::ExtendedPrivKey::zeroed();
+			Self::derive_xpriv_from_phrase(s, password_override, &mut extended_private_key)
+				.map_err(|_| SecretStringError::InvalidPhrase)?;
+			Self::from_seed(extended_private_key.secret().as_bytes())
+				.map_err(|_| SecretStringError::InvalidPhrase)
+		}
+		#[cfg(not(feature = "std"))]
+		{
+			let (pair, mut seed) = <Self as Pair>::from_phrase(s, password_override)
+				.map_err(|_| SecretStringError::InvalidPhrase)?;
+			seed.zeroize();
+			Ok(pair)
+		}
 	}
 
 	#[cfg(feature = "std")]
@@ -402,22 +464,13 @@ impl Pair for SlhDsa256sPair {
 		phrase: &str,
 		password: Option<&str>,
 	) -> Result<(Self, Self::Seed), SecretStringError> {
-		// Default derivation path for Quantus SLH-DSA-256s: m/44'/189189'/0'/0'/4'
-		const DEFAULT_PATH: &str = "m/44'/189189'/0'/0'/4'";
-		let mut seed_bytes = qp_rusty_crystals_hdwallet::SensitiveBytes64::zeroed();
-		qp_rusty_crystals_hdwallet::mnemonic_to_seed(phrase.to_string(), password, &mut seed_bytes)
-			.map_err(|_| SecretStringError::InvalidPhrase)?;
 		let mut extended_private_key =
 			qp_rusty_crystals_hdwallet::hderive::ExtendedPrivKey::zeroed();
-		qp_rusty_crystals_hdwallet::hderive::ExtendedPrivKey::derive(
-			seed_bytes.as_bytes(),
-			DEFAULT_PATH,
-			&mut extended_private_key,
-		)
-		.map_err(|_| SecretStringError::InvalidPath)?;
+		Self::derive_xpriv_from_phrase(phrase, password, &mut extended_private_key)?;
+		let pair = Self::from_seed(extended_private_key.secret().as_bytes())
+			.map_err(|_| SecretStringError::InvalidSeed)?;
 		let mut seed = [0u8; SEED_ENTROPY_BYTES];
 		seed.copy_from_slice(extended_private_key.secret().as_bytes());
-		let pair = Self::from_seed(&seed).map_err(|_| SecretStringError::InvalidSeed)?;
 		Ok((pair, seed))
 	}
 
@@ -688,11 +741,18 @@ mod tests {
 	fn zeroize_clears_secret_and_drops_cleanly() {
 		fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
 		assert_zeroize_on_drop::<SlhDsa256sPair>();
+		assert!(
+			core::mem::size_of::<SlhDsa256sPair>() < slh_dsa_sha2_256s::SECRETKEYBYTES,
+			"SlhDsa256sPair secret must be heap-allocated so by-value moves do not copy it"
+		);
 
 		let mut pair = SlhDsa256sPair::from_seed(&[7u8; 32]).expect("valid seed");
+		let cloned = pair.clone();
+		assert_eq!(pair, cloned);
 		assert!(pair.secret_bytes().iter().any(|byte| *byte != 0));
 		pair.zeroize();
 		assert!(pair.secret_bytes().iter().all(|byte| *byte == 0));
+		assert!(cloned.secret_bytes().iter().any(|byte| *byte != 0));
 	}
 
 	#[test]

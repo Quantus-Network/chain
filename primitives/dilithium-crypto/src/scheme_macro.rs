@@ -36,12 +36,22 @@ macro_rules! define_dilithium_scheme {
 		///
 		/// Contains both secret and public key material for this parameter set.
 		///
-		/// The secret key material is zeroized when an instance (including any clone) is
-		/// dropped, so released copies do not leave private-key bytes behind in memory.
-		#[derive(Clone, Eq, PartialEq, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+		/// The secret key material is stored in a dedicated heap allocation and zeroized
+		/// when an instance (including any clone) is dropped, so moving a pair by value
+		/// does not leave private-key copies behind on the stack.
+		#[derive(Eq, PartialEq, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 		pub struct $pair {
-			pub(crate) secret: [u8; qp_rusty_crystals_dilithium::$module::SECRETKEYBYTES],
+			pub(crate) secret:
+				alloc::boxed::Box<[u8; qp_rusty_crystals_dilithium::$module::SECRETKEYBYTES]>,
 			pub(crate) public: [u8; qp_rusty_crystals_dilithium::$module::PUBLICKEYBYTES],
+		}
+
+		impl Clone for $pair {
+			fn clone(&self) -> Self {
+				let mut secret = Self::zeroed_secret();
+				secret.copy_from_slice(self.secret.as_slice());
+				Self { secret, public: self.public }
+			}
 		}
 
 		impl alloc::fmt::Debug for $pair {
@@ -270,6 +280,46 @@ macro_rules! define_dilithium_scheme {
 		}
 
 		impl $pair {
+			fn zeroed_secret(
+			) -> alloc::boxed::Box<[u8; qp_rusty_crystals_dilithium::$module::SECRETKEYBYTES]> {
+				alloc::vec![0u8; qp_rusty_crystals_dilithium::$module::SECRETKEYBYTES]
+					.into_boxed_slice()
+					.try_into()
+					.expect("vector length equals SECRETKEYBYTES")
+			}
+
+			fn secret_from_keypair(
+				keypair: &qp_rusty_crystals_dilithium::$module::Keypair,
+			) -> alloc::boxed::Box<[u8; qp_rusty_crystals_dilithium::$module::SECRETKEYBYTES]> {
+				let mut secret = Self::zeroed_secret();
+				let bytes = keypair.secret().to_bytes();
+				secret.copy_from_slice(bytes.as_slice());
+				secret
+			}
+
+			#[cfg(feature = "std")]
+			fn derive_xpriv_from_phrase(
+				phrase: &str,
+				password: Option<&str>,
+				xpriv: &mut qp_rusty_crystals_hdwallet::hderive::ExtendedPrivKey,
+			) -> Result<(), sp_core::crypto::SecretStringError> {
+				// Default derivation path for Quantus: m/44'/189189'/0'/0'/0'
+				const DEFAULT_PATH: &str = "m/44'/189189'/0'/0'/0'";
+				let mut seed_bytes = qp_rusty_crystals_hdwallet::SensitiveBytes64::zeroed();
+				qp_rusty_crystals_hdwallet::mnemonic_to_seed(
+					alloc::string::String::from(phrase),
+					password,
+					&mut seed_bytes,
+				)
+				.map_err(|_| sp_core::crypto::SecretStringError::InvalidPhrase)?;
+				qp_rusty_crystals_hdwallet::hderive::ExtendedPrivKey::derive(
+					seed_bytes.as_bytes(),
+					DEFAULT_PATH,
+					xpriv,
+				)
+				.map_err(|_| sp_core::crypto::SecretStringError::InvalidPath)
+			}
+
 			pub fn from_seed(seed: &[u8]) -> Result<Self, $crate::types::Error> {
 				if seed.len() < qp_rusty_crystals_dilithium::params::SEEDBYTES {
 					return Err($crate::types::Error::InsufficientEntropy {
@@ -277,22 +327,21 @@ macro_rules! define_dilithium_scheme {
 						actual: seed.len(),
 					});
 				}
-				let mut entropy_array = [0u8; 32];
-				entropy_array.copy_from_slice(&seed[..32]);
 				let mut sensitive_entropy =
-					qp_rusty_crystals_dilithium::SensitiveBytes32::from(&mut entropy_array);
+					qp_rusty_crystals_dilithium::SensitiveBytes32::zeroed();
+				sensitive_entropy.as_mut_bytes().copy_from_slice(&seed[..32]);
 				let keypair = qp_rusty_crystals_dilithium::$module::Keypair::generate(
 					&mut sensitive_entropy,
 				);
 				Ok(Self {
-					secret: *keypair.secret().to_bytes(),
+					secret: Self::secret_from_keypair(&keypair),
 					public: keypair.public().to_bytes(),
 				})
 			}
 
 			pub fn from_keypair(keypair: qp_rusty_crystals_dilithium::$module::Keypair) -> Self {
 				Self {
-					secret: *keypair.secret().to_bytes(),
+					secret: Self::secret_from_keypair(&keypair),
 					public: keypair.public().to_bytes(),
 				}
 			}
@@ -305,20 +354,27 @@ macro_rules! define_dilithium_scheme {
 			/// public key from the secret and requires an exact match, so a pair that would
 			/// cause non-obvious signature verification failures downstream is unrepresentable.
 			pub fn from_raw(public: &[u8], secret: &[u8]) -> Result<Self, $crate::types::Error> {
-				let secret = qp_rusty_crystals_dilithium::$module::SecretKey::from_bytes(secret)
-					.map_err(|_| $crate::types::Error::InvalidSecretKey)?;
-				let public = qp_rusty_crystals_dilithium::$module::PublicKey::from_bytes(public)
-					.map_err(|_| $crate::types::Error::InvalidPublicKey)?;
-				let keypair = qp_rusty_crystals_dilithium::$module::Keypair::from_parts(secret, public)
-					.map_err(|_| $crate::types::Error::InvalidPublicKey)?;
+				let parsed_secret =
+					qp_rusty_crystals_dilithium::$module::SecretKey::from_bytes(secret)
+						.map_err(|_| $crate::types::Error::InvalidSecretKey)?;
+				let parsed_public =
+					qp_rusty_crystals_dilithium::$module::PublicKey::from_bytes(public)
+						.map_err(|_| $crate::types::Error::InvalidPublicKey)?;
+				let keypair = qp_rusty_crystals_dilithium::$module::Keypair::from_parts(
+					parsed_secret,
+					parsed_public,
+				)
+				.map_err(|_| $crate::types::Error::InvalidPublicKey)?;
+				let mut boxed_secret = Self::zeroed_secret();
+				boxed_secret.copy_from_slice(secret);
 				Ok(Self {
-					secret: *keypair.secret().to_bytes(),
+					secret: boxed_secret,
 					public: keypair.public().to_bytes(),
 				})
 			}
 
 			pub fn secret_bytes(&self) -> &[u8] {
-				&self.secret
+				self.secret.as_slice()
 			}
 
 			pub fn public_bytes(&self) -> &[u8] {
@@ -336,7 +392,7 @@ macro_rules! define_dilithium_scheme {
 					return Err($crate::types::Error::ContextTooLong);
 				}
 				let secret = qp_rusty_crystals_dilithium::$module::SecretKey::from_bytes(
-					&self.secret,
+					self.secret.as_slice(),
 				)
 				.expect("Failed to parse secret key");
 
@@ -405,7 +461,7 @@ macro_rules! define_dilithium_scheme {
 
 			fn to_raw_vec(&self) -> alloc::vec::Vec<u8> {
 				// this is modeled after sr25519 which returns the private key for this method
-				self.secret.to_vec()
+				self.secret.as_slice().to_vec()
 			}
 
 			// NOTE: This method does not parse all secret uris correctly, like
@@ -415,9 +471,23 @@ macro_rules! define_dilithium_scheme {
 				s: &str,
 				password_override: Option<&str>,
 			) -> Result<Self, sp_core::crypto::SecretStringError> {
-				let res = <Self as sp_core::Pair>::from_phrase(s, password_override)
-					.map_err(|_| sp_core::crypto::SecretStringError::InvalidPhrase)?;
-				Ok(res.0)
+				#[cfg(feature = "std")]
+				{
+					let mut xpriv =
+						qp_rusty_crystals_hdwallet::hderive::ExtendedPrivKey::zeroed();
+					Self::derive_xpriv_from_phrase(s, password_override, &mut xpriv)
+						.map_err(|_| sp_core::crypto::SecretStringError::InvalidPhrase)?;
+					Self::from_seed(xpriv.secret().as_bytes())
+						.map_err(|_| sp_core::crypto::SecretStringError::InvalidPhrase)
+				}
+				#[cfg(not(feature = "std"))]
+				{
+					let (pair, mut seed) =
+						<Self as sp_core::Pair>::from_phrase(s, password_override)
+							.map_err(|_| sp_core::crypto::SecretStringError::InvalidPhrase)?;
+					zeroize::Zeroize::zeroize(&mut seed);
+					Ok(pair)
+				}
 			}
 
 			#[cfg(feature = "std")]
@@ -425,15 +495,6 @@ macro_rules! define_dilithium_scheme {
 				phrase: &str,
 				password: Option<&str>,
 			) -> Result<(Self, Self::Seed), sp_core::crypto::SecretStringError> {
-				// Default derivation path for Quantus: m/44'/189189'/0'/0'/0'
-				const DEFAULT_PATH: &str = "m/44'/189189'/0'/0'/0'";
-				let mut seed_bytes = qp_rusty_crystals_hdwallet::SensitiveBytes64::zeroed();
-				qp_rusty_crystals_hdwallet::mnemonic_to_seed(
-					phrase.to_string(),
-					password,
-					&mut seed_bytes,
-				)
-				.map_err(|_| sp_core::crypto::SecretStringError::InvalidPhrase)?;
 				// The returned seed must be the actual entropy of the returned pair, so
 				// that `from_seed(seed)` reconstructs the very same account (users back
 				// up the displayed seed as recovery material). That entropy is the
@@ -441,16 +502,11 @@ macro_rules! define_dilithium_scheme {
 				// `derive_key_from_mnemonic` internally runs `Keypair::generate` on
 				// exactly these bytes, which is also what `from_seed` does.
 				let mut xpriv = qp_rusty_crystals_hdwallet::hderive::ExtendedPrivKey::zeroed();
-				qp_rusty_crystals_hdwallet::hderive::ExtendedPrivKey::derive(
-					seed_bytes.as_bytes(),
-					DEFAULT_PATH,
-					&mut xpriv,
-				)
-				.map_err(|_| sp_core::crypto::SecretStringError::InvalidPath)?;
+				Self::derive_xpriv_from_phrase(phrase, password, &mut xpriv)?;
+				let pair = Self::from_seed(xpriv.secret().as_bytes())
+					.map_err(|_| sp_core::crypto::SecretStringError::InvalidSeed)?;
 				let mut seed = [0u8; 32];
 				seed.copy_from_slice(xpriv.secret().as_bytes());
-				let pair = Self::from_seed(&seed)
-					.map_err(|_| sp_core::crypto::SecretStringError::InvalidSeed)?;
 				Ok((pair, seed))
 			}
 

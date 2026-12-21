@@ -37,9 +37,8 @@ pub fn generate(entropy: &[u8]) -> Result<Keypair, crate::types::Error> {
 			actual: entropy.len(),
 		});
 	}
-	let mut entropy_array = [0u8; 32];
-	entropy_array.copy_from_slice(&entropy[..32]);
-	let mut sensitive_entropy = SensitiveBytes32::from(&mut entropy_array);
+	let mut sensitive_entropy = SensitiveBytes32::zeroed();
+	sensitive_entropy.as_mut_bytes().copy_from_slice(&entropy[..32]);
 	Ok(Keypair::generate(&mut sensitive_entropy))
 }
 
@@ -216,21 +215,36 @@ mod tests {
 		);
 	}
 
-	/// `zeroize()` must scrub the secret key material.
+	/// `zeroize()` must scrub the secret key material without affecting clones.
 	#[test]
 	fn test_zeroize_clears_secret() {
 		use zeroize::Zeroize;
 		let mut pair = Dilithium87Pair::from_seed(&[7u8; 32]).expect("valid seed");
+		let cloned = pair.clone();
+		assert_eq!(pair, cloned);
 		assert!(pair.secret_bytes().iter().any(|b| *b != 0));
 		pair.zeroize();
 		assert!(pair.secret_bytes().iter().all(|b| *b == 0));
+		assert!(cloned.secret_bytes().iter().any(|b| *b != 0));
 	}
 
-	/// Compile-time guarantee that dropped pairs (including clones) wipe their secret.
+	/// Compile-time guarantee that dropped pairs (including clones) wipe their secret
+	/// and keep secret key bytes on the heap rather than inline on the stack.
 	#[test]
 	fn test_pair_zeroizes_on_drop() {
 		fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
 		assert_zeroize_on_drop::<Dilithium87Pair>();
+		assert_zeroize_on_drop::<Dilithium65Pair>();
+		assert!(
+			core::mem::size_of::<Dilithium87Pair>() <
+				qp_rusty_crystals_dilithium::ml_dsa_87::SECRETKEYBYTES,
+			"Dilithium87Pair secret must be heap-allocated so by-value moves do not copy it"
+		);
+		assert!(
+			core::mem::size_of::<Dilithium65Pair>() <
+				qp_rusty_crystals_dilithium::ml_dsa_65::SECRETKEYBYTES,
+			"Dilithium65Pair secret must be heap-allocated so by-value moves do not copy it"
+		);
 	}
 
 	#[test]
