@@ -38,7 +38,7 @@ use alloc::vec::Vec;
 use frame_support::{
 	derive_impl, parameter_types,
 	traits::{
-		ConstU128, ConstU16, ConstU32, ConstU8, EitherOfDiverse, EnsureOrigin, Get,
+		ConstU128, ConstU16, ConstU32, ConstU64, ConstU8, EitherOfDiverse, EnsureOrigin, Get,
 		NeverEnsureOrigin, VariantCountOf,
 	},
 	weights::{
@@ -557,6 +557,9 @@ impl pallet_transaction_payment::Config for Runtime {
 	type LengthToFee = LengthToFeeMultiplier;
 	type FeeMultiplierUpdate = ConstFeeMultiplier<FeeMultiplier>;
 	type OperationalFeeMultiplier = ConstU8<5>;
+	// Keep ordinary payment priority strictly below `HIGH_SECURITY_GUARDIAN_PRIORITY`
+	// so even a MAX_SUPPLY tip cannot enter the guardian intervention band.
+	type MaxPriority = ConstU64<{ crate::transaction_extensions::MAX_PAYMENT_PRIORITY }>;
 	// Stock weights plus the two `HighSecurityAccounts` reads from the tip
 	// policy and the `CollectedFees` read/write from `TransactionFeesCollector`.
 	type WeightInfo = crate::transaction_extensions::PaymentWeightsWithTipPolicy;
@@ -807,7 +810,7 @@ impl HighSecurityConfig {
 		)
 	}
 
-	fn is_intervention_call(call: &RuntimeCall) -> bool {
+	pub fn is_intervention_call(call: &RuntimeCall) -> bool {
 		let leaves = Self::leaves(call);
 		let count = leaves.len() as u32;
 		count > 0 &&
@@ -815,34 +818,103 @@ impl HighSecurityConfig {
 			leaves.iter().all(Self::is_intervention_leaf)
 	}
 
-	/// Whether every leaf of `call` is a `cancel` or `recover_funds` that `who`
-	/// is currently entitled to dispatch. Performs at most
-	/// [`Self::intervention_reads`] storage reads (`PendingTransfers` or
-	/// `HighSecurityAccounts`).
-	pub fn is_authorized_intervention(who: &AccountId, call: &RuntimeCall) -> bool {
-		Self::is_intervention_call(call) &&
-			Self::leaves(call).iter().all(|leaf| match leaf {
-				RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
-					tx_id,
-				}) => pallet_reversible_transfers::PendingTransfers::<Runtime>::get(tx_id)
-					.is_some_and(|pending| pending.guardian == *who),
-				RuntimeCall::ReversibleTransfers(
-					pallet_reversible_transfers::Call::recover_funds { account },
-				) =>
-					pallet_reversible_transfers::Pallet::<Runtime>::get_guardian(account).as_ref() ==
-						Some(who),
-				_ => false,
-			})
+	/// Whether `Balances::transfer_all(account, _, keep_alive: false)` moves a
+	/// non-zero amount without failing on an unreapable frozen dust remainder.
+	/// Performs one `System::Account` read.
+	fn has_sweepable_balance(account: &AccountId) -> bool {
+		use frame_support::traits::{
+			fungible::Inspect,
+			tokens::{Fortitude, Preservation},
+		};
+		let reducible = <Balances as Inspect<AccountId>>::reducible_balance(
+			account,
+			Preservation::Expendable,
+			Fortitude::Polite,
+		);
+		if reducible == 0 {
+			return false;
+		}
+		let remaining =
+			<Balances as Inspect<AccountId>>::balance(account).saturating_sub(reducible);
+		remaining == 0 || remaining >= EXISTENTIAL_DEPOSIT
 	}
 
-	/// Database reads [`Self::is_authorized_intervention`] performs for `call`:
-	/// one per leaf for a whitelisted intervention call, zero otherwise.
-	pub fn intervention_reads(call: &RuntimeCall) -> u64 {
-		if Self::is_intervention_call(call) {
-			Self::leaves(call).len() as u64
-		} else {
-			0
+	/// Whether every leaf of `call` is an authorized `cancel` or `recover_funds`
+	/// with live, consumable rescue state for `who` and distinct targets across
+	/// a batch. Performs at most [`Self::intervention_reads`] storage reads.
+	pub fn has_live_intervention(who: &AccountId, call: &RuntimeCall) -> bool {
+		if !Self::is_intervention_call(call) {
+			return false;
 		}
+		let mut cancelled: Vec<Hash> = Vec::new();
+		let mut recovered: Vec<&AccountId> = Vec::new();
+		for leaf in Self::leaves(call) {
+			match leaf {
+				RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
+					tx_id,
+				}) => {
+					if cancelled.contains(tx_id) {
+						return false;
+					}
+					let Some(pending) =
+						pallet_reversible_transfers::PendingTransfers::<Runtime>::get(tx_id)
+					else {
+						return false;
+					};
+					if pending.guardian != *who ||
+						recovered.iter().any(|&account| *account == pending.from)
+					{
+						return false;
+					}
+					cancelled.push(*tx_id);
+				},
+				RuntimeCall::ReversibleTransfers(
+					pallet_reversible_transfers::Call::recover_funds { account },
+				) => {
+					if recovered.iter().any(|&seen| seen == account) {
+						return false;
+					}
+					if pallet_reversible_transfers::Pallet::<Runtime>::get_guardian(account)
+						.as_ref() != Some(who)
+					{
+						return false;
+					}
+					let has_pending = pallet_reversible_transfers::PendingTransfersBySender::<
+						Runtime,
+					>::get(account)
+					.iter()
+					.any(|tx_id| !cancelled.contains(tx_id));
+					if !has_pending && !Self::has_sweepable_balance(account) {
+						return false;
+					}
+					recovered.push(account);
+				},
+				_ => return false,
+			}
+		}
+		true
+	}
+
+	/// Worst-case database reads [`Self::has_live_intervention`] performs for
+	/// `call`: one per `cancel` leaf (`PendingTransfers`), three per
+	/// `recover_funds` leaf (`HighSecurityAccounts`, `PendingTransfersBySender`,
+	/// `System::Account`), and zero otherwise.
+	pub fn intervention_reads(call: &RuntimeCall) -> u64 {
+		if !Self::is_intervention_call(call) {
+			return 0;
+		}
+		Self::leaves(call)
+			.iter()
+			.map(|leaf| match leaf {
+				RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
+					..
+				}) => 1,
+				RuntimeCall::ReversibleTransfers(
+					pallet_reversible_transfers::Call::recover_funds { .. },
+				) => 3,
+				_ => 0,
+			})
+			.sum()
 	}
 
 	/// The leaf calls of `call` in dispatch order: the children of a `batch_all`,

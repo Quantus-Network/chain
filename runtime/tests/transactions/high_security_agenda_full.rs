@@ -152,8 +152,10 @@ fn unschedulable_high_security_transfer_is_rejected_before_inclusion() {
 		}
 
 		// Calls that take no agenda slot are unaffected while the agendas are full.
-		let xt = signed_call(&victim_pair, victim.clone(), bogus_cancel(), 0, 0);
-		assert!(Executive::apply_extrinsic(xt).is_ok(), "cancel is still included");
+		let ward = crate::common::TestCommons::account_id(7);
+		enroll_ward(&ward, &victim, 0);
+		let xt = signed_call(&victim_pair, victim.clone(), recover_funds(&ward), 0, 0);
+		assert_ok!(Executive::apply_extrinsic(xt).expect("recover_funds is still included"));
 		assert_eq!(HighSecurityTxQuota::<Runtime>::get(&victim).len(), 1);
 
 		// A block later the transfer may slide one agenda further, which is free, and

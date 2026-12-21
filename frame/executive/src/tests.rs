@@ -425,6 +425,7 @@ impl pallet_transaction_payment::Config for Runtime {
 	type WeightToFee = IdentityFee<Balance>;
 	type LengthToFee = ConstantMultiplier<Balance, TransactionByteFee>;
 	type FeeMultiplierUpdate = ();
+	type MaxPriority = frame_support::traits::ConstU64<{ u64::MAX }>;
 	type WeightInfo = MockTxPaymentWeights;
 }
 

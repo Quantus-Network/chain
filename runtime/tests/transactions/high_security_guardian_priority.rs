@@ -1,12 +1,14 @@
-//! A high-security guardian cannot attach a tip, so its authorized `cancel` and
-//! `recover_funds` calls (direct or batched in `Utility::batch_all`) receive a
-//! priority boost that beats normal-class block stuffing.
+//! A high-security guardian cannot attach a tip, so its live, authorized
+//! `cancel` and `recover_funds` calls (direct or batched in `Utility::batch_all`)
+//! receive a priority boost above the bounded ordinary payment band. Stale,
+//! empty, or unauthorized high-security interventions are rejected at pool
+//! admission and at inclusion so queued copies cannot crowd out real rescues.
 
 use crate::common::TestCommons;
 use codec::Encode;
 use frame_support::{
 	assert_ok,
-	dispatch::DispatchClass,
+	dispatch::{DispatchClass, GetDispatchInfo},
 	pallet_prelude::{InvalidTransaction, TransactionValidityError},
 	traits::Currency,
 };
@@ -15,9 +17,12 @@ use qp_scheduler::BlockNumberOrTimestamp;
 use qp_wormhole::POW_ENGINE_ID;
 use quantus_runtime::{
 	configs::{MinDelayPeriodBlocks, RuntimeBlockLength},
-	transaction_extensions::{HIGH_SECURITY_GUARDIAN_PRIORITY, HIGH_SECURITY_TIP_FORBIDDEN},
+	transaction_extensions::{
+		HIGH_SECURITY_GUARDIAN_PRIORITY, HIGH_SECURITY_INTERVENTION_EMPTY,
+		HIGH_SECURITY_TIP_FORBIDDEN, MAX_PAYMENT_PRIORITY,
+	},
 	Balances, Executive, Header, ReversibleTransfers, Runtime, RuntimeCall, RuntimeOrigin, System,
-	UncheckedExtrinsic, UNIT,
+	UncheckedExtrinsic, EXISTENTIAL_DEPOSIT, MAX_SUPPLY, UNIT,
 };
 use sp_core::{Pair, H256};
 use sp_runtime::{
@@ -123,6 +128,27 @@ fn filler_extrinsic(
 	build(remark_len)
 }
 
+/// Largest tip accepted by `Preservation::Preserve` for `call` from a
+/// `MAX_SUPPLY`-funded signer, plus the corresponding signed extrinsic.
+fn max_permitted_tipped_call(
+	signer: &Dilithium65Pair,
+	call: RuntimeCall,
+	nonce: u32,
+) -> (u128, UncheckedExtrinsic) {
+	let probe_tip = MAX_SUPPLY - UNIT;
+	let probe = signed_call(signer, call.clone(), nonce, probe_tip);
+	let probe_len = probe.encode().len() as u32;
+	let base_fee = pallet_transaction_payment::Pallet::<Runtime>::compute_fee(
+		probe_len,
+		&probe.get_dispatch_info(),
+		0,
+	);
+	let max_tip = MAX_SUPPLY - base_fee - EXISTENTIAL_DEPOSIT;
+	let xt = signed_call(signer, call, nonce, max_tip);
+	assert_eq!(xt.encode().len() as u32, probe_len);
+	(max_tip, xt)
+}
+
 fn enroll_high_security(account: &AccountId32, guardian: &AccountId32) {
 	assert_ok!(ReversibleTransfers::set_high_security(
 		RuntimeOrigin::signed(account.clone()),
@@ -146,7 +172,7 @@ fn schedule_transfer(ward: &Dilithium65Pair, dest: &AccountId32, amount: u128, n
 }
 
 #[test]
-fn high_security_guardian_cancel_beats_tipped_block_stuffing() {
+fn high_security_guardian_cancel_beats_max_tipped_block_stuffing_and_bands_stay_ordered() {
 	let ward_pair = keypair(0xA1);
 	let guardian_pair = keypair(0xB2);
 	let attacker_pair = keypair(0xC3);
@@ -155,9 +181,10 @@ fn high_security_guardian_cancel_beats_tipped_block_stuffing() {
 
 	TestCommons::new_test_ext().execute_with(|| {
 		let mut now = FIRST_BLOCK_TIME;
-		for pair in [&ward_pair, &guardian_pair, &attacker_pair] {
-			Balances::make_free_balance_be(&account_of(pair), FUNDING);
-		}
+		Balances::make_free_balance_be(&account_of(&ward_pair), FUNDING);
+		Balances::make_free_balance_be(&account_of(&guardian_pair), FUNDING);
+		Balances::make_free_balance_be(&account_of(&attacker_pair), MAX_SUPPLY);
+
 		begin_block(now);
 		enroll_high_security(&account_of(&ward_pair), &account_of(&guardian_pair));
 		enroll_high_security(&account_of(&guardian_pair), &guardians_guardian);
@@ -167,6 +194,13 @@ fn high_security_guardian_cancel_beats_tipped_block_stuffing() {
 
 		let cancel_call =
 			RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel { tx_id });
+		let recover_call =
+			RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::recover_funds {
+				account: account_of(&ward_pair),
+			});
+		let batch_call = RuntimeCall::Utility(pallet_utility::Call::batch_all {
+			calls: vec![cancel_call.clone(), recover_call.clone()],
+		});
 
 		// Zero-tip policy remains enforced even on guardian interventions.
 		let tipped_cancel = signed_call(&guardian_pair, cancel_call.clone(), 0, 1);
@@ -178,16 +212,61 @@ fn high_security_guardian_cancel_beats_tipped_block_stuffing() {
 		);
 
 		let guardian_cancel = signed_call(&guardian_pair, cancel_call, 0, 0);
+		let guardian_recover = signed_call(&guardian_pair, recover_call, 0, 0);
+		let guardian_batch = signed_call(&guardian_pair, batch_call, 0, 0);
+
 		let target_length = normal_length_limit() - 1024;
 		assert!(target_length + guardian_cancel.encode().len() > normal_length_limit());
-		let tipped_filler = filler_extrinsic(&attacker_pair, 0, 10 * UNIT, target_length);
+		let probe_filler = filler_extrinsic(&attacker_pair, 0, MAX_SUPPLY - UNIT, target_length);
+		let (max_filler_tip, max_tipped_filler) =
+			max_permitted_tipped_call(&attacker_pair, probe_filler.function.clone(), 0);
+		let over_tipped_filler =
+			signed_call(&attacker_pair, probe_filler.function, 0, max_filler_tip + 1);
+		assert_eq!(
+			pool_validate(&over_tipped_filler).unwrap_err(),
+			TransactionValidityError::Invalid(InvalidTransaction::Payment)
+		);
 
+		// Small ordinary calls (high max_tx_per_block) are bounded the same way,
+		// while preserving strict ordering within the ordinary band.
+		let small_remark = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
+		let (max_small_tip, max_tipped_small) =
+			max_permitted_tipped_call(&attacker_pair, small_remark.clone(), 0);
+		let over_tipped_small =
+			signed_call(&attacker_pair, small_remark.clone(), 0, max_small_tip + 1);
+		assert_eq!(
+			pool_validate(&over_tipped_small).unwrap_err(),
+			TransactionValidityError::Invalid(InvalidTransaction::Payment)
+		);
+
+		let small_p0 = validated_priority(&signed_call(&attacker_pair, small_remark.clone(), 0, 0));
+		let small_p1 =
+			validated_priority(&signed_call(&attacker_pair, small_remark.clone(), 0, UNIT));
+		let small_p10 =
+			validated_priority(&signed_call(&attacker_pair, small_remark, 0, 10 * UNIT));
+		let small_pmax = validated_priority(&max_tipped_small);
+		let filler_pmax = validated_priority(&max_tipped_filler);
+
+		assert!(small_p0 > 0);
+		assert!(small_p0 < small_p1);
+		assert!(small_p1 < small_p10);
+		assert!(small_p10 < small_pmax);
+		assert_eq!(small_pmax, MAX_PAYMENT_PRIORITY);
+		assert_eq!(filler_pmax, MAX_PAYMENT_PRIORITY);
+		assert!(MAX_PAYMENT_PRIORITY < HIGH_SECURITY_GUARDIAN_PRIORITY);
+
+		// Relative ordering is also preserved inside the guardian band, with every
+		// intervention sitting strictly above the maximum permitted normal tip.
+		let batch_priority = validated_priority(&guardian_batch);
+		let recover_priority = validated_priority(&guardian_recover);
 		let cancel_priority = validated_priority(&guardian_cancel);
-		let filler_priority = validated_priority(&tipped_filler);
-		assert!(cancel_priority >= HIGH_SECURITY_GUARDIAN_PRIORITY);
-		assert!(cancel_priority > filler_priority);
+		assert!(batch_priority > HIGH_SECURITY_GUARDIAN_PRIORITY);
+		assert!(batch_priority < recover_priority);
+		assert!(recover_priority < cancel_priority);
+		assert!(cancel_priority < TransactionPriority::MAX);
+		assert!(batch_priority > filler_pmax);
 
-		// Priority-ordered block inclusion lands the cancel before the filler.
+		// Priority-ordered block inclusion lands the cancel before the max-tipped filler.
 		now += BLOCK_TIME;
 		begin_block(now);
 		let outcome = Executive::apply_extrinsic(guardian_cancel)
@@ -196,7 +275,7 @@ fn high_security_guardian_cancel_beats_tipped_block_stuffing() {
 		assert!(pallet_reversible_transfers::PendingTransfers::<Runtime>::get(tx_id).is_none());
 
 		assert_eq!(
-			Executive::apply_extrinsic(tipped_filler).unwrap_err(),
+			Executive::apply_extrinsic(max_tipped_filler).unwrap_err(),
 			TransactionValidityError::Invalid(InvalidTransaction::ExhaustsResources)
 		);
 		end_block();
@@ -281,7 +360,7 @@ fn high_security_guardian_recover_funds_and_batch_beat_tipped_block_stuffing() {
 			RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::recover_funds {
 				account: account_of(&ward_one_pair),
 			});
-		let sweep_one_xt = signed_call(&guardian_pair, sweep_one, 1, 0);
+		let sweep_one_xt = signed_call(&guardian_pair, sweep_one.clone(), 1, 0);
 		assert!(validated_priority(&sweep_one_xt) >= HIGH_SECURITY_GUARDIAN_PRIORITY);
 
 		now += BLOCK_TIME;
@@ -291,22 +370,162 @@ fn high_security_guardian_recover_funds_and_batch_beat_tipped_block_stuffing() {
 		assert_ok!(outcome);
 		assert_eq!(Balances::free_balance(&account_of(&ward_one_pair)), 0);
 		end_block();
+
+		// Once ward_one is emptied, another recover_funds has no live rescue state
+		// and is rejected at pool admission rather than keeping the boost.
+		let empty_sweep = signed_call(&guardian_pair, sweep_one, 2, 0);
+		assert_eq!(
+			pool_validate(&empty_sweep).unwrap_err(),
+			TransactionValidityError::Invalid(InvalidTransaction::Custom(
+				HIGH_SECURITY_INTERVENTION_EMPTY
+			))
+		);
+	});
+}
+
+/// Pool-level regression: an attacker queues a full quota of `recover_funds`
+/// copies against a funded decoy ward (lighter than the victim guardian's
+/// 2-leaf intervention batch so the attacker's copies outrank it in the pool).
+/// Nonce 0 consumes the decoy balance; nonce 1 is rejected at inclusion as
+/// empty without spending block space or advancing the nonce (blocking nonces
+/// 2..16), so the real guardian's intervention lands in the same block.
+#[test]
+fn queued_empty_recoveries_cannot_crowd_out_real_guardian_intervention() {
+	let ward_pair = keypair(0xA1);
+	let guardian_pair = keypair(0xB2);
+	let decoy_ward_pair = keypair(0xC3);
+	let attacker_guardian_pair = keypair(0xD4);
+	let guardians_guardian = TestCommons::account_id(3);
+	let attacker_backup = TestCommons::account_id(4);
+	let attacker_dest = TestCommons::account_id(9);
+	let empty_err = TransactionValidityError::Invalid(InvalidTransaction::Custom(
+		HIGH_SECURITY_INTERVENTION_EMPTY,
+	));
+
+	TestCommons::new_test_ext().execute_with(|| {
+		let mut now = FIRST_BLOCK_TIME;
+		for pair in [&ward_pair, &guardian_pair, &attacker_guardian_pair] {
+			Balances::make_free_balance_be(&account_of(pair), FUNDING);
+		}
+		Balances::make_free_balance_be(&account_of(&decoy_ward_pair), 10 * UNIT);
+
+		begin_block(now);
+		enroll_high_security(&account_of(&ward_pair), &account_of(&guardian_pair));
+		enroll_high_security(&account_of(&guardian_pair), &guardians_guardian);
+		enroll_high_security(&account_of(&decoy_ward_pair), &account_of(&attacker_guardian_pair));
+		enroll_high_security(&account_of(&attacker_guardian_pair), &attacker_backup);
+
+		let stolen_tx = schedule_transfer(&ward_pair, &attacker_dest, STOLEN_AMOUNT, 0);
+		end_block();
+
+		// On the parent block, the attacker queues 16 copies of recover_funds(decoy_ward)
+		// while decoy_ward still holds sweepable balance.
+		let decoy_recover =
+			RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::recover_funds {
+				account: account_of(&decoy_ward_pair),
+			});
+		let mut queued_copies = Vec::new();
+		for nonce in 0..16u32 {
+			let xt = signed_call(&attacker_guardian_pair, decoy_recover.clone(), nonce, 0);
+			let validity = pool_validate(&xt).expect("decoy ward still has balance on parent");
+			assert!(validity.priority >= HIGH_SECURITY_GUARDIAN_PRIORITY);
+			assert_eq!(validity.requires.is_empty(), nonce == 0);
+			queued_copies.push((validity.priority, xt));
+		}
+
+		// The real guardian submits a heavier 2-leaf cancel + recover_funds batch.
+		let real_batch = RuntimeCall::Utility(pallet_utility::Call::batch_all {
+			calls: vec![
+				RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
+					tx_id: stolen_tx,
+				}),
+				RuntimeCall::ReversibleTransfers(
+					pallet_reversible_transfers::Call::recover_funds {
+						account: account_of(&ward_pair),
+					},
+				),
+			],
+		});
+		let real_xt = signed_call(&guardian_pair, real_batch, 0, 0);
+		let real_priority = validated_priority(&real_xt);
+		assert!(real_priority >= HIGH_SECURITY_GUARDIAN_PRIORITY);
+		assert!(
+			queued_copies[0].0 > real_priority,
+			"lighter single recover_funds outranks the 2-leaf batch in the pool"
+		);
+
+		// Build the next block in descending ready-pool priority order:
+		// 1. attacker nonce 0 wins first, sweeps decoy_ward, unlocks attacker nonce 1.
+		// 2. attacker nonce 1 (still higher priority than real_xt) fails inclusion with
+		//    HIGH_SECURITY_INTERVENTION_EMPTY; nonce stays 1 so nonces 2..16 stay locked.
+		// 3. real_xt runs next in the same block and rescues the ward.
+		now += BLOCK_TIME;
+		begin_block(now);
+		let mut attacker_next_ready = 0usize;
+		let mut real_included = false;
+		let mut attacker_rejected = 0usize;
+
+		while !real_included {
+			let attacker_candidate = (attacker_next_ready < queued_copies.len())
+				.then(|| queued_copies[attacker_next_ready].0);
+			if attacker_candidate.is_some_and(|priority| priority >= real_priority) {
+				let xt = queued_copies[attacker_next_ready].1.clone();
+				match Executive::apply_extrinsic(xt) {
+					Ok(outcome) => {
+						assert_ok!(outcome);
+						attacker_next_ready += 1;
+					},
+					Err(err) => {
+						assert_eq!(err, empty_err);
+						attacker_rejected += 1;
+						// Nonce did not advance, so the rest of the attacker's queue is blocked.
+						attacker_next_ready = queued_copies.len();
+					},
+				}
+			} else {
+				let outcome = Executive::apply_extrinsic(real_xt.clone())
+					.expect("real guardian intervention must land in the same block");
+				assert_ok!(outcome);
+				real_included = true;
+			}
+		}
+		end_block();
+
+		assert_eq!(attacker_rejected, 1);
+		assert_eq!(System::account_nonce(account_of(&attacker_guardian_pair)), 1);
+		assert_eq!(
+			pallet_reversible_transfers::HighSecurityTxQuota::<Runtime>::get(account_of(
+				&attacker_guardian_pair
+			))
+			.len(),
+			1
+		);
+		assert!(pallet_reversible_transfers::PendingTransfers::<Runtime>::get(stolen_tx).is_none());
+		assert_eq!(Balances::free_balance(&account_of(&ward_pair)), 0);
+
+		// On the next block, empty recover_funds is rejected immediately at pool admission.
+		let post_sweep_empty = signed_call(&attacker_guardian_pair, decoy_recover, 1, 0);
+		assert_eq!(pool_validate(&post_sweep_empty).unwrap_err(), empty_err);
 	});
 }
 
 #[test]
-fn unauthorized_mixed_and_non_hs_calls_do_not_get_guardian_priority() {
+fn unauthorized_stale_duplicate_mixed_and_non_hs_calls_behave_as_expected() {
 	let ward_pair = keypair(0xA1);
 	let hs_guardian_pair = keypair(0xB2);
 	let plain_guardian_pair = keypair(0xD4);
 	let plain_ward_pair = keypair(0xE5);
 	let attacker_dest = TestCommons::account_id(9);
+	let empty_err = TransactionValidityError::Invalid(InvalidTransaction::Custom(
+		HIGH_SECURITY_INTERVENTION_EMPTY,
+	));
 
 	TestCommons::new_test_ext().execute_with(|| {
+		let mut now = FIRST_BLOCK_TIME;
 		for pair in [&ward_pair, &hs_guardian_pair, &plain_guardian_pair, &plain_ward_pair] {
 			Balances::make_free_balance_be(&account_of(pair), FUNDING);
 		}
-		begin_block(FIRST_BLOCK_TIME);
+		begin_block(now);
 		enroll_high_security(&account_of(&ward_pair), &account_of(&hs_guardian_pair));
 		enroll_high_security(&account_of(&hs_guardian_pair), &account_of(&plain_guardian_pair));
 		enroll_high_security(&account_of(&plain_ward_pair), &account_of(&plain_guardian_pair));
@@ -315,13 +534,23 @@ fn unauthorized_mixed_and_non_hs_calls_do_not_get_guardian_priority() {
 		let plain_tx = schedule_transfer(&plain_ward_pair, &attacker_dest, STOLEN_AMOUNT, 0);
 		end_block();
 
+		let cancel_hs =
+			RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
+				tx_id: hs_tx,
+			});
+		let recover_ward =
+			RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::recover_funds {
+				account: account_of(&ward_pair),
+			});
 		let schedule_call = RuntimeCall::ReversibleTransfers(
 			pallet_reversible_transfers::Call::schedule_transfer {
 				dest: MultiAddress::Id(attacker_dest),
 				amount: UNIT,
 			},
 		);
-		let hs_unboosted = [
+
+		// Unauthorized, empty, or duplicate-target HS intervention calls are rejected.
+		let rejected_hs_interventions = [
 			RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
 				tx_id: H256::zero(),
 			}),
@@ -331,33 +560,50 @@ fn unauthorized_mixed_and_non_hs_calls_do_not_get_guardian_priority() {
 			RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::recover_funds {
 				account: account_of(&plain_ward_pair),
 			}),
+			RuntimeCall::Utility(pallet_utility::Call::batch_all {
+				calls: vec![cancel_hs.clone(), cancel_hs.clone()],
+			}),
+			RuntimeCall::Utility(pallet_utility::Call::batch_all {
+				calls: vec![recover_ward.clone(), recover_ward.clone()],
+			}),
+			RuntimeCall::Utility(pallet_utility::Call::batch_all {
+				calls: vec![recover_ward, cancel_hs.clone()],
+			}),
+		];
+		for call in rejected_hs_interventions {
+			let xt = signed_call(&hs_guardian_pair, call, 0, 0);
+			assert_eq!(pool_validate(&xt).unwrap_err(), empty_err);
+		}
+
+		// Ward cannot pass or get boosted priority trying to cancel its own HS transfer.
+		let ward_self_cancel = signed_call(&ward_pair, cancel_hs.clone(), 1, 0);
+		assert_eq!(pool_validate(&ward_self_cancel).unwrap_err(), empty_err);
+
+		// Queued duplicate cancel(hs_tx): nonce 0 succeeds, nonce 1 is rejected at inclusion.
+		let cancel_n0 = signed_call(&hs_guardian_pair, cancel_hs.clone(), 0, 0);
+		let cancel_n1 = signed_call(&hs_guardian_pair, cancel_hs.clone(), 1, 0);
+		assert!(validated_priority(&cancel_n0) >= HIGH_SECURITY_GUARDIAN_PRIORITY);
+		assert!(validated_priority(&cancel_n1) >= HIGH_SECURITY_GUARDIAN_PRIORITY);
+
+		now += BLOCK_TIME;
+		begin_block(now);
+		assert_ok!(Executive::apply_extrinsic(cancel_n0).expect("first cancel succeeds"));
+		assert_eq!(Executive::apply_extrinsic(cancel_n1).unwrap_err(), empty_err);
+		end_block();
+
+		// schedule_transfer and mixed batches stay admitted in the ordinary priority band.
+		let hs_unboosted = [
 			schedule_call.clone(),
 			RuntimeCall::Utility(pallet_utility::Call::batch_all {
-				calls: vec![
-					RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
-						tx_id: hs_tx,
-					}),
-					schedule_call,
-				],
+				calls: vec![cancel_hs, schedule_call],
 			}),
 		];
 		for call in hs_unboosted {
-			let xt = signed_call(&hs_guardian_pair, call, 0, 0);
-			assert!(validated_priority(&xt) < HIGH_SECURITY_GUARDIAN_PRIORITY);
+			let xt = signed_call(&hs_guardian_pair, call, 1, 0);
+			assert!(validated_priority(&xt) <= MAX_PAYMENT_PRIORITY);
 		}
 
-		// Ward cannot get boosted priority trying to cancel its own HS transfer.
-		let ward_self_cancel = signed_call(
-			&ward_pair,
-			RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
-				tx_id: hs_tx,
-			}),
-			1,
-			0,
-		);
-		assert!(validated_priority(&ward_self_cancel) < HIGH_SECURITY_GUARDIAN_PRIORITY);
-
-		// Plain (non-high-security) guardians can tip and stay unboosted.
+		// Plain (non-high-security) guardians can tip and stay in the ordinary band.
 		let plain_cancel = signed_call(
 			&plain_guardian_pair,
 			RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
@@ -366,6 +612,6 @@ fn unauthorized_mixed_and_non_hs_calls_do_not_get_guardian_priority() {
 			0,
 			0,
 		);
-		assert!(validated_priority(&plain_cancel) < HIGH_SECURITY_GUARDIAN_PRIORITY);
+		assert!(validated_priority(&plain_cancel) <= MAX_PAYMENT_PRIORITY);
 	});
 }

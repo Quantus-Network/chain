@@ -343,6 +343,7 @@ pub mod pallet {
 			type RuntimeEvent = ();
 			type FeeMultiplierUpdate = ();
 			type OperationalFeeMultiplier = ();
+			type MaxPriority = frame_support::traits::ConstU64<{ u64::MAX }>;
 			type WeightInfo = ();
 		}
 	}
@@ -397,6 +398,11 @@ pub mod pallet {
 		/// transactions.
 		#[pallet::constant]
 		type OperationalFeeMultiplier: Get<u8>;
+
+		/// Upper bound on the priority [`ChargeTransactionPayment`] may emit.
+		/// Runtimes that reserve an upper priority band set this below the band
+		/// so ordinary fee/tip bidding cannot displace reserved traffic.
+		type MaxPriority: Get<TransactionPriority>;
 
 		/// The weight information of this pallet.
 		type WeightInfo: WeightInfo;
@@ -926,6 +932,7 @@ where
 			},
 		}
 		.saturated_into::<TransactionPriority>()
+		.min(T::MaxPriority::get())
 	}
 }
 
