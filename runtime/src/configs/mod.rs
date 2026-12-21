@@ -847,7 +847,7 @@ impl HighSecurityConfig {
 			return false;
 		}
 		let mut cancelled: Vec<Hash> = Vec::new();
-		let mut recovered: Vec<&AccountId> = Vec::new();
+		let mut recovered: Vec<AccountId> = Vec::new();
 		for leaf in Self::leaves(call) {
 			match leaf {
 				RuntimeCall::ReversibleTransfers(pallet_reversible_transfers::Call::cancel {
@@ -861,9 +861,7 @@ impl HighSecurityConfig {
 					else {
 						return false;
 					};
-					if pending.guardian != *who ||
-						recovered.iter().any(|&account| *account == pending.from)
-					{
+					if pending.guardian != *who || recovered.contains(&pending.from) {
 						return false;
 					}
 					cancelled.push(*tx_id);
@@ -871,7 +869,7 @@ impl HighSecurityConfig {
 				RuntimeCall::ReversibleTransfers(
 					pallet_reversible_transfers::Call::recover_funds { account },
 				) => {
-					if recovered.iter().any(|&seen| seen == account) {
+					if recovered.contains(account) {
 						return false;
 					}
 					if pallet_reversible_transfers::Pallet::<Runtime>::get_guardian(account)
@@ -887,7 +885,7 @@ impl HighSecurityConfig {
 					if !has_pending && !Self::has_sweepable_balance(account) {
 						return false;
 					}
-					recovered.push(account);
+					recovered.push(account.clone());
 				},
 				_ => return false,
 			}
